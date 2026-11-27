@@ -20,6 +20,12 @@ export function vmAntigravity<Opened extends { dummyKey: string; close(): void }
   /** The VM spawner for that session's key (SshRunner.antigravitySpawner). */
   spawner: (opened: Opened) => VmSpawner;
   onSpawn?: (request: AntigravityBridgeSpawnRequest) => void;
+  /**
+   * `close` stopped this many bridges that still ran. Their ssh exits 255 on that SIGTERM and the SDK reports any bridge exit as the session's
+   * `turn-error: The Antigravity bridge exited (code 255)`, after a run that already answered (its `finish`, or the hedge won): this line tells that
+   * teardown apart from a bridge that failed (2026-11-24: all 19 such lines of the night were this).
+   */
+  onStop?: (running: number) => void;
 }): { bridge: () => VmAntigravityBridge; opened: () => Opened | null; close: () => void } {
   let opened: Opened | null = null;
   const children = new Set<ChildProcess>();
@@ -48,18 +54,21 @@ export function vmAntigravity<Opened extends { dummyKey: string; close(): void }
     opened: () => opened,
     close: () => {
       opened?.close();
-      for (const child of children) stop(child);
+      let running = 0;
+      for (const child of children) if (stop(child)) running += 1;
       children.clear();
+      if (running > 0) input.onStop?.(running);
     },
   };
 }
 
-/** SIGTERM to a bridge child still running; one that already exited (or cannot be signalled) is left alone. */
-function stop(child: ChildProcess): void {
-  if (child.exitCode !== null || child.signalCode !== null) return;
+/** SIGTERM to a bridge child still running; one that already exited (or cannot be signalled) is left alone. True when it was signalled. */
+function stop(child: ChildProcess): boolean {
+  if (child.exitCode !== null || child.signalCode !== null) return false;
   try {
-    child.kill("SIGTERM");
+    return child.kill("SIGTERM");
   } catch {
     // Already gone between the check and the signal.
+    return false;
   }
 }

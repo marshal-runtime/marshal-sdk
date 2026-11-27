@@ -21,6 +21,9 @@ export const ROUTINE_EVENTS: readonly RoutineEventSpec[] = [
   { event: "first-sync-complete", when: "the brand's first data sync finished (once per brand)", facts: ["website"], brandRoutines: true, detector: true },
   { event: "source.connected", when: "a data source was connected", facts: ["source"], brandRoutines: true, detector: true },
   { event: "intake.completed", when: "the brand's signup intake was finished", facts: [], brandRoutines: true, detector: true },
+  // MLY-892: the competitor watch's "their move" (emitted once per linked brand per watch cycle with a real move; the rhythm lane's emitter). The
+  // brand's competitor-advise run is its one routine: a rival's change is public data for the advice, never a brand routine's start.
+  { event: "competitors.changed", when: "a rival the brand watches made a real move (a price, offer, product or page change judged a move)", facts: ["changeIds"], brandRoutines: false, detector: false },
 ];
 
 export const ROUTINE_EVENT_NAMES: readonly string[] = ROUTINE_EVENTS.map((spec) => spec.event);

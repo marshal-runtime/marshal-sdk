@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/tasks/prompt.ts at 7110e58c8: only taskIdOfEvent.
+// Extract of zygstinct apps/agent-server/src/tasks/prompt.ts at 854edecba: only taskIdOfEvent.
 /**
  * The id of a result event the replaced relay path stored (`task:<task id>:<status>`, a follow-up's with `:f<n>`), or null: read only to recognise such
  * stored rows (the outbox's older material), never written any more.

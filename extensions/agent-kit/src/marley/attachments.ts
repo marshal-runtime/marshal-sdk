@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/attachments.ts at 7110e58c8: only StoredAttachment, PublishedInbound.
+// Extract of zygstinct apps/agent-server/src/attachments.ts at 854edecba: only StoredAttachment, PublishedInbound.
 import * as path from "node:path";
 import type { InboundMessage } from "@zygstinct/shared";
 

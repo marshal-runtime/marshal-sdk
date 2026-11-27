@@ -6,10 +6,11 @@ import type { SpawnedProcess, SpawnOptions } from "@zygstinct/marshal-sdk-port/a
 import { OperationError } from "../operation-error.js";
 import type { ConversationKey } from "../store.js";
 import { RECOVER_PRODUCT_MANIFEST } from "./product-store-script.js";
+import { RUNTIME_PIPE_MARK, RUNTIME_PIPE_SOURCE } from "./runtime-pipe.js";
 import { sshTargetArgs, targetKey, type SshTarget } from "./ssh-target.js";
 
 /**
- * A turn slot names a run's own snapshot file (`.zs/turn.<slot>.json`) beside the chat's front turn: `w` + 10 for a background worker, `c` + 10 for the
+ * A turn slot names a run's own snapshot file (`.zs/turn.<slot>.json`) beside the chat's own turn: `w` + 10 for a background worker, `c` + 10 for the
  * outbox composer. The VM tells a composer run from its environment alone by the `c` (its gate refuses everything when that slot's snapshot cannot be read).
  */
 export const TURN_SLOT = /^[wc][a-z0-9]{10}$/;
@@ -95,6 +96,9 @@ export type KeyGrantWrite = "written" | "kept" | "superseded";
 
 export const shellQuote = (value: string): string => `'${value.replaceAll("'", `'\\''`)}'`;
 
+/** The `-c` options of every commit the server makes in a brand repo (a turn's memory commit, the upgrade's pending commit), shell-quoted. */
+export const GIT_IDENTITY = ["-c", "user.name=Marley", "-c", "user.email=agent@zygstinct.invalid", "-c", "commit.gpgsign=false"].map(shellQuote).join(" ");
+
 const SENSITIVE_NAME = /(TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL|AUTH)/i;
 const PASS_EXACT = new Set(["DISABLE_AUTOUPDATER", "CLAUDE_CODE_ENTRYPOINT", "MCP_TOOL_TIMEOUT", "MCP_TIMEOUT", "MAX_THINKING_TOKENS", "BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS"]);
 const PASS_PREFIX = ["CLAUDE_AGENT_SDK_", "DISABLE_", "CLAUDE_CODE_DISABLE_", "CLAUDE_CODE_SDK_"];
@@ -159,6 +163,13 @@ export const GOOGLE_CREDENTIAL_ENV = [
 ] as const;
 const GOOGLE_ENV_NAMES = new Set<string>(GOOGLE_CREDENTIAL_ENV);
 
+/**
+ * The loopback ports the bridge gives its localharness (bridge.py, MARSHAL_ANTIGRAVITY_HARNESS_PORTS). Left alone, the harness listens on a random
+ * ephemeral port, and a Daytona chat's Landlock allow-list (image/oci/bin/zs_landlock.py: 41000-45999 on loopback) refused the bridge's connect to it
+ * about four times in five ("Failed to connect to WebSocket", 2026-11-24). The tunnel PortAllocator keeps 41000-44999, so the two never meet.
+ */
+export const ANTIGRAVITY_HARNESS_PORTS = "45000-45999";
+
 /** The Antigravity bridge's environment on the VM: remoteEnv's SDK plumbing and the fixed identity, minus every Google setting (also from `fixed`). */
 export function antigravityEnv(sdkEnv: Record<string, string | undefined>, fixed: Record<string, string>): Record<string, string> {
   const env = remoteEnv(sdkEnv, fixed);
@@ -198,6 +209,11 @@ export interface PreparedConnection {
   cancel(): void;
   /** Settles when the ssh process has ended, whoever ended it. */
   readonly exited: Promise<void>;
+  /**
+   * The stdin frame already written to a primed connection (`primeAntigravity`): its launcher has started the bridge, which waits for its first command.
+   * Only a spawner whose own frame is this exact line takes it; any other spawner closes it and opens its own. Absent: nothing was written yet.
+   */
+  readonly frame?: string;
 }
 
 /**
@@ -315,7 +331,7 @@ export class SshRunner {
    * the caller derived from a fresh directory read that the turn is a direct chat of an active owner. An allow is sent every turn (it renews a
    * 30 minute grant); a deny already in place is not sent again. A failure is thrown and the value stays unknown: a turn must not run with a grant
    * that may be stale. Binds of one chat run one after the other, and newest read wins: a bind whose `readSeq` is older than the last value written
-   * (a worker's read that a front turn's newer read overtook, MLY-543) writes nothing and answers `superseded`. A bind without `readSeq` always writes.
+   * (a worker's read that a chat turn's newer read overtook, MLY-543) writes nothing and answers `superseded`. A bind without `readSeq` always writes.
    * With `keepWithinMs`, a value equal to the one installed for this chat (by any writer of this process) and written less than that long ago is
    * `kept` without a write: a worker checks before every executing call (tasks/worker-grant.ts) and pays the SSH write only when the installed
    * value differs from its fresh read (another writer's deny, a re-enabled member) or is due for renewal.
@@ -350,7 +366,7 @@ export class SshRunner {
 
   /**
    * Marks the chat as an eval conversation on its sandbox through the fixed root helper `zs-chat-eval` (MLY-511): the root-owned, never removed
-   * `chat-identities/<user>.eval` that `zs-landlock-login` reads at every login of the chat, the front turn's and its background workers', and answers
+   * `chat-identities/<user>.eval` that `zs-landlock-login` reads at every login of the chat, the chat turn's and its background workers', and answers
    * with a Landlock ruleset under which the brand repo cannot be created in, written, renamed in or out of, or deleted from (read stays). The helper
    * refuses on an image that cannot enforce it (no container-class login wrapper, an older snapshot), and so does this: a failure is thrown, never
    * swallowed, so an eval turn never runs with a writable brand repo. Called before the turn's first model-selected command and before any worker.
@@ -681,7 +697,8 @@ export class SshRunner {
         `cd ${shellQuote(cwd)}`,
         `exec env -i ${assignments.join(" ")} ${shellQuote(this.config.claudeBin)} ${args.map(shellQuote).join(" ")}`,
       ].join(" && ");
-      const child = (input.chat ? input.prepared?.take() : null) ?? this.openSessionConnection(input, remote);
+      // A primed connection already carries an antigravity frame: never a Claude Code process's.
+      const child = (input.chat && input.prepared?.frame === undefined ? input.prepared?.take() : null) ?? this.openSessionConnection(input, remote);
       if (input.chat) child.stdin!.write(JSON.stringify({ env, cwd, command: this.config.claudeBin, args }) + "\n");
       options.signal.addEventListener("abort", () => child.kill("SIGTERM"), { once: true });
       return child;
@@ -691,8 +708,10 @@ export class SshRunner {
   /**
    * How the Marshal host reaches this chat's own runtime MCP server on the VM (marshal-sdk `remoteRuntime`, docs/remote-sessions.md): an ssh to
    * the chat's launcher, whose first stdin line is a `runtime` frame (identity env and the private cwd; no command: the launcher starts the VM's
-   * pinned runtime server itself, chat-exec.py, VM feature `remote_runtime@1`), then the MCP stream both ways. A small sh writes the frame before
-   * it hands its stdin to ssh, so the SDK's child is one process with plain stdio. With `tunnel` the ssh also forwards a VM loopback port to the
+   * pinned runtime server itself, chat-exec.py, VM feature `remote_runtime@1`), then the MCP stream both ways. A fixed Node pipe (runtime-pipe.ts) writes
+   * the frame, passes the stream through, and answers every open request the moment the ssh side ends, with how it ended and its stderr's tail, so a
+   * runtime that refused or died costs seconds, not the MCP client's 60 s initialize timeout; it also bounds the connect and holds a call's own timeoutMs.
+   * With `tunnel` the ssh also forwards a VM loopback port to the
    * model proxy, as the session's own spawner does, so runtime tools that reach the server (browser.*: /zs/decide and /zs/browser/step) reach it under the session's key; the
    * port must be its own (the session's ssh holds the session's). The frame travels in the child's environment, never its argv, since it carries
    * that key.
@@ -718,7 +737,7 @@ export class SshRunner {
     const ssh = ["ssh", "-T", ...forward, ...this.baseArgs(this.user(input.brandId, chat), input.ip, false), this.launcherCommand()];
     // The MCP client gives the child only the environment it is handed: the usual login names, plus the frame.
     const base = Object.fromEntries(["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"].flatMap((name) => (process.env[name] ? [[name, process.env[name]]] : [])));
-    return { command: "/bin/sh", args: ["-c", `{ printf '%s\\n' "$ZS_RUNTIME_FRAME"; exec cat; } | exec "$@"`, "zs-runtime", ...ssh], env: { ...base, ZS_RUNTIME_FRAME: frame } };
+    return { command: process.execPath, args: ["-e", RUNTIME_PIPE_SOURCE, "--", RUNTIME_PIPE_MARK, ...ssh], env: { ...base, ZS_RUNTIME_FRAME: frame } };
   }
 
   /**
@@ -739,6 +758,8 @@ export class SshRunner {
     cwd?: string;
     turnSlot?: string;
     prepared?: PreparedConnection | null;
+    /** Told, once the bridge is spawned, whether a primed connection (primeAntigravity) was taken for it: false when one was given but its frame differed. */
+    onPrimed?: (taken: boolean) => void;
   }): {
     endpoint: AntigravityEndpoint;
     /** marshal-sdk's AntigravityRemoteBridge.spawnBridge. */
@@ -759,24 +780,71 @@ export class SshRunner {
         if (request.sdkVersion !== ANTIGRAVITY_SDK_VERSION) throw new Error(`the brand VM has google-antigravity ${ANTIGRAVITY_SDK_VERSION}, not ${String(request.sdkVersion).slice(0, 20)}`);
         if (typeof request.bridgeSource !== "string" || !request.bridgeSource) throw new Error("the antigravity bridge source is missing");
         const bridgeSha256 = createHash("sha256").update(request.bridgeSource, "utf8").digest("hex");
-        const chat = chatId(input.chat);
-        const env = antigravityEnv(request.env ?? {}, {
-          HOME: paths.home,
-          ZS_BRAND_ID: input.brandId,
-          ZS_REPO_DIR: paths.repo,
-          PATH: "/usr/local/bin:/usr/bin:/bin",
-          ...(input.turnSlot && TURN_SLOT.test(input.turnSlot) ? { ZS_TURN_SLOT: input.turnSlot } : {}),
-          ZS_CHAT_ID: chat,
-          ZS_VM_USER: this.user(input.brandId, chat),
-          ZS_CONVERSATION_ID: input.chat.conversationId,
-          ZS_CHANNEL: input.chat.channel,
-          ZS_SHARED_REPO: paths.repo,
-        });
-        const child = input.prepared?.take() ?? this.openSessionConnection(input, this.launcherCommand());
-        child.stdin!.write(JSON.stringify({ kind: "antigravity", bridgeSha256, env, cwd: workspaceDir }) + "\n");
+        const frame = this.antigravityFrame(input, request.env ?? {}, bridgeSha256);
+        // A primed connection (primeAntigravity) whose frame is this exact line: its bridge is already started and waits for its first command, so
+        // nothing is written. A primed connection with another frame (another slot, cwd, bridge or environment) is closed, never reused.
+        const prepared = input.prepared ?? null;
+        const primed = prepared?.frame === frame ? prepared.take() : null;
+        const child = primed ?? (() => {
+          if (prepared?.frame !== undefined) prepared.cancel();
+          const opened = (prepared?.frame === undefined ? prepared?.take() : null) ?? this.openSessionConnection(input, this.launcherCommand());
+          opened.stdin!.write(frame);
+          return opened;
+        })();
+        if (prepared?.frame !== undefined) input.onPrimed?.(primed !== null);
         signal?.addEventListener("abort", () => child.kill("SIGTERM"), { once: true });
         return child;
       },
+    };
+  }
+
+  /** The `antigravity` stdin frame of a chat's bridge (chat-exec.py), one JSON line: the bridge's hash, its environment and its cwd. */
+  private antigravityFrame(input: { brandId: string; chat: ConversationKey; cwd?: string; turnSlot?: string }, sdkEnv: Record<string, string | undefined>, bridgeSha256: string): string {
+    const paths = this.paths(input.brandId, input.chat);
+    const chat = chatId(input.chat);
+    const env = antigravityEnv(sdkEnv, {
+      HOME: paths.home,
+      ZS_BRAND_ID: input.brandId,
+      ZS_REPO_DIR: paths.repo,
+      PATH: "/usr/local/bin:/usr/bin:/bin",
+      ...(input.turnSlot && TURN_SLOT.test(input.turnSlot) ? { ZS_TURN_SLOT: input.turnSlot } : {}),
+      ZS_CHAT_ID: chat,
+      ZS_VM_USER: this.user(input.brandId, chat),
+      ZS_CONVERSATION_ID: input.chat.conversationId,
+      ZS_CHANNEL: input.chat.channel,
+      ZS_SHARED_REPO: paths.repo,
+      MARSHAL_ANTIGRAVITY_HARNESS_PORTS: ANTIGRAVITY_HARNESS_PORTS,
+    });
+    return JSON.stringify({ kind: "antigravity", bridgeSha256, env, cwd: input.cwd ?? paths.work }) + "\n";
+  }
+
+  /**
+   * Starts a chat's Antigravity bridge ahead of the run that will use it (ClaudeTurnRunner's primed composer bridge): the ssh connection with its tunnel,
+   * the launcher and its frame, so the bridge's interpreter and google-antigravity import (2-3 s on a VM, timed 2026-11-23, plus the relay handshake on
+   * Daytona) are done when the run asks for its bridge. The bridge then only waits for its first command; no model is called and no Agent is opened. The
+   * frame is the one the run's spawner will write for a proxy endpoint (no SDK environment), so `antigravitySpawner` takes it only when the two are equal.
+   * Closed after `maxIdleMs` when nobody took it.
+   */
+  primeAntigravity(input: { ip: SshTarget; brandId: string; chat: ConversationKey; remotePort: number; proxyPort: number; cwd?: string; turnSlot?: string; bridgeSha256: string; maxIdleMs: number }): PreparedConnection {
+    if (!Number.isInteger(input.remotePort) || input.remotePort < 1024 || input.remotePort > 65535) throw new Error("invalid tunnel port");
+    const frame = this.antigravityFrame(input, {}, input.bridgeSha256);
+    const child = this.openSessionConnection(input, this.launcherCommand());
+    child.stdin!.write(frame);
+    let open = true;
+    const close = (): void => { if (open) { open = false; child.kill("SIGTERM"); } };
+    const timer = setTimeout(close, input.maxIdleMs);
+    timer.unref?.();
+    const exited = new Promise<void>((resolve) => child.once("exit", () => { clearTimeout(timer); open = false; resolve(); }));
+    return {
+      frame,
+      exited,
+      take: () => {
+        if (!open) return null;
+        open = false;
+        clearTimeout(timer);
+        return child.exitCode === null && child.signalCode === null && child.stdin?.writable ? child : null;
+      },
+      cancel: () => { clearTimeout(timer); close(); },
     };
   }
 

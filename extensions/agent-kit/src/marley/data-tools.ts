@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/data-tools.ts at 7110e58c8: only fail, ok, DataToolSpec.
+// Extract of zygstinct apps/agent-server/src/data-tools.ts at 854edecba: only fail, ok, DataToolSpec.
 import { z } from "zod";
 
 const MAX_RESULT_CHARS = 20_000;

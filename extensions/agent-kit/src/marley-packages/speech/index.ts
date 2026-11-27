@@ -17,8 +17,8 @@ export { configFromEnv, SpeechConfigError, validateTtsSettings, SPEECH_MAX_TEXT_
 export { inspectOggOpus, assertWhatsAppVoice, concatOggOpus, splitOggOpus, type OggOpusInfo } from "./ogg.js";
 export { prepareSpokenText, prepareSpokenTextTraced, speakableWithinLimit, stripNonSpeech, spellHebrewNumbers, spellHebrewNumbersTraced, spellHebrewLoanwords, hebrewCardinal, hebrewNounGender } from "./speakable.js";
 export { splitForSpeech, joinOverlappingTranscripts } from "./text.js";
-export { ffmpegConverter, type Converter, type ConvertOptions } from "./convert.js";
-export { GoogleSpeechProvider } from "./providers/google.js";
+export { ffmpegConverter, ffmpegPcmEncoder, type Converter, type ConvertOptions, type PcmEncoder, type PcmEncodeOptions } from "./convert.js";
+export { GoogleSpeechProvider, ttsPrompt } from "./providers/google.js";
 export { ElevenLabsProvider } from "./providers/elevenlabs.js";
 
 export interface Speech {
@@ -74,7 +74,6 @@ export function createSpeech(config: SpeechConfig = configFromEnv()): Speech {
   const sttName = resolve(config.sttProvider, "google");
 
   const google = new GoogleSpeechProvider(config.google, config.fetch);
-  const gemini = config.google?.ttsEngine === "chirp3-hd" ? new GoogleSpeechProvider({ ...config.google, ttsEngine: "gemini" }, config.fetch) : google;
   const backup = config.fallbackToGoogle === false ? undefined : google;
   const eleven = (): ElevenLabsProvider =>
     new ElevenLabsProvider(config.elevenlabs ?? {}, {
@@ -89,7 +88,7 @@ export function createSpeech(config: SpeechConfig = configFromEnv()): Speech {
     providers: { stt: sttName, tts: ttsName, elevenlabsKey: hasKey },
     transcribe: (input) => stt.transcribe(input),
     synthesize: (input) => {
-      if (input.provider === "google") return gemini.synthesize(input);
+      if (input.provider === "google") return google.synthesize(input);
       if (input.provider === "elevenlabs") return hasKey ? withFallback(eleven(), backup).synthesize(input) : google.synthesize({ ...input, provider: "google", voice: "Charon" });
       return tts.synthesize(input);
     },

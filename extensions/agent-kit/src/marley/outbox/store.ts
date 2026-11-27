@@ -6,7 +6,7 @@ import type { Channel } from "@zygstinct/shared";
 
 import type { OutboundRequest } from "../gateway.js";
 import type { ConversationKey } from "../store.js";
-import type { ComposeDecision, ComposeMeme, ComposerNote, ComposerNoteKind, MaterialOrigin } from "./composer.js";
+import type { ComposeDecision, ComposeMeme, ComposerNote, ComposerNoteKind, FreeTimeFact, MaterialOrigin } from "./composer.js";
 
 /**
  * The outbox's own agent.db tables (docs/design/organism-outbox.md 3.2). This is the agent server's SQLite, migrated by the module like the tasks and
@@ -20,6 +20,13 @@ import type { ComposeDecision, ComposeMeme, ComposerNote, ComposerNoteKind, Mate
 export type MaterialState = "buffered" | "held" | "composing" | "awaiting_check" | "sent" | "dropped" | "untold" | "withheld" | "unknown";
 /** How a moment ended: its decision was carried out, or the composer failed and the fallback ran (answers sent as written, the rest held). */
 export type MomentState = "decided" | "sent" | "held" | "nothing" | "fallback" | "withheld" | "unknown" | "failed" | "dropped";
+
+/** Current outbox disposition for all material buffered under one turn id (such as a free-time ask). */
+export interface OutboxAskOutcome {
+  state: "sent" | "waiting" | "dropped" | "unknown";
+  sentAt: number | null;
+  reason: string | null;
+}
 
 /**
  * The exact bytes of a message the composer may not rewrite (R149): an approval card with its buttons (AU03), an owner-only action result in fixed server
@@ -44,6 +51,11 @@ export interface FixedPiece {
   recordText?: string;
   /** A reply's file (or its artifact link): the name the delivery hook is told once it is sent, so a skill's file going out is that skill's send (MLY-407). */
   fileName?: string;
+  /**
+   * An offered morning-brief video (held for the person's answer): the chat's one brief video of this day (SD28) is claimed by the send that takes it out,
+   * under the piece's turn and file, and settled from that send's outcome. Stored, so a restart keeps it.
+   */
+  briefDay?: string;
 }
 
 export interface NewMaterial {
@@ -84,9 +96,18 @@ export interface NewMaterial {
   at: number;
   /**
    * A meme the composer's pass prepared (origin "composer" only; the outbox drops it from any other piece): the next send that names this piece and has no
-   * meme of its own carries it, screened like any meme (the memes lane's `withPreparedMeme`).
+   * meme of its own carries it, like any meme (the memes lane's `withPreparedMeme`).
    */
   meme?: ComposeMeme | null;
+  /**
+   * What the wake-up or event subscription a turn answered was set for: its stored prompt (model-written when it was made, so data). Kept only on a schedule or
+   * event piece; the composer's prompt shows it escaped and cut (`wakeupClause`).
+   */
+  wakeupFor?: string | null;
+  /** A task's result the worker typed as confirming what they were told and owing nothing (`TaskDelivery.confirmsTold`; origin task only). */
+  confirmsTold?: boolean;
+  /** Free time's typed mark on its own words (set only by free-time.ts through deliverServerReply, never from words): the composer's line names it. */
+  freeTime?: FreeTimeFact | null;
 }
 
 export interface MaterialRow extends NewMaterial {
@@ -110,16 +131,33 @@ export interface FrozenMoment {
 }
 
 /**
- * The composer gave no usable answer. `screened` is the machinery screen's verdict on each piece that answers the person (by material key), judged before the
- * decision was frozen, so a replay acts on the same verdicts: `clean` goes as written, `system` is replaced by a fixed human line, `unavailable` (or no verdict:
- * a moment frozen before the screen existed) waits for a judgement behind a fixed wait line. Absent with no screen wired (a scripted test composer).
- * `verbatim`: no composer and no screen were asked (an inspector nudge conversation, `OPERATOR_NUDGE_CAUSE`): every piece goes as its turn wrote it, at once.
+ * The composer gave no usable answer: the pieces that answer the person go as their turns wrote them. `verbatim`: no composer was asked (an inspector nudge
+ * conversation, `OPERATOR_NUDGE_CAUSE`): every piece goes as its turn wrote it, at once. A decision frozen by older code may still carry the machinery screen's
+ * fields (`screened`, `plains`, `lineLang`, `again`; removed 2026-11-23, R68); they are not read.
  */
-export interface FallbackDecision { action: "fallback"; cause: string; oneText?: true; verbatim?: true; screened?: Record<string, "clean" | "system" | "unavailable">; plains?: Record<string, string>; lineLang?: "he" | "en"; again?: true }
+export interface FallbackDecision { action: "fallback"; cause: string; oneText?: true; verbatim?: true; underWay?: string[] }
 
 export const OUTBOX_RETENTION_MS = 14 * 24 * 3_600_000;
 /** How long a correction waits for a check before it is offered to the composer anyway, marked unchecked: never kept from the person forever (LN03). */
 export const CHECK_WAIT_MS = 6 * 3_600_000;
+
+/**
+ * The key suffixes of the server's own lines that the router buffers under a turn (`Router.bufferLine`, `<turn>:<suffix>`, origin of the turn): the queued
+ * line (`ack`), the stuck-turn line (`dropped`) and the onboarding
+ * audit's first-reply line beside a message the composer answers (`audit`). The router's suffix parameter is typed by this list, so a new server line
+ * cannot be added without it (`OutboxStore.starterSent` never counts them).
+ */
+export const SERVER_LINE_SUFFIXES = ["ack", "dropped", "audit"] as const;
+export type ServerLineSuffix = (typeof SERVER_LINE_SUFFIXES)[number];
+
+/**
+ * A person's message handed to the composer to answer itself (`Router.composerAnswers`, key `<turn>:ask`, origin of the turn; Omer R104): no turn wrote
+ * words for it, so its text is the server's note of what the composer answers from (their message and what the chat holds), never words to
+ * send. The key is the server's own, so this is structure, never meaning. Its writer is the composer: it is never sent back for a rework, and a composer that
+ * fails tells them the answer was lost instead of sending the note.
+ */
+export const ASK_SUFFIX = "ask";
+export const isAskPiece = (key: string): boolean => key.endsWith(`:${ASK_SUFFIX}`);
 
 export function migrateOutbox(db: Database.Database): void {
   db.exec(`CREATE TABLE IF NOT EXISTS outbox_material (
@@ -132,6 +170,8 @@ export function migrateOutbox(db: Database.Database): void {
   if (!(db.prepare("PRAGMA table_info(outbox_material)").all() as { name: string }[]).some((column) => column.name === "failed_since")) db.exec("ALTER TABLE outbox_material ADD COLUMN failed_since INTEGER");
   db.exec("CREATE INDEX IF NOT EXISTS outbox_material_conversation_idx ON outbox_material (brand_id, channel, conversation_id, state)");
   db.exec("CREATE INDEX IF NOT EXISTS outbox_material_due_idx ON outbox_material (state, hold_until)");
+  // A person's conversation turn writes origin `chat`; rows written before it was named so carry the old word once.
+  db.exec("UPDATE outbox_material SET origin = 'chat' WHERE origin = 'front'");
   db.exec(`CREATE TABLE IF NOT EXISTS outbox_moments (
     moment_id TEXT PRIMARY KEY,
     brand_id TEXT NOT NULL, channel TEXT NOT NULL, conversation_id TEXT NOT NULL,
@@ -147,6 +187,9 @@ export function migrateOutbox(db: Database.Database): void {
   if (!columns.some((column) => column.name === "fixed_json")) db.exec("ALTER TABLE outbox_material ADD COLUMN fixed_json TEXT");
   if (!columns.some((column) => column.name === "run_id")) db.exec("ALTER TABLE outbox_material ADD COLUMN run_id TEXT");
   if (!columns.some((column) => column.name === "meme_json")) db.exec("ALTER TABLE outbox_material ADD COLUMN meme_json TEXT");
+  if (!columns.some((column) => column.name === "wakeup_for")) db.exec("ALTER TABLE outbox_material ADD COLUMN wakeup_for TEXT");
+  if (!columns.some((column) => column.name === "confirms_told")) db.exec("ALTER TABLE outbox_material ADD COLUMN confirms_told INTEGER NOT NULL DEFAULT 0");
+  if (!columns.some((column) => column.name === "free_time_json")) db.exec("ALTER TABLE outbox_material ADD COLUMN free_time_json TEXT");
   // The composer's own session per conversation (docs/design/composer-agent.md): the engine session it resumes, its counters and the summary carried over a
   // rollover. Its notebook: what it keeps about the person, per conversation. Both live here only, never on the brand's machine.
   db.exec(`CREATE TABLE IF NOT EXISTS composer_sessions (
@@ -164,15 +207,29 @@ export function migrateOutbox(db: Database.Database): void {
 export interface ComposerSessionRecord { sessionId: string | null; startedAt: number | null; turns: number; contextTokens: number; summary: string | null; /** When it was last saved (read only; set by the store). */ updatedAt?: number }
 /** At most this many live notes are kept per conversation; adding past it retires the oldest. */
 export const NOTES_KEPT = 60;
-const NOTE_KINDS: readonly ComposerNoteKind[] = ["pattern", "promise", "tone", "offer", "meme", "other"];
+const NOTE_KINDS: readonly ComposerNoteKind[] = ["pattern", "promise", "tone", "offer", "question", "meme", "other"];
 
 interface MaterialDbRow {
   key: string; brand_id: string; channel: string; conversation_id: string; member_id: string | null; turn_id: string; kind: string; text: string; lang: string | null; voice_name: string | null;
   origin: string; answers_message_id: string | null; checked: number; pending_ids_json: string; created_at: number; state: string; hold_until: number | null; holds: number;
-  moment_id: string | null; reason: string | null; failed_since: number | null; corrects: number; basis: string | null; task_id: string | null; run_id: string | null; reply_to: string | null; reworks: number | null; fixed_json: string | null; meme_json: string | null;
+  moment_id: string | null; reason: string | null; failed_since: number | null; corrects: number; basis: string | null; task_id: string | null; run_id: string | null; reply_to: string | null; reworks: number | null; fixed_json: string | null; meme_json: string | null; wakeup_for: string | null; free_time_json: string | null; confirms_told: number | null;
 }
 
 /** A stored prepared meme read back: a template id and its lines, or null for anything else (never trusted further than its shape). */
+/** A stored free-time mark, read strictly: anything else is no mark. */
+function freeTimeOf(text: string | null): FreeTimeFact | null {
+  if (!text) return null;
+  try {
+    const value = JSON.parse(text) as { kind?: unknown; asked?: unknown; partly?: unknown };
+    const partly = value.partly === true ? { partly: true as const } : {};
+    if (value.kind === "ask") return { kind: "ask", ...partly };
+    if (value.kind === "tell") return { kind: "tell", asked: typeof value.asked === "string" && value.asked ? value.asked : null, ...partly };
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function memeOf(text: string | null): ComposeMeme | null {
   if (!text) return null;
   try {
@@ -182,6 +239,11 @@ function memeOf(text: string | null): ComposeMeme | null {
     return null;
   }
 }
+
+/** A piece a wake-up or an event subscription's turn wrote: the only pieces that carry what it was set for. */
+const wakeupOrigin = (origin: string): boolean => origin === "schedule" || origin === "event";
+/** The stored bound of `wakeup_for`; the prompt shows far less (`wakeupClause`). */
+const WAKEUP_FOR_STORED = 2000;
 
 function toMaterial(row: MaterialDbRow): MaterialRow {
   return {
@@ -204,6 +266,9 @@ function toMaterial(row: MaterialDbRow): MaterialRow {
     replyTo: row.reply_to,
     reworks: row.reworks ?? 0,
     ...(row.origin === "composer" && memeOf(row.meme_json) ? { meme: memeOf(row.meme_json) } : {}),
+    ...(wakeupOrigin(row.origin) && row.wakeup_for ? { wakeupFor: row.wakeup_for } : {}),
+    ...(freeTimeOf(row.free_time_json) ? { freeTime: freeTimeOf(row.free_time_json) } : {}),
+    ...(row.origin === "task" && row.confirms_told === 1 ? { confirmsTold: true } : {}),
     pendingIds: JSON.parse(row.pending_ids_json) as string[],
     at: row.created_at,
     state: row.state as MaterialState,
@@ -222,21 +287,23 @@ export class OutboxStore {
 
   /** Stores a piece of material unless its key is already stored (a replay of the same turn): true when it is new. */
   add(material: NewMaterial): boolean {
-    const result = this.db.prepare(`INSERT OR IGNORE INTO outbox_material (key, brand_id, channel, conversation_id, member_id, turn_id, kind, text, lang, voice_name, origin, answers_message_id, checked, corrects, basis, task_id, run_id, reply_to, reworks, pending_ids_json, created_at, fixed_json, meme_json, state, holds)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'buffered', 0)`).run(
+    const result = this.db.prepare(`INSERT OR IGNORE INTO outbox_material (key, brand_id, channel, conversation_id, member_id, turn_id, kind, text, lang, voice_name, origin, answers_message_id, checked, corrects, basis, task_id, run_id, reply_to, reworks, pending_ids_json, created_at, fixed_json, meme_json, wakeup_for, free_time_json, confirms_told, state, holds)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'buffered', 0)`).run(
       material.key, material.conversation.brandId, material.conversation.channel, material.conversation.conversationId, material.memberId, material.turnId, material.kind,
-      material.text, material.lang, material.voiceName, material.origin, material.answersMessageId, material.checked ? 1 : 0, material.corrects ? 1 : 0, material.basis ?? null, material.taskId ?? null, material.runId ?? null, material.replyTo ?? null, material.reworks ?? 0, JSON.stringify(material.pendingIds), material.at, material.kind === "fixed" && material.fixed ? JSON.stringify(material.fixed) : null, material.origin === "composer" && material.meme ? JSON.stringify({ template: material.meme.template, lines: material.meme.lines }) : null);
+      material.text, material.lang, material.voiceName, material.origin, material.answersMessageId, material.checked ? 1 : 0, material.corrects ? 1 : 0, material.basis ?? null, material.taskId ?? null, material.runId ?? null, material.replyTo ?? null, material.reworks ?? 0, JSON.stringify(material.pendingIds), material.at, material.kind === "fixed" && material.fixed ? JSON.stringify(material.fixed) : null, material.origin === "composer" && material.meme ? JSON.stringify({ template: material.meme.template, lines: material.meme.lines }) : null, wakeupOrigin(material.origin) && material.wakeupFor ? material.wakeupFor.slice(0, WAKEUP_FOR_STORED) : null,
+      material.freeTime ? JSON.stringify({ ...(material.freeTime.kind === "tell" ? { kind: "tell", asked: material.freeTime.asked } : { kind: "ask" }), ...(material.freeTime.partly ? { partly: true } : {}) }) : null,
+      material.origin === "task" && material.confirmsTold ? 1 : 0);
     return result.changes === 1;
   }
 
   /**
    * What is ready for a moment in this conversation: buffered material, held material that is due, material of a moment left `composing` (by a crash, or
    * waiting for a check that could not be made: a turn's flush tries it again at once, the tick at its `hold_until`), and a correction whose wait for a
-   * check ran out. Oldest first.
+   * check ran out. Oldest first; within one millisecond in the order buffered (a turn's live words before the server's line on its intents).
    */
   ready(key: ConversationKey, now: number): MaterialRow[] {
     return (this.db.prepare(`SELECT * FROM outbox_material WHERE brand_id = ? AND channel = ? AND conversation_id = ?
-      AND (state IN ('buffered', 'composing') OR (state = 'held' AND hold_until <= ?) OR (state = 'awaiting_check' AND created_at <= ?)) ORDER BY created_at, key`)
+      AND (state IN ('buffered', 'composing') OR (state = 'held' AND hold_until <= ?) OR (state = 'awaiting_check' AND created_at <= ?)) ORDER BY created_at, rowid`)
       .all(key.brandId, key.channel, key.conversationId, now, now - CHECK_WAIT_MS) as MaterialDbRow[]).map(toMaterial);
   }
 
@@ -244,6 +311,27 @@ export class OutboxStore {
   heldOfTask(key: ConversationKey, taskId: string, reason: string): string[] {
     return (this.db.prepare(`SELECT key FROM outbox_material WHERE brand_id = ? AND channel = ? AND conversation_id = ? AND state = 'held' AND task_id = ? AND reason = ?`)
       .all(key.brandId, key.channel, key.conversationId, taskId, reason) as { key: string }[]).map((row) => row.key);
+  }
+
+  /** Deletes these pieces while they are still held (an offer withdrawn before anyone saw it, so the same keys can be stored again); returns how many went. */
+  deleteHeld(keys: readonly string[]): number {
+    const statement = this.db.prepare("DELETE FROM outbox_material WHERE key = ? AND state = 'held'");
+    let deleted = 0;
+    this.db.transaction(() => { for (const key of keys) deleted += statement.run(key).changes; })();
+    return deleted;
+  }
+
+  /** Sets the stored messages these pieces answer (an offer's pieces take the message that may accept it). */
+  setPendingIds(keys: readonly string[], pendingIds: readonly string[]): void {
+    const statement = this.db.prepare("UPDATE outbox_material SET pending_ids_json = ? WHERE key = ?");
+    const json = JSON.stringify(pendingIds);
+    this.db.transaction(() => { for (const key of keys) statement.run(json, key); })();
+  }
+
+  /** The states of this conversation's pieces of one turn (a server reply's delivery id gives its turn): what became of what an offer put here. */
+  statesOfTurn(key: ConversationKey, turnId: string): { key: string; state: MaterialState; reason: string | null }[] {
+    return this.db.prepare(`SELECT key, state, reason FROM outbox_material WHERE brand_id = ? AND channel = ? AND conversation_id = ? AND turn_id = ? ORDER BY created_at, key`)
+      .all(key.brandId, key.channel, key.conversationId, turnId) as { key: string; state: MaterialState; reason: string | null }[];
   }
 
   /** This conversation's pieces a routine run wrote that are held for `reason` (sent back to that run for a rework). */
@@ -283,6 +371,12 @@ export class OutboxStore {
   parked(key: ConversationKey): MaterialRow[] {
     return (this.db.prepare(`SELECT * FROM outbox_material WHERE brand_id = ? AND channel = ? AND conversation_id = ? AND state = 'held' AND hold_until = ? ORDER BY created_at, key`)
       .all(key.brandId, key.channel, key.conversationId, Number.MAX_SAFE_INTEGER) as MaterialDbRow[]).map(toMaterial);
+  }
+
+  /** This conversation's held pieces held for `reason`, due or not, oldest first (the outbox's pieces waiting for their turn's work, R22). */
+  heldFor(key: ConversationKey, reason: string): MaterialRow[] {
+    return (this.db.prepare(`SELECT * FROM outbox_material WHERE brand_id = ? AND channel = ? AND conversation_id = ? AND state = 'held' AND reason = ? ORDER BY created_at, key`)
+      .all(key.brandId, key.channel, key.conversationId, reason) as MaterialDbRow[]).map(toMaterial);
   }
 
   /** The brands that have material still waiting (buffered, held or composing). */
@@ -340,6 +434,84 @@ export class OutboxStore {
   sentAt(turnId: string): number | null {
     const row = this.db.prepare("SELECT MIN(COALESCE(o.finished_at, o.created_at)) AS at FROM outbox_material m JOIN outbox_moments o ON o.moment_id = m.moment_id WHERE m.turn_id = ? AND m.state = 'sent' AND o.state = 'sent'").get(turnId) as { at: number | null };
     return row.at;
+  }
+
+  /**
+   * The outbox's current disposition for a turn's buffered material (such as a free-time ask):
+   * - `sent`: at least one piece reached the gateway (`m.state = 'sent'`), with the earliest send timestamp;
+   * - `unknown`: no piece is confirmed sent, and at least one ended in an unknown send outcome (SD02);
+   * - `waiting`: still in flight (`buffered`, `held`, `composing`, `awaiting_check`);
+   * - `dropped`: every piece reached a terminal non-delivery state (`dropped`, `untold`, `withheld`), with the most specific reason
+   *   (`drop:*` first, `"nothing"` when its moment finished `"nothing"`, else `withheld` / `untold` / stored reason);
+   * - `null`: the outbox holds no material for this turn.
+   */
+  askOutcome(turnId: string): OutboxAskOutcome | null {
+    const rows = this.db.prepare(`SELECT m.state AS state, m.reason AS reason, m.created_at AS created_at,
+      o.state AS moment_state, o.finished_at AS finished_at, o.created_at AS moment_created_at
+      FROM outbox_material m LEFT JOIN outbox_moments o ON o.moment_id = m.moment_id
+      WHERE m.turn_id = ? ORDER BY m.created_at ASC, m.key ASC`).all(turnId) as {
+      state: MaterialState;
+      reason: string | null;
+      created_at: number;
+      moment_state: MomentState | null;
+      finished_at: number | null;
+      moment_created_at: number | null;
+    }[];
+    if (rows.length === 0) return null;
+    const sent = rows.filter((row) => row.state === "sent");
+    if (sent.length > 0) {
+      const sentAt = Math.min(...sent.map((row) => row.finished_at ?? row.moment_created_at ?? row.created_at));
+      return { state: "sent", sentAt, reason: null };
+    }
+    const unknown = rows.find((row) => row.state === "unknown");
+    if (unknown) return { state: "unknown", sentAt: null, reason: unknown.reason ?? "unknown" };
+    const waiting = rows.find((row) => row.state === "buffered" || row.state === "held" || row.state === "composing" || row.state === "awaiting_check");
+    if (waiting) return { state: "waiting", sentAt: null, reason: waiting.reason };
+    const explicitDrop = rows.find((row) => row.reason?.startsWith("drop:"));
+    if (explicitDrop) return { state: "dropped", sentAt: null, reason: explicitDrop.reason };
+    const nothingMoment = rows.find((row) => row.state === "dropped" && row.moment_state === "nothing");
+    if (nothingMoment) return { state: "dropped", sentAt: null, reason: "nothing" };
+    const withheld = rows.find((row) => row.state === "withheld");
+    if (withheld) return { state: "dropped", sentAt: null, reason: withheld.reason ?? "withheld" };
+    const untold = rows.find((row) => row.state === "untold");
+    if (untold) return { state: "dropped", sentAt: null, reason: untold.reason ?? "untold" };
+    return { state: "dropped", sentAt: null, reason: rows.find((row) => row.reason)?.reason ?? rows[0]!.state };
+  }
+
+  /**
+   * The newest piece of this conversation, other than `piece`, that carried a check's own result and was SENT, with when its moment finished: the recorded fact
+   * that lets an answer be dropped as a repeat. Only a check's RESULT counts (origin `task`): the same check's, or another check's answering the same message of
+   * theirs. A worker's live words (origin `relay`: a connect ask, a progress line), a server line (a queued or holding line), the words of the turn that started
+   * the check (origin `chat`) and a fixed piece never count, whatever they answer, and neither does a lost line (`:lost`, rows written before 2026-11-24, kept up to the 14-day retention): a result that
+   * repeats live words costs a longer message, a dropped one the answer they waited for.
+   * A piece held, dropped (an ack_only drop included), withheld, untold or of unknown outcome is not sent and never counts.
+   */
+  sentAnswer(key: ConversationKey, piece: Pick<MaterialRow, "key" | "answersMessageId" | "taskId">): { key: string; at: number } | null {
+    if (piece.answersMessageId === null) return null;
+    const row = this.db.prepare(`SELECT m.key AS key, COALESCE(o.finished_at, o.created_at, m.created_at) AS at FROM outbox_material m LEFT JOIN outbox_moments o ON o.moment_id = m.moment_id
+      WHERE m.brand_id = ? AND m.channel = ? AND m.conversation_id = ? AND m.state = 'sent' AND m.key <> ? AND m.key NOT LIKE '%:lost' AND m.kind <> 'fixed'
+        AND m.origin = 'task'
+        AND ((? IS NOT NULL AND m.task_id = ?) OR m.answers_message_id = ?) ORDER BY at DESC LIMIT 1`)
+      .get(key.brandId, key.channel, key.conversationId, piece.key, piece.taskId ?? null, piece.taskId ?? null, piece.answersMessageId) as { key: string; at: number } | undefined;
+    return row ?? null;
+  }
+
+  /**
+   * When the words of the turn that started this result's check reached them: the newest piece of origin `chat` of that turn (its task's `originTurnId`), or
+   * answering the same message, that is SENT in a SENT moment. Only the turn's own words: never a server line the router buffers under that turn
+   * (`<turn>:<SERVER_LINE_SUFFIXES>`, origin chat but the server's words: the queued line, the stuck line), never a fixed piece, and never a piece held, dropped (an `ack_only` drop included), withheld or unknown.
+   * A recorded fact, not a result: whether the result adds anything to those words is the composer's judgement (coordinator 2026-11-23, push 11).
+   */
+  starterSent(key: ConversationKey, piece: Pick<MaterialRow, "answersMessageId">, originTurnId: string | null): { key: string; at: number; fromState: boolean } | null {
+    if (piece.answersMessageId === null) return null;
+    const serverLines = SERVER_LINE_SUFFIXES.map(() => "m.turn_id || ?").join(", ");
+    const row = this.db.prepare(`SELECT m.key AS key, COALESCE(o.finished_at, o.created_at) AS at, CASE WHEN m.basis = 'state' THEN 1 ELSE 0 END AS from_state FROM outbox_material m JOIN outbox_moments o ON o.moment_id = m.moment_id
+      WHERE m.brand_id = ? AND m.channel = ? AND m.conversation_id = ? AND m.state = 'sent' AND o.state = 'sent' AND m.origin = 'chat' AND m.kind <> 'fixed'
+        AND m.key NOT LIKE '%:lost' AND m.key NOT IN (${serverLines})
+        AND (m.answers_message_id = ? OR (? IS NOT NULL AND m.turn_id = ?)) ORDER BY at DESC, from_state DESC LIMIT 1`)
+      .get(key.brandId, key.channel, key.conversationId, ...SERVER_LINE_SUFFIXES.map((suffix) => `:${suffix}`), piece.answersMessageId, originTurnId, originTurnId) as { key: string; at: number; from_state: number } | undefined;
+    // `fromState`: those words were given from state (the turn's typed basis), before the check ran (delivery review D14 of 92b834e81).
+    return row ? { key: row.key, at: row.at, fromState: row.from_state === 1 } : null;
   }
 
   /** Pieces this turn buffered that are still waiting to go out: words the outbox took from the turn and owes the person. */

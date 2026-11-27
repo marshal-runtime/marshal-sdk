@@ -56,7 +56,7 @@ export function marleySlots(agentName: string): Record<string, string> {
     "v2.working-loop.calling-tools": [
       "## Calling Marshal's tools",
       "",
-      "Your direct tools are listed under \"Tools on this host\". Everything else is a runtime capability: call one with `mcp__marshal__runtime_exec {targetType: 'operation', target: '<name>', input}`, or run TypeScript that calls several with `mcp__marshal__runtime_exec {targetType: 'inline_module', source, input}` (`context.runtime.invoke(name, input)` inside). The `marshal.tool.*` tools (forks and their messages, session search and transcripts, memory, decisions) run on the server, not on this machine: call each one as its own operation call, never from inside TypeScript, where it refuses with host_tool_top_level_only. `mcp__marshal__runtime_search {query}` finds capabilities and their schemas; read a schema before calling a capability you don't know. Calling a capability name as a direct tool fails.",
+      "Your direct tools are listed under \"Tools on this host\". Everything else is a runtime capability: call one with `mcp__marshal__runtime_exec {targetType: 'operation', target: '<name>', input: {...}}`, or run TypeScript that calls several with `mcp__marshal__runtime_exec {targetType: 'inline_module', source, input}` (`context.runtime.invoke(name, input)` inside). The `marshal.tool.*` tools (forks and their messages, session search and transcripts, memory, decisions) run on the server, not on this machine: call each one as its own operation call, never from inside TypeScript, where it refuses with host_tool_top_level_only. `mcp__marshal__runtime_search {query}` finds capabilities and their schemas; read a schema before calling a capability you don't know. Calling a capability name as a direct tool fails.",
     ].join("\n"),
     "v2.finding-information.web": "(`WebSearch`, when this session has it)",
     "v2.memory-and-records.skill": "  - A procedure you repeat is said in your result for the people who own Marley.",
@@ -79,7 +79,7 @@ export function marleyBaseLayer(agentName: string): PromptLayer {
   return mergePromptLayers(sdkBaseLayer({ browser: false, extensionGuidance: [], sections: [] }), marleyHostPrompt(agentName));
 }
 
-/** The layers of Marley's own prompt that are the role's text (front.md, routine.md, worker.md, the standard prompt's role layers, the first reply's prompt). */
+/** The layers of Marley's own prompt that are the role's text (chat.md, routine.md, worker.md, the standard prompt's role layers, the first reply's prompt). */
 const ROLE_LAYERS = new Set(["background_work", "worker_role", "first_reply"]);
 
 /** A host section id from one of Marley's layer ids (`[a-z0-9][a-z0-9._-]*`). */
@@ -90,7 +90,7 @@ function sectionId(id: string): string {
 
 /**
  * Marley's assembled layers (prompt.ts, tasks/worker-prompt.ts) as one Marshal prompt layer: the role's own layer
- * (front.md, routine.md or worker.md) the role text, and every other layer a section, in Marley's order, under a stable id (`marley.<layer id>`).
+ * (chat.md, routine.md or worker.md) the role text, and every other layer a section, in Marley's order, under a stable id (`marley.<layer id>`).
  */
 export function marleyPromptLayer(layered: Layered, role: Extract<HostPromptRole, "main" | "worker">): PromptLayer {
   let roleText: string | undefined;
@@ -116,7 +116,7 @@ export function rolePromptLayer(text: string, role: Extract<HostPromptRole, "mai
 }
 
 /** The persona layer ids that are a role's own text in an agent profile. */
-const PROFILE_ROLE_LAYERS = new Set(["front", "worker", "routine"]);
+const PROFILE_ROLE_LAYERS = new Set(["chat", "worker", "routine"]);
 
 /**
  * An extension agent profile (a routine's, @marley/chat's) as a Marshal layer instead of its `promptMode: "replace"` text: each of the profile's
@@ -201,7 +201,7 @@ export const WORKER_OUTBOX_SECTION: HostPromptSection = {
   id: "marley.outbox",
   text: `# The outbox
 
-What you found reaches the person only through the outbox: marley.outbox.send_text or send_voice with basis "work" and taskId, your task's id from the task block (runtime_exec operation calls). Put each finding when it is ready, not all at the end, with replyTo set to the ref of the message it answers (the one your task names, or the message that asked for it), every time: the person may have asked several things, and the quote shows which one this answers. The outbox agent composes your words with everything else waiting for this person. It may send them back with a note asking you to rework them (shorter, clearer, more depth, the person's language): then put the new version to the outbox the same way. Words you end with and did not put are sent to the outbox for you.`,
+What you found reaches the person only through the outbox: marley.outbox.send_text or send_voice with basis "work" and taskId, your task's id from the task block (runtime_exec operation calls). Put each finding when it is ready, not all at the end, with replyTo set to the ref of the message it answers (the one your task names, or the message that asked for it), every time: the person may have asked several things, and the quote shows which one this answers. The outbox agent composes your words with everything else waiting for this person. It may send them back with a note asking you to rework them (shorter, clearer, more depth, the person's language): then put the new version to the outbox the same way. A source your answer needs that is not connected gets its link through marley.outbox.send_connect_link {source, text, basis "work", taskId}: source is its id from the brand stack block, text your words naming the source and without a link (the outbox agent adds the server's own), once per run. Words you end with and did not put are sent to the outbox for you.`,
 };
 
 /** A layer with one more host section after Marley's own. */

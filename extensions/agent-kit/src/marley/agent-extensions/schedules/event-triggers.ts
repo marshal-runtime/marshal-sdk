@@ -14,6 +14,7 @@ import {
 
 import type { Logger } from "../../logger.js";
 import { failureFields } from "../../operation-error.js";
+import { jobRevisionNote } from "../../state/metric-revisions.js";
 import type { ConversationKey, Store } from "../../store.js";
 import { isBrandEventName } from "../brand-events-contract.js";
 import { eventText, storeSystemMessage } from "./deliver.js";
@@ -224,7 +225,7 @@ export class EventSubscriptionTriggers {
         target: sub.target,
         origin: EVENT_ORIGIN,
         memberId: sub.createdByMember,
-        text: eventText({ subscriptionId: sub.id, event: current.event, summary: summarize(current.event, current.payload), prompt: sub.prompt }),
+        text: eventText({ subscriptionId: sub.id, event: current.event, summary: summarize(current.event, current.payload), prompt: sub.prompt, definitions: jobRevisionNote(sub.createdAt, now) }),
         now,
       });
       current.woken.set(`${sub.target.channel}|${sub.target.conversationId}`, targetKey(current.brandId, sub.target));

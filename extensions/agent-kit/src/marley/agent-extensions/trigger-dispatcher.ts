@@ -193,9 +193,12 @@ export class TriggerDispatcher {
     return this.deps.engine.fire(brandId, routineId, fire);
   }
 
-  /** A gate's awaited start (free time, the dream, the store check). */
-  startAwaited(routineId: string, request: GatedRunRequest): Promise<GatedRunResult> {
-    return this.deps.engine.runGated(routineId, request);
+  /**
+   * A gate's awaited start (free time, the dream, the store check, competitor analyze and advise). The run is carried across a restart: one the restart
+   * cut is started again by its gate (routine-engine.ts recoverAwaited); `memo` is what that gate needs for it and cannot read back.
+   */
+  startAwaited(routineId: string, request: GatedRunRequest, memo?: Record<string, string>): Promise<GatedRunResult> {
+    return this.deps.engine.runGated(routineId, request, { carry: true, ...(memo ? { memo } : {}) });
   }
 
   private async subscribers(event: string, brandId: string, payload: Record<string, unknown>): Promise<{ routineId: string; brand: boolean }[]> {

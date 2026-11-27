@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/sandbox/brain-tokens.ts at 7110e58c8: only brainAccount, brainScopesFor, iamTokenMinter, STAGING_BRAIN_SCOPES, MintedToken.
+// Extract of zygstinct apps/agent-server/src/sandbox/brain-tokens.ts at 854edecba: only brainAccount, brainScopesFor, iamTokenMinter, STAGING_BRAIN_SCOPES, MintedToken.
 import type { FetchFn, TokenSource } from "../gcp.js";
 
 const BRAND_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;

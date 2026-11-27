@@ -1,8 +1,9 @@
-// Extract of zygstinct apps/agent-server/src/brand-stack.ts at 7110e58c8: only BrandStack:declare.
-import { type ConnectorProvider } from "@zygstinct/shared";
+// Extract of zygstinct apps/agent-server/src/brand-stack.ts at 854edecba: only BrandStack:declare.
+import { READY_SOURCES, type ConnectorProvider } from "@zygstinct/shared";
 import type { Logger } from "./logger.js";
 import type { ConversationKey, Store } from "./store.js";
 import { type ConfirmJudge } from "./stack-confirm.js";
+import { type SetAsideRole } from "./connect-attempts.js";
 import { canonical } from "./connector-requests.js";
 import { signupOwnerAnswerOf, type BrandDirectory } from "./directory.js";
 
@@ -69,7 +70,7 @@ export const STACK_TOOLS: readonly StackTool[] = [
   { id: "northbeam", label: "Northbeam", pillar: "attribution", support: "none", vendors: ["northbeam"] },
   { id: "elevar", label: "Elevar", pillar: "attribution", support: "none", vendors: ["elevar"] },
   { id: "klaviyo", label: "Klaviyo", pillar: "email_sms", support: "data", provider: "klaviyo", vendors: ["klaviyo"] },
-  { id: "flashy", label: "Flashy", pillar: "email_sms", support: "connector", provider: "flashy" },
+  { id: "flashy", label: "Flashy", pillar: "email_sms", support: "data", provider: "flashy" },
   { id: "attentive", label: "Attentive", pillar: "email_sms", support: "none", vendors: ["attentive"] },
   { id: "postscript", label: "Postscript", pillar: "email_sms", support: "none", vendors: ["postscript"] },
   { id: "hubspot", label: "HubSpot", pillar: "email_sms", support: "none", vendors: ["hubspot"] },
@@ -115,6 +116,10 @@ export interface PillarTool {
   support: Support;
   sources: ToolSource[];
   startedAt?: string;
+  /** `history`: the member's answer was read by the server from their past messages (stack-history.ts), not given in a live turn; it counts as known. */
+  saidIn?: "history";
+  /** Connected, a source a sync fills (READY_SOURCES), and no completed sync on its connection row yet: its data may not be there (stack-facts.ts says so). */
+  noSyncYet?: true;
 }
 
 export interface PillarState {
@@ -149,7 +154,21 @@ export interface BrandStackSnapshot {
   scanAt: string | null;
   /** A source of the brand is connected (it has synced): a brand with no onboarding week on record then starts it (onboardingWeek). */
   synced: boolean;
+  /**
+   * Every connection that waits for a person (connect-attempts.ts): a connect started and not finished, a failed one, or a source that needs
+   * reconnecting, with the web user who started it (`by`, null when the row does not say). The server's key for whose it is (`ownConnects`); it is
+   * never shown to a model (`stackDetail` leaves it out). A source that was set aside or disconnected is not in it.
+   */
+  attempts: { provider: string; state: "connecting" | "failed" | "needs reconnecting"; by: string | null }[];
+  /** The sources a member set aside as not relevant (marley.stack.drop), while that holds: none of them is in the pillars or in any ask. */
+  setAside: string[];
 }
+
+/** Whose an open connect is for one chat: the member who started it, or the brand's signup owner when the row names nobody (once). */
+export type OwnRole = "attempter" | "owner";
+
+/** By source id: the unfinished connects and reconnects a member's own direct chat may raise (BrandStack.ownConnects). */
+export type OwnConnects = ReadonlyMap<string, OwnRole>;
 
 export const STUCK_AFTER_DAYS = 2;
 
@@ -176,20 +195,23 @@ const MAX_LIST = 2;
 const SPEAKING_MS = 30 * 60_000;
 
 /**
- * What a member's direct chat may carry now, from the server's own record of the asks raised (marley.stack.asked). Only a turn answering their own
- * message carries an ask: their own turn when it cannot just hand off (askGate handsOff), or the turn relaying the result of their own task on a UTC day
+ * What a member's direct chat may carry now, from the server's own record of the asks raised (a sent composer decision's stack_ask, outbox/stack-ask.ts). Only a turn answering their own
+ * message carries an ask: their own turn, or the turn relaying the result of their own task on a UTC day
  * they wrote (the answer a "looking into it" message promised; a wakeup never does), and never on a UTC day one was already raised with them (a connect
  * link the server sent them counts, noteConnectLink). `mode`: `ask` gives one
  * ask (in the onboarding week any such turn; after it, only ASK_GAP_DAYS or more after the last raise), `if_raised` lists the open items to raise
  * only when the talk turns to one of them (after the week, between unprompted asks), `none` gives none. `blocked`: asks never given to them: one
  * raised ASK_DROP_AFTER times with them, and a stuck connect raised with another member in the last STUCK_ELSEWHERE_DAYS days. `raised`: how often
  * each ask was raised with them (the least raised goes first). A pillar any member answered (marley.stack.set) is known brand-wide.
+ * `own`: the unfinished connects that are this member's to hear about (`ownConnects`). A stuck connect is offered only for a source in it, so a gate
+ * built without it (or no gate at all) never asks anyone to finish a connect: only the person who started it is asked (Omer R8.8).
  */
 export interface AskGate {
   mode: "ask" | "if_raised" | "none";
   week: boolean;
   blocked: ReadonlySet<string>;
   raised: ReadonlyMap<string, number>;
+  own?: OwnConnects;
 }
 
 type Query = (sql: string, params: unknown[]) => Promise<Record<string, unknown>[] | null>;
@@ -219,6 +241,11 @@ export interface BrandStackDeps {
    * counts between reads; null is "none", undefined "could not read" (the known zone stays); UTC until one is known.
    */
   timezone?: (brandId: string) => Promise<string | null | undefined> | string | null | undefined;
+  /**
+   * The server's directory, read fresh on each call: the web user behind a member row, the member row behind a web user and the signup owner. It
+   * decides whose an unfinished connect is (`ownConnects`) and who may set one aside (`drop`). Absent: no connect is anybody's, and nothing is dropped.
+   */
+  directory?: Pick<BrandDirectory, "get" | "memberUser" | "userMember" | "signupOwner" | "signupOwnerAnswer">;
   logger: Logger;
   now?: () => number;
 }
@@ -284,6 +311,10 @@ speaks(brandId: string, memberId: string): boolean;
    * ask): a mark counts as a raise only for one of those.
    */
 line(brandId: string, memberId: string, snapshot: BrandStackSnapshot, gate: AskGate): string | null;
+  /** Whether this member's Stack line offered the ask today (`brand_stack_offers`): a chat turn that got the line. */
+offeredToday(brandId: string, memberId: string, ask: string): boolean;
+  /** Whether this member's Stack line offered any ask today: agent.db only, no snapshot read, so a chat answer whose turn got no line costs nothing. */
+offeredAnyToday(brandId: string, memberId: string): boolean;
   /**
    * Records that an ask was raised with a member (key as the Stack line gives it): no other ask that UTC day. Only a mark of an ask the member's line
    * offered that day is a raise, and a raise on a later UTC day than the last counts toward ASK_DROP_AFTER (two marks of one raise are one). A topic the
@@ -304,13 +335,33 @@ noteConnectLink(input: { brandId: string; memberId: string; source: string; at?:
    * does not count toward CONFIRM_MESSAGES (LN06 row G-T-stack-confirm-window). Returns what was recorded; never throws.
    */
 settleConfirm(input: { key: ConversationKey; memberId: string; words: string }): Promise<string[]>;
-  /** The member wrote in their own chat today (a turn the front answers, or one decide-first holds for a check, router.ts): their task's result may carry the ask. */
+  /** The member wrote in their own chat today (a chat turn, router.ts): their task's result may carry the ask. */
 noteWrote(brandId: string, memberId: string): void;
   /**
-   * The ask gate of a member's turn now (see AskGate); `week` is the brand's onboarding week (onboardingWeek). `handsOff`: a front turn that may hand the
-   * work to a worker and say only that it is on it (claude.ts stackLineFor); it carries no ask, so a holding message has none to slip in (parent T8).
+   * The ask gate of a member's turn now (see AskGate); `week` is the brand's onboarding week (onboardingWeek).
    */
-askGate(brandId: string, memberId: string, turn: { reply: boolean; relay?: boolean; week: boolean; handsOff?: boolean }): AskGate;
+askGate(brandId: string, memberId: string, turn: { reply: boolean; relay?: boolean; week: boolean; own?: OwnConnects }): AskGate;
+  /**
+   * The unfinished connects and reconnects that are this member's to hear about, in their own direct chat (Omer R8.8, 2026-11-27: one person's
+   * experiment was raised with every member of the brand). Read fresh on each call, never from a label or a model's word (PM01, SD01):
+   * - `attempter`: the web user who started it (the shared row's `started_by_user_id`) is the user behind this member's own row of this brand;
+   * - `owner`: the row names nobody (every row older than the column), or a user with no row in this brand, and this member is the brand's signup
+   *   owner. An unfinished connect is theirs once: after a stack ask or a connect link for it reached them, it is nobody's again.
+   * Everybody else gets nothing, and so does every chat when the directory cannot answer (logged): no reminder is better than one to the wrong person.
+   * A source that needs reconnecting with no starter on record and no signup owner stays every member's, as before: its data stopped for all of them.
+   */
+ownConnects(brandId: string, memberId: string): Promise<OwnConnects>;
+  private raisedOnce;
+  /**
+   * Sets a source aside as not relevant for the brand (`marley.stack.drop`): from then on it reads as not connected, is in no ask, no pillar and no
+   * offer, until somebody starts its connect again. Only a connect that never became a connection can be set aside (not started, started and not
+   * finished, failed, or disconnected on the website): a connected or broken source is a working connection, and ending that is a disconnect on the
+   * website. Only the person who started the connect, or the brand's signup owner, may; both are read fresh here (the user behind the member's row,
+   * the shared row's starter, the signup owner), and the caller has already established that this member is speaking in their own direct chat.
+   * Nothing in the shared store or the warehouse is written (CN11): the record is agent.db's, with who said it, in which role and when. What a member
+   * said about using this tool, and the asks raised about it, go with it.
+   */
+drop(input: { brandId: string; memberId: string; source: unknown }): Promise<{ ok: true; provider: ConnectorProvider; label: string; role: SetAsideRole } | { ok: false; reason: string }>;
   /**
    * Whether the brand is in its onboarding week now. The week starts at the brand's first finished sync (syncFinished) or, for a brand that synced before
    * this shipped and has no week on record, at its first member turn after (`synced` from the snapshot). A brand that has not synced yet is in its
@@ -338,11 +389,13 @@ recordDetected(input: { brandId: string; storeUrl: unknown; tools: unknown; tags
    * Records a member's answer for one pillar: a known tool, a tool the map does not know (kept by its safe name, support `none`), or "none". The
    * caller supplies the brand and member from the server's own records (session labels and a fresh directory read), never from the input.
    */
-answer(input: { brandId: string; memberId: string; sessionId?: string; pillar: unknown; tool: unknown }): { ok: true; pillar: Pillar; tool: { id: string; label: string; support: Support } } | { ok: false; reason: string };
+answer(input: { brandId: string; memberId: string; sessionId?: string; pillar: unknown; tool: unknown; keepExisting?: boolean }): { ok: true; pillar: Pillar; tool: { id: string; label: string; support: Support } } | { ok: false; reason: string };
   /** Forget the cached snapshot (a ticket was filed, a connection changed). */
 invalidate(brandId: string): void;
   /** The brand's stack now; cached for a minute per brand. Never throws: what could not be read is listed in `unavailable`. */
 read(brandId: string): Promise<BrandStackSnapshot>;
+  /** The brand's stack computed now with no side effect: no ticket filed, nothing cached (the operator's dry run, stack-history.ts). */
+peek(brandId: string): Promise<BrandStackSnapshot>;
   private compute;
   private fileMissing;
   private ticketedOf;
@@ -385,10 +438,17 @@ export function stackLineAsks(snapshot: BrandStackSnapshot, gate?: AskGate): { l
     // named Meta Ads, AppLovin and Microsoft Ads ahead of Klaviyo, Okendo, Recharge and Gorgias).
     open.push({ key: "confirm:site", rank: 0, text: `their site shows ${confirmNamed(snapshot).map((item) => item.label).join(", ")} (not confirmed): ask whether that is right; record each answer with marley.stack.set` });
   }
-  for (const item of snapshot.stuck.slice(0, MAX_LIST)) {
-    open.push({ key: `stuck:${item.tool}`, rank: 1, text: item.state === "failed"
-      ? `their ${item.label} connect failed: ask whether they want to try it again with you`
-      : `their ${item.label} connect was started ${item.startedAt ? shortDay(item.startedAt) : "earlier"} and not finished: ask whether they got stuck and offer to finish it with them` });
+  // A stuck connect is asked only of the person it belongs to (gate.own, BrandStack.ownConnects): the one who started it, or the brand's owner, once,
+  // when the record names nobody. Nobody else is ever asked to finish it (Omer R8.8), and either may say it is not relevant (marley.stack.drop).
+  const roleOf = (tool: string): OwnRole | undefined => { const provider = BY_ID.get(tool)?.provider; return provider ? gate?.own?.get(provider) : undefined; };
+  for (const item of snapshot.stuck.filter((entry) => roleOf(entry.tool) !== undefined).slice(0, MAX_LIST)) {
+    const when = item.startedAt ? shortDay(item.startedAt) : "earlier";
+    const drop = `if they say it is not relevant, drop it with marley.stack.drop {source: "${BY_ID.get(item.tool)!.provider}"} and do not raise it again`;
+    open.push({ key: `stuck:${item.tool}`, rank: 1, text: roleOf(item.tool) === "owner"
+      ? `a ${item.label} connect of the brand ${item.state === "failed" ? "failed" : `was started ${when} and not finished`}, and the record does not say who started it: ask this once whether the brand still wants it, and offer to finish it with them; ${drop}`
+      : item.state === "failed"
+        ? `their ${item.label} connect failed: ask whether they want to try it again with you; ${drop}`
+        : `their ${item.label} connect was started ${when} and not finished: ask whether they got stuck and offer to finish it with them; ${drop}` });
   }
   for (const item of snapshot.connectable.slice(0, MAX_LIST)) open.push({ key: `connect:${item.tool}`, rank: 1, text: `they use ${item.label}, not connected: ask them to connect it and offer the link` });
   if (snapshot.askNext) open.push({ key: `pillar:${snapshot.askNext}`, rank: 2, text: `ask which tool they use for ${PILLAR_LABELS[snapshot.askNext]}; record the answer with marley.stack.set` });
@@ -398,14 +458,13 @@ export function stackLineAsks(snapshot: BrandStackSnapshot, gate?: AskGate): { l
     .sort((a, b) => a.count - b.count || a.rank - b.rank || a.index - b.index);
   if (!asks.length) return { line: null, offered: [] };
   const parts = [`Stack: ${snapshot.known} of ${PILLARS.length} pillars known (detail: marley.stack.get).`];
-  const mark = (ask: { key: string }) => `marley.stack.asked {ask: "${ask.key}"}`;
   if (gate?.mode === "if_raised") {
     // After the week, between unprompted asks: only the person's own message opens one (parent T8: "the conversation touched it" was too loose).
     const shown = asks.slice(0, 3);
-    parts.push(`Only if their own message is about one of these tools or what it does, raise that one at the end of your answer and mark it with ${shown.map((ask) => `${ask.text} (${mark(ask)})`).join("; ")}.`);
+    parts.push(`Only if their own message is about one of these tools or what it does, raise that one at the end of your answer: ${shown.map((ask) => ask.text).join("; ")}.`);
     return { line: parts.join(" "), offered: shown.map((ask) => ask.key) };
   }
   // A turn that may only say it is on it gets no ask at all (askGate handsOff), so the line needs no words against a holding message.
-  parts.push(`Today's ask (at the end of your answer, never on a day they reported a problem): ${asks[0].text}; in the turn you raise it, mark it with ${mark(asks[0])}.`);
+  parts.push(`Today's ask (at the end of your answer, never on a day they reported a problem): ${asks[0].text}.`);
   return { line: parts.join(" "), offered: [asks[0].key] };
 }

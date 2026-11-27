@@ -68,7 +68,7 @@ export function createDaytonaSandbox(host: DaytonaHost): Sandbox {
       const proxyPort = host.proxy.port();
       if (proxyPort === null) throw new ProxyNotStartedError();
       const chat = session.conversation;
-      const opened = host.proxy.open(session.scope, session.runId, { front: Boolean(chat && session.front), chat: chat ? keyString(chat) : null });
+      const opened = host.proxy.open(session.scope, session.runId, { chatTurn: Boolean(chat && session.front), chat: chat ? keyString(chat) : null });
       let port: ReturnType<PortAllocator["take"]>;
       try {
         port = ports.take();

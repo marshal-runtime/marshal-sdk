@@ -5,7 +5,7 @@ import { COMPOSE_JSON_SCHEMA, ComposerError, type ComposeRequest, type Composer,
 
 /**
  * The production composer (docs/design/organism-outbox.md, part B; decision 2: no owner figures go to another provider). Each moment is one no-tool run of the
- * front's model on the brand's own sandbox, through the turn runner's `compose` (claude.ts), with `COMPOSE_SYSTEM` as its system prompt and the moment's
+ * chat role's model on the brand's own sandbox, through the turn runner's `compose` (claude.ts), with `COMPOSE_SYSTEM` as its system prompt and the moment's
  * input as its prompt. The answer is the SDK's structured output against `COMPOSE_JSON_SCHEMA`; the outbox validates it again (`validateDecision`). Every
  * failure is a `ComposerError` whose cause is set from a typed value (an error class, the run's subtype), never from a message (LN02).
  */

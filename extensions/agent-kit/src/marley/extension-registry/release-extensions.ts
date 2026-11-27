@@ -13,8 +13,8 @@ export const RELEASE_EXTENSION_FOR: Readonly<Record<string, { extensionId: strin
   [OWNER_REPORT_DAILY]: { extensionId: "@marley/daily-brief", agentId: "daily-brief" },
   // Free time: reviews the day's runs and proposes what worked (a release routine with no routine_specs row).
   dream: { extensionId: "@marley/free-time", agentId: "dream" },
-  // The chat itself: the front and the background worker are the two agents of @marley/chat (agent-extensions/chat-profile.ts).
-  "chat-front": { extensionId: "@marley/chat", agentId: "front" },
+  // The chat itself: the chat turn and the background worker are the two agents of @marley/chat (agent-extensions/chat-profile.ts).
+  chat: { extensionId: "@marley/chat", agentId: "chat" },
   "chat-worker": { extensionId: "@marley/chat", agentId: "worker" },
   // The server-fired routines (routine-engine.ts ENGINE_ROUTINES `server: true`): without a release mapping the registry resolves them to nothing, so the
   // engine recorded no run pin for them (dev audit 2026-11-18: no pin for brief-send, free-time, pixel-check, ahead-first-look or the store check).
@@ -22,14 +22,17 @@ export const RELEASE_EXTENSION_FOR: Readonly<Record<string, { extensionId: strin
   "pixel-check": { extensionId: "@marley/pixel-check", agentId: "pixel-check" },
   "brief-send": { extensionId: "@marley/daily-brief", agentId: "brief-send" },
   "free-time": { extensionId: "@marley/free-time", agentId: "free-time" },
-  "free-time-watch": { extensionId: "@marley/free-time", agentId: "free-time-watch" },
   "free-time-follow": { extensionId: "@marley/free-time", agentId: "free-time-follow" },
-  "free-time-scout": { extensionId: "@marley/free-time", agentId: "free-time-scout" },
-  "free-time-unlock": { extensionId: "@marley/free-time", agentId: "free-time-unlock" },
   "store-watch": { extensionId: "@marley/store-watch", agentId: "store-watch" },
   "source-notice": { extensionId: "@marley/source-notice", agentId: "source-notice" },
   "intake-reveal": { extensionId: "@marley/intake-reveal", agentId: "intake-reveal" },
   "stack-scan": { extensionId: "@marley/stack-scan", agentId: "stack-scan" },
+  // The competitor watch (MLY-870): one package for every competitor agent; its collect agent is the first.
+  "competitor-collect": { extensionId: "@marley/competitor-watch", agentId: "competitor-collect" },
+  "competitor-analyze": { extensionId: "@marley/competitor-watch", agentId: "competitor-analyze" },
+  "competitor-advise": { extensionId: "@marley/competitor-watch", agentId: "competitor-advise" },
+  "competitor-discover": { extensionId: "@marley/competitor-watch", agentId: "competitor-discover" },
+  "auto-intake": { extensionId: "@marley/auto-intake", agentId: "auto-intake" },
 };
 
 const SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/;

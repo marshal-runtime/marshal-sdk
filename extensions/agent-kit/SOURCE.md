@@ -1,7 +1,7 @@
 # Source
 
 Everything under `src/marley/` and `src/marley-packages/` is copied from zygstinct, unchanged, at the commit in `source.json`
-(branch `release/combined-20261122`, the Outbox + Routines refactor integration branch). Paths are kept as they were under
+(zygstinct `main`). Paths are kept as they were under
 `apps/agent-server/src` and `packages/*/src`.
 
 - `copies`: whole files.

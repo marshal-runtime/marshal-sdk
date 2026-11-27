@@ -4,6 +4,7 @@ import path from "node:path";
 
 import type { Options, SDKMessage, SDKUserMessage } from "@zygstinct/marshal-sdk-port/agent-sdk";
 import { TURN_EXTRAS, type AgentLaunchOptions, type ClaudeAgentPort, type LiveProcessCloseReason, type PromptLayer, type SessionRecord, type SessionStore, type TurnExtras } from "@zygstinct/marshal-sdk-port";
+import type { SessionClaims } from "@zygstinct/marshal-sdk-port/host";
 import {
   assertProxyEndpoint,
   createMarshalHost,
@@ -20,6 +21,7 @@ import {
 import { marleyHostPrompt, promptLayerOf } from "./marshal-prompt.js";
 import { gateOnMcp, type McpReadyOptions } from "./mcp-ready.js";
 import type { QueryFn } from "./run-role.js";
+import { coalesceIndexWrites, type IndexWriter } from "./session-index.js";
 
 /** Names a turn's Marshal session (brand, conversation, role, task): set on the options a caller hands the engine's QueryFn; never sent to the SDK. */
 export const SESSION_LABELS: unique symbol = Symbol("marley.marshal-session-labels");
@@ -46,15 +48,17 @@ export interface MarshalEngineOptions {
   /** This server's host id in the store (the server name). */
   hostId: string;
   log?: (event: string, fields: Record<string, unknown>) => void;
+  /** A fault worth a WARN (the session store's index could not be written: session-index.ts). Defaults to `log`. */
+  warn?: (event: string, fields: Record<string, unknown>) => void;
   /** The port's session events (a session went idle or failed): where Marley's run records are published from (src/run-records). */
   onSessionEvent?: (type: "session.idle" | "session.failed", payload: Record<string, unknown>) => void;
-  /** The front's live processes (`openLive`): one Claude Code process per conversation, kept between its turns by the port's live mode. */
+  /** The conversations' live processes (`openLive`): one Claude Code process per conversation, kept between its turns by the port's live mode. */
   live?: EngineLiveOptions;
   /** The agent's name in the Marshal base's identity (Marley's first configured name). Default "Marley". */
   agentName?: string;
   /**
    * The forks the host launches from a Marley session (marshal.tool.forkSubagents) and the messages sent to them (messageSubagent). A fork's turns
-   * run as Marley worker tasks: `start` makes the fork a task of its parent's running turn (validated with that turn like any work it hands off) and
+   * run as Marley worker tasks: `start` makes the fork a task of its parent's running turn (validated with that turn like any work it forks) and
    * resolves with the task's outcome; `steer` sends a later message to the fork's task. Absent: a fork the host launches is refused.
    */
   forks?: EngineForks;
@@ -69,14 +73,37 @@ export interface MarshalEngineOptions {
    * Capabilities the host answers itself for a session on a brand VM (marshal-sdk `remoteEmbedderTools`): server state such as the brand's stack and the
    * team's tickets (agent-extensions/brand-host-capabilities.ts). `provider` gets the session's labels by id, set by the server when it started the session.
    */
-  hostCapabilities?: { tools: readonly string[]; provider: (labelsOf: (sessionId: string | undefined) => Record<string, string> | undefined) => unknown };
+  hostCapabilities?: {
+    tools: readonly string[];
+    /** The ones a composer session (role label `composer`) reaches; it reaches none of MARLEY_REMOTE_HOST_TOOLS (outbox/reflect-tools.ts COMPOSER_HOST_OPERATIONS). */
+    composerTools?: readonly string[];
+    provider: (labelsOf: (sessionId: string | undefined) => Record<string, string> | undefined) => unknown;
+  };
   /**
    * Whether this server runs Gemini sessions (VERTEX_* configured, config.ts `vertex`): each one on Antigravity with its bridge on the brand VM
    * (withAntigravityBridge), its model calls through the model proxy's capped Vertex route. False or absent: a Gemini turn fails before anything
    * starts. Either way a Gemini session never runs a bridge on this server (SB01).
    */
   antigravity?: boolean;
+  /**
+   * Marley's knowledge.* through the SDK kit's Brain (@marshal/brain, delegated mode) against the Marley Brain route of this server
+   * (brain-knowledge/route.ts): `cloudUrl` the route's URL, `claimsFor` the session's claims from its server-set labels only
+   * (brain-knowledge/claims.ts marleyBrainClaimsFor). Only the `brain` part: memory stays Marley's own memory route. Absent: no knowledge.*.
+   */
+  brain?: { cloudUrl: string; cloudAudience?: string; claimsFor: (session: SessionRecord) => SessionClaims | undefined; packageRoot?: string };
 }
+
+/**
+ * The kit Brain's tools a Marley session on a brand VM reaches (marshal-sdk `remoteEmbedderTools`: an extension capability, not one of the SDK's fixed
+ * `marshal.tool.*` host tools, which `remoteHostTools` alone takes). The host answers them through @marshal/brain from the Marley Brain route, for the
+ * calling session's own claims.
+ * knowledge.refine and knowledge.feedback are not listed while the route runs without a search feedback layer (they would only answer "not enabled";
+ * route.ts BrainRouteDeps.feedback), so Marley cannot spend a call on them.
+ */
+export const MARLEY_BRAIN_HOST_TOOLS = ["knowledge.schema", "knowledge.search", "knowledge.context", "knowledge.impact", "knowledge.path"] as const;
+
+/** The kit Brain tools a composer session reaches (outbox/reflect-tools.ts COMPOSER_HOST_OPERATIONS lists the same two). */
+export const COMPOSER_BRAIN_TOOLS = ["knowledge.search", "knowledge.context"] as const;
 
 /** Marley's provider routing (marshal-sdk `providerFor`): `gemini-*` models on Antigravity, every other model on the host's Claude. */
 export const MARLEY_PROVIDER_FOR = providerForModelFamily({ google: { id: "antigravity" } });
@@ -92,6 +119,14 @@ export function runsOnAntigravity(model: unknown): boolean {
  */
 export const ANTIGRAVITY_DISABLED_BUILTIN_TOOLS = ["generate_image", "search_web"] as const;
 
+/** The built-in through which Antigravity returns a structured answer: it ends the turn and runs nothing (the SDK adds it to an allowlist itself). */
+export const ANTIGRAVITY_FINISH_TOOL = "finish";
+/**
+ * The host tools a Gemini session with a VM runtime is given (marshal-sdk's session tools, carried to the VM runtime): every other tool name such a
+ * session starts is one of Antigravity's own built-ins, whatever the harness calls it.
+ */
+export const ANTIGRAVITY_HOST_RUNTIME_TOOLS: ReadonlySet<string> = new Set(["runtime_search", "runtime_exec", "runtime_read_resource"]);
+
 /**
  * One turn's Antigravity bridge on its brand VM (SshRunner.antigravitySpawner): `target` names the VM and chat it runs on. The engine adds the
  * bridge's `key` and the disabled built-ins.
@@ -103,6 +138,17 @@ export interface VmAntigravityBridge {
   spawnBridge(request: AntigravityBridgeSpawnRequest): AntigravityBridgeChild;
   workspaceDir?: string;
   homeDir?: string;
+  /**
+   * The exact Antigravity built-ins the session gets (the bridge's `enabled_tools`), instead of every built-in but the disabled ones. `finish` is added by
+   * the SDK when the run asks for a structured answer. Host tools (the VM runtime's `runtime_exec`) are not built-ins and are not affected.
+   */
+  enabledBuiltinTools?: readonly string[];
+  /**
+   * The turn's answer to each call the bridge asks the host about before it runs (marshal-sdk's permission request: `run_command`, the file and URL
+   * built-ins, host and MCP tools): a reason refuses the call (the model gets it as the tool's error), null lets it run. It is the turn's own, never sent
+   * to the VM. Built-ins the SDK never asks about (generate_image, invoke_subagent, run_workflow, schedule) are not seen here.
+   */
+  refuseTool?: (toolName: string) => string | null;
 }
 
 const ANTIGRAVITY_BRIDGE = Symbol.for("zygstinct.marley.antigravityBridge");
@@ -121,13 +167,16 @@ function antigravityBridgeOf(options: Options): VmAntigravityBridge | undefined 
  */
 export function antigravityDescriptor(bridge: VmAntigravityBridge): AntigravityRemoteBridge {
   assertProxyEndpoint(bridge.endpoint);
-  const endpointHash = createHash("sha256").update(JSON.stringify(bridge.endpoint)).digest("hex").slice(0, 16);
+  // The allowlist is part of the key too: a session that opened with other built-ins never reuses this bridge.
+  const keyed = bridge.enabledBuiltinTools ? [bridge.endpoint, bridge.enabledBuiltinTools] : bridge.endpoint;
+  const endpointHash = createHash("sha256").update(JSON.stringify(keyed)).digest("hex").slice(0, 16);
   return {
     key: `${bridge.target}#${endpointHash}`,
     endpoint: bridge.endpoint,
     spawnBridge: (request) => bridge.spawnBridge(request),
     ...(bridge.workspaceDir ? { workspaceDir: bridge.workspaceDir } : {}),
     ...(bridge.homeDir ? { homeDir: bridge.homeDir } : {}),
+    ...(bridge.enabledBuiltinTools ? { enabledBuiltinTools: [...bridge.enabledBuiltinTools] } : {}),
     disabledBuiltinTools: [...ANTIGRAVITY_DISABLED_BUILTIN_TOOLS],
   };
 }
@@ -188,6 +237,9 @@ export const MARLEY_REMOTE_HOST_TOOLS = [
 ] as const;
 /** The label that bounds the session tools to one brand (marshal-sdk `sessionScopeLabel`): set by the server on every session (run-records/labels.ts). */
 export const MARLEY_SESSION_SCOPE = "brand";
+/** The server-set label naming a session's role (run-records/labels.ts marleySessionLabels), and the composer's value (claude.ts compose). */
+const SESSION_ROLE_LABEL = "role";
+const COMPOSER_ROLE = "composer";
 /**
  * A turn whose brand VM runs the chat's runtime server for the host (VM feature `remote_runtime@1`): the session keeps the host's `marshal` server,
  * which carries runtime_search/runtime_exec to that runtime over `remote` (so every model-selected call still runs on the VM, SB01) and answers only the
@@ -280,9 +332,12 @@ function onVmOnly(sessionId: string, inputs: TurnInputs | undefined): AgentLaunc
  * slots, Marley's host layer, the session's memory block) with the turn's Marley layer (engine/marshal-prompt.ts), and Marley's limits, tool lists, cwd,
  * env and the remote spawner reach it as the session's launch options (`launchOptionsFor`), rebuilt for every call, so a session the port adopts after a
  * restart still runs behind them. The host's MCP servers never attach (`hostMcpServers: false`), the host gets no environment of this process (`env: {}`),
- * and its native-subagent hook is off (Marley removes Agent/Task with disallowedTools and runs no hooks). The front's sessions run in the port's live
+ * and its native-subagent hook is off (Marley removes Agent/Task with disallowedTools and runs no hooks). A chat turn's sessions run in the port's live
  * mode (`liveFor`), every other session one process per turn. The host starts on the first `start()`; every turn awaits it.
  */
+/** How long the session store's index changes are gathered before one write (session-index.ts). */
+const INDEX_WRITE_DELAY_MS = 1000;
+
 export class MarshalEngine {
   private host: MarshalHost | null = null;
   private starting: Promise<MarshalHost> | null = null;
@@ -293,6 +348,8 @@ export class MarshalEngine {
   private readonly forkTasks = new Set<string>();
   /** Marshal session by the backend's (Claude Code's) session id, for resumes. */
   private readonly byNative = new Map<string, string>();
+  /** The session store's coalesced index writes (session-index.ts), once the host has started. */
+  private indexWriter: IndexWriter | null = null;
 
   constructor(private readonly options: MarshalEngineOptions) {}
 
@@ -339,11 +396,30 @@ export class MarshalEngine {
       remoteRuntime: (session) => this.remotes.get(session.id),
       // One host serves every brand on this server: the session tools see only the caller's brand, and the fork tools only its own children.
       remoteHostTools: MARLEY_REMOTE_HOST_TOOLS,
+      // A composer session (its server-set `role` label) reaches only the composer's host operations: no memory write, fork or ticket, which the host would
+      // answer itself where the brand VM's composer gate never sees them. Every other session keeps the host-wide list.
+      // Its knowledge reads (search and context) come from the Brain route, which reads only memories and past conversations for a composer's claims.
+      ...({ remoteHostToolsFor: (session: SessionRecord) => (session.labels?.[SESSION_ROLE_LABEL] === COMPOSER_ROLE ? [...(options.hostCapabilities?.composerTools ?? []), ...(options.brain ? COMPOSER_BRAIN_TOOLS : [])] : undefined) } as object),
       sessionScopeLabel: MARLEY_SESSION_SCOPE,
       ...(options.hostCapabilities
+        ? { providerSources: [() => options.hostCapabilities!.provider((sessionId) => (sessionId ? this.host?.sessions.get(sessionId)?.labels : undefined)) as never] }
+        : {}),
+      ...(options.hostCapabilities || options.brain
+        ? { remoteEmbedderTools: [...(options.hostCapabilities?.tools ?? []), ...(options.brain ? MARLEY_BRAIN_HOST_TOOLS : [])] }
+        : {}),
+      // knowledge.* from the Marley Brain route: delegated (this server's own workload ID token), each call with the calling session's own claims.
+      ...(options.brain
         ? {
-            providerSources: [() => options.hostCapabilities!.provider((sessionId) => (sessionId ? this.host?.sessions.get(sessionId)?.labels : undefined)) as never],
-            remoteEmbedderTools: [...options.hostCapabilities.tools],
+            kit: {
+              parts: ["brain"],
+              brain: {
+                cloudUrl: options.brain.cloudUrl,
+                cloudAudience: options.brain.cloudAudience ?? options.brain.cloudUrl,
+                callerMode: "delegated",
+                claimsFor: options.brain.claimsFor,
+                ...(options.brain.packageRoot ? { packageRoot: options.brain.packageRoot } : {}),
+              },
+            },
           }
         : {}),
       log: (line) => options.log?.("marshal_engine.host", { line }),
@@ -363,7 +439,11 @@ export class MarshalEngine {
           }
         : {}),
     });
-    for (const record of host.sessions.list()) if (record.native.sessionId) this.byNative.set(record.native.sessionId, record.id);
+    // The store's whole-index rewrite on every change stalled this thread for seconds (session-index.ts); its writes are coalesced from here on.
+    this.indexWriter = coalesceIndexWrites(host.sessions, { delayMs: INDEX_WRITE_DELAY_MS, ...(options.log ? { log: options.log } : {}), ...((options.warn ?? options.log) ? { warn: options.warn ?? options.log } : {}) });
+    const opened = host.sessions.list();
+    options.log?.("marshal_engine.store_opened", { records: opened.length, coalesced: this.indexWriter !== null });
+    for (const record of opened) if (record.native.sessionId) this.byNative.set(record.native.sessionId, record.id);
     // A live session's turns end at their result messages; its stream ends only with its process (onLiveProcessClosed).
     host.agents.onSettled((sessionId, outcome) => {
       const turn = this.pending.get(sessionId);
@@ -491,7 +571,11 @@ export class MarshalEngine {
   /** Stops every running session. */
   async dispose(): Promise<void> {
     const host = this.starting ? await this.starting.catch(() => null) : null;
-    await host?.dispose();
+    try {
+      await host?.dispose();
+    } finally {
+      await this.indexWriter?.flush();
+    }
   }
 
   /** The Marshal session that holds this backend session, if this store has one. */
@@ -610,7 +694,7 @@ export class MarshalEngine {
     if (Boolean(extras?.live) !== Boolean(turn.live)) throw new Error(`marshal engine: session ${sessionId} is ${turn.live ? "" : "not "}live, the port's turn is ${extras?.live ? "" : "not "}live`);
     // The port's options go to the SDK as the port built them; Marley adds only what the port has no field for (settingSources, thinking).
     // The port hands its prompt over as a bare string, which the Agent SDK records on a session's first request and replays on every resume and fork
-    // (snapshot by default): a worker forked from the front's session would keep the front's prompt. The same text goes as {type: "custom", prompt,
+    // (snapshot by default): a worker forked from the chat's session would keep the chat turn's prompt. The same text goes as {type: "custom", prompt,
     // snapshot: false}, the SDK's only way to say "render fresh": the content is the port's Marshal prompt, unchanged.
     const portPrompt = params.options.systemPrompt;
     const options = { ...params.options, ...turn.inputs.extras, ...(typeof portPrompt === "string" ? { systemPrompt: { type: "custom", prompt: portPrompt, snapshot: false } } : {}) } as Options;
@@ -624,8 +708,25 @@ export class MarshalEngine {
     }
     // A live process: the port's streaming input goes to the SDK as is, and each message goes to the conversation's stream (its turns
     // end at their result messages, which LiveSession reads). The call ends only with the process.
+    // The turn's refusal answers the bridge's permission requests before a call runs; an allowed call goes on to the port's handler (none: approved).
+    const refuse = turn.inputs.antigravity?.refuseTool;
+    const routedOptions =
+      routed && refuse
+        ? {
+            ...params.options,
+            [TURN_EXTRAS]: {
+              ...extras,
+              permissionHandler: async (request: unknown, context: { sessionId: string }): Promise<unknown> => {
+                const toolName = (request as { toolName?: unknown } | null)?.toolName;
+                const reason = typeof toolName === "string" ? refuse(toolName) : "The call names no tool.";
+                if (reason !== null) return { kind: "reject", feedback: reason };
+                return extras?.permissionHandler ? extras.permissionHandler(request, context) : { kind: "approve-once" };
+              },
+            },
+          }
+        : params.options;
     const messages = routed
-      ? routed.query({ prompt: params.prompt as string, options: params.options as Options })
+      ? routed.query({ prompt: params.prompt as string, options: routedOptions as Options })
       : turn.live
         ? (this.options.live?.query ?? (this.options.query as unknown as LiveQueryFn))({ prompt: params.prompt as AsyncIterable<SDKUserMessage>, options }, sessionId)
         : (turn.mcpReady ? gateOnMcp(this.options.query, turn.mcpReady) : this.options.query)({ prompt: params.prompt as string, options });
@@ -665,7 +766,22 @@ export class MarshalEngine {
     if (!this.options.antigravity) throw new Error(`marshal engine: ${model} runs on Antigravity, and this server has no Vertex route (VERTEX_PROJECT unset); a Gemini session never runs here`);
     const bridge = this.pending.get(session.id)?.inputs.antigravity;
     if (!bridge) throw new Error(`marshal engine: session ${session.id} (${model}) has no Antigravity bridge on its brand VM; a Gemini session never runs on this server`);
-    return antigravityDescriptor(bridge);
+    const descriptor = antigravityDescriptor(bridge);
+    return {
+      ...descriptor,
+      // Once per bridge the SDK starts (a session's bridge is reused while its key holds): which built-ins it was given, so the allowlist shows in the logs.
+      // An exact list gets `finish` from the SDK when the run asks for a structured answer. No target or chat: it can carry a person's number.
+      spawnBridge: (request) => {
+        this.options.log?.("marshal_engine.antigravity_bridge_open", {
+          sessionId: session.id,
+          role: session.labels?.[SESSION_ROLE_LABEL] ?? null,
+          model,
+          enabledBuiltinTools: descriptor.enabledBuiltinTools ? [...descriptor.enabledBuiltinTools] : null,
+          disabledBuiltinTools: descriptor.enabledBuiltinTools ? null : [...(descriptor.disabledBuiltinTools ?? [])],
+        });
+        return descriptor.spawnBridge(request);
+      },
+    };
   }
 
   /** A session the host launched as a fork of a Marley session (its parent is in this store). */

@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/object-store.ts at 7110e58c8: only googleObjectStore, ObjectTooLarge, ObjectStore.
+// Extract of zygstinct apps/agent-server/src/object-store.ts at 854edecba: only googleObjectStore, ObjectTooLarge, ObjectStore.
 import type { FetchFn, TokenSource } from "./gcp.js";
 
 /** The attachments bucket, as the server uses it: it reads inbound media and writes outbound files. The VM never touches it. */

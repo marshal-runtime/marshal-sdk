@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/live-session.ts at 7110e58c8: only InputQueue.
+// Extract of zygstinct apps/agent-server/src/live-session.ts at 854edecba: only InputQueue.
 import type { SDKUserMessage } from "@zygstinct/marshal-sdk-port/agent-sdk";
 
 /** An async queue the SDK reads user messages from; `end` lets the process finish. */

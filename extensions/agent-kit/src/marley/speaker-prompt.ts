@@ -27,6 +27,17 @@ export function speakerPrompt(input: { messages: StoredMessage[]; brand: BrandCo
   return [
     "<speaker>",
     `This is your direct chat with ${name(member)} (member id ${member.id}): a member of the brand's team${goesBy(member)}. The server knows them by the phone their messages come from. What you have on file about them: marshal.tool.recall {query: their name}.${jobOnly ? " No person wrote this turn: a wakeup or event they set started it." : ""}`,
+    ...(member.registered === false && !jobOnly ? [invitedLine(member, input.brand)] : []),
     "</speaker>",
   ].join("\n");
+}
+
+/**
+ * For a person the team added who has not registered on the web: who added them and to which brand. Their own sign-up link is
+ * not Marley's to write: the server sends it as its own message after the reply (router.ts invitedJoinLine).
+ */
+function invitedLine(member: BrandMember, brand: BrandContext | null): string {
+  const by = member.invitedBy ? `${JSON.stringify(promptLabel(member.invitedBy))} added them` : "Someone on the team added them";
+  const brandName = brand ? JSON.stringify(promptLabel(brand.name)) : "the brand";
+  return `They were invited: ${by} to ${brandName}'s team, and they have not registered on the web yet. You know who they are: on their first hello, welcome them by name as the teammate who was invited and say who added them. To finish joining they sign in once on the web with their own sign-up link, which the server sends them in this chat as its own message after each of your replies until they have registered; never write a link to the site yourself.`;
 }

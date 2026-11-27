@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/tasks/schema.ts at 7110e58c8: only ListTasksQuery, Task, BRIEF_MAX, OPEN_STATUSES, SUMMARY_MAX, TITLE_MAX, newTaskId, TaskRow.
+// Extract of zygstinct apps/agent-server/src/tasks/schema.ts at 854edecba: only ListTasksQuery, Task, BRIEF_MAX, OPEN_STATUSES, SUMMARY_MAX, TITLE_MAX, newTaskId, TaskRow.
 import { randomBytes } from "node:crypto";
 import { type TaskOrigin } from "./origin-shape.js";
 
@@ -53,10 +53,10 @@ export interface Task {
   relayedAt: number | null;
   /** What the originating turn froze (tasks/origin.ts); null for a row from before it, which carries nothing owner-only. */
   origin: TaskOrigin | null;
-  /** The front session row and live turn that spawned this child (null for a row from before child sessions and for an inspector task). */
+  /** The chat session row and live turn that spawned this child (null for a row from before child sessions and for an inspector task). */
   parentSessionId: string | null;
   parentTurnId: string | null;
-  /** `spawn_subagent` (a front turn's intent), `handoff` (the server's hard stop or the retired directive) or `inspector` (an operator's New task). */
+  /** `spawn_subagent` (a turn's fork), `worker` (a worker's sub-task) or `inspector` (an operator's New task); an older row's other value reads as null. */
   spawnedVia: SpawnedVia | null;
   /** The live human turn that authorized the work (the spawning turn); approval-bound rules (AU03, AU06, SB14, SD14, SD17) read this, never the brief. */
   authorizingTurnId: string | null;
@@ -72,7 +72,7 @@ export interface Task {
 }
 
 /** `worker`: a sub-task a background worker split off; its parent is `parentTaskId` and its result goes back to that worker. */
-export const SPAWNED_VIA = ["spawn_subagent", "handoff", "inspector", "worker"] as const;
+export const SPAWNED_VIA = ["spawn_subagent", "inspector", "worker"] as const;
 
 export type SpawnedVia = (typeof SPAWNED_VIA)[number];
 

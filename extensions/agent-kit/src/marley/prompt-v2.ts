@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/prompt-v2.ts at 7110e58c8: only loadSoul.
+// Extract of zygstinct apps/agent-server/src/prompt-v2.ts at 854edecba: only loadSoul.
 import fs from "node:fs";
 import path from "node:path";
 import { resolvePromptLayers } from "@zygstinct/marshal-sdk-port";

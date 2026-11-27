@@ -13,8 +13,6 @@ export * as composer from "./marley/outbox/composer.js";
 export * as sandboxComposer from "./marley/outbox/sandbox-composer.js";
 /** The one-call Vertex composer and the fallback pair (outbox/vertex-composer.ts). */
 export * as vertexComposer from "./marley/outbox/vertex-composer.js";
-/** The machinery screen (outbox/screen.ts). */
-export * as screen from "./marley/outbox/screen.js";
 
 /** One role session and its record (engine/run-role.ts). */
 export * as runRole from "./marley/engine/run-role.js";

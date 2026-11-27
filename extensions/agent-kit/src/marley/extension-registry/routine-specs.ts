@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/extension-registry/routine-specs.ts at 7110e58c8: only RoutineSpecs:declare.
+// Extract of zygstinct apps/agent-server/src/extension-registry/routine-specs.ts at 854edecba: only RoutineSpecs:declare.
 import type Database from "better-sqlite3";
 import type { Routine } from "@zygstinct/routines-public";
 import { DEFAULT_SPECS, type RoutineSpec } from "./routine-spec-schema.js";

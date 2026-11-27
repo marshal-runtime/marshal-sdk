@@ -114,6 +114,52 @@ export interface RemoteRuntime {
 /** The host capabilities a remote session reaches on the host; every other capability runs on the remote runtime. */
 export declare const REMOTE_HOST_TOOLS: readonly string[];
 
+/** The claims a host may set per session (marshal-sdk src/session-claims.ts, #183). Each comes from the host's own session record, never from model input. */
+export interface SessionClaims {
+  /** The person the session works for, lower case (the Brain's delegated-mode caller). */
+  callerEmail?: string;
+  /** The conversation the Brain pins to its first caller; default the session id. */
+  conversationId?: string;
+  /** Access labels (`staff`, `user:<email>`, `person:<id>` ...). Replaces the host's labels for this session. */
+  access?: readonly string[];
+  /** The tenant (a brand) the session belongs to. */
+  brand?: string;
+  /** The member whose private stores the session may read (a direct chat's member). */
+  member?: string;
+}
+
+/** The kit's Brain (marshal-sdk src/kit/brain.ts `BrainKitOptions`). Loads `@marshal/brain` from `packageRoot`, $MARSHAL_SDK_BRAIN_PACKAGE, else this package's `extensions/brain` (BRAIN_COMMIT). */
+export interface BrainKitOptions {
+  packageRoot?: string;
+  /** Default: Zyg's company Brain front. Marley must always set its own. */
+  cloudUrl?: string;
+  /** Default: `cloudUrl`. */
+  cloudAudience?: string;
+  /** `desktop` (default), `delegated` (this service's metadata-server ID token; the person from the principal's claims) or `service-key`. */
+  callerMode?: "desktop" | "delegated" | "service-key";
+  credentialsFile?: string;
+  callerServiceAccount?: string;
+  /** Delegated mode: the person a run works for. Put on the principal, never taken from model input. */
+  callerEmail?: string;
+  access?: readonly string[];
+  /**
+   * Claims of one session (marshal-sdk #183), called on every capability call a session makes with the host's own session record; merged over
+   * `callerEmail`/`access` for that call. Malformed values are dropped. With it, a delegated host that names no `callerEmail` still loads the Brain.
+   */
+  claimsFor?: (session: SessionRecord) => SessionClaims | undefined;
+  /** knowledge.feedback writes to the Brain's search log. Off unless asked for. */
+  feedback?: boolean;
+  /** One Brain call's bound, 1000-120000 ms (default 60000). */
+  timeoutMs?: number;
+}
+
+export type KitPart = "brain" | "memory" | "sessions" | "knowledge";
+/** marshal-sdk src/kit/index.ts `KitOptions` (the parts Marley uses; `sessions` and `knowledge` options are not declared here). */
+export interface KitOptions {
+  parts: readonly KitPart[];
+  brain?: BrainKitOptions;
+}
+
 export interface MarshalHostOptions {
   workspacePath: string;
   stateRoot: string;
@@ -171,6 +217,8 @@ export interface MarshalHostOptions {
    * place of its usual one, keeping the `TURN_EXTRAS` entry (it may set the turn's `antigravityBridge` there). Refused without `query`. Default false.
    */
   wrapRoutedTurns?: boolean;
+  /** Zyg's shared tools for every session (docs/kit.md): the Brain's knowledge.* (`brain`), memory, sessions. Read-only unless an option turns a write on. */
+  kit?: readonly KitPart[] | KitOptions;
   [option: string]: unknown;
 }
 

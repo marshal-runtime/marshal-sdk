@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/routines/registry.ts at 7110e58c8: only RoutineRecord, RoutineRegistry:declare, metaAnalysisLive.
+// Extract of zygstinct apps/agent-server/src/routines/registry.ts at 854edecba: only RoutineRecord, RoutineRegistry:declare, metaAnalysisLive.
 import type Database from "better-sqlite3";
 import { UA_CBO, type Routine } from "@zygstinct/routines-public";
 import { type BrandDirectory } from "../directory.js";

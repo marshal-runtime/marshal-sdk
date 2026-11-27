@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/memory.ts at 7110e58c8: only Viewer.
+// Extract of zygstinct apps/agent-server/src/memory.ts at 854edecba: only Viewer.
 export type ViewerKind = "dm" | "group" | "control";
 
 /** The conversation a session serves. */

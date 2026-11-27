@@ -75,6 +75,10 @@ export interface ScheduleToolDeps {
   now: () => number;
   /** The brand's own events; absent, a brand event is unknown. */
   brandEvents?: BrandEventDirectory;
+  /** Where an identical subscription that was returned instead of doubled is logged (gates.md G-T-one-wait-per-thing). */
+  logger?: Logger;
+  /** Settles once a schedule is on the clock that fires it; rejects when the clock refused it. Without it a made schedule counts as set. */
+  registered?: (scheduleId: string) => Promise<void>;
 }
 
 /** A job always belongs to the conversation of the session that creates it. No tool input names another one. */
@@ -120,7 +124,7 @@ export function scheduleToolSpecs(deps: ScheduleToolDeps, context: ToolContext):
       name: "schedule_create",
       capability: "zs.schedule.create",
       scope: "session",
-      description: `Schedule a future wakeup for yourself. Give exactly one of "cron" (five fields: minute hour day-of-month month day-of-week; never more often than every 15 minutes) or "at" (ISO 8601 time; without an offset it is read in "timezone"). "timezone" is an IANA name such as "Asia/Jerusalem" (the zone of the clock the person's time was given on: normally the speaker's own, not the shop's); daylight saving is handled. Use the exact minute asked; keep the requested metric verbatim in "prompt". When it fires, you get a turn in this conversation with "prompt" as a system message, and your final reply goes to this conversation. A brand may have at most ${config.maxSchedulesPerBrand} active schedules. Returns {id, nextRunAt, nextRunLocal, timezone, howToStop}: tell the person the local time with its zone and the howToStop line.`,
+      description: `Schedule a future wakeup for yourself: a reminder or a follow-up. A report, dashboard or check someone wants on a cadence is a routine (zs.extensions.act, the Routines section), not this. Give exactly one of "cron" (five fields: minute hour day-of-month month day-of-week; never more often than every 15 minutes) or "at" (ISO 8601 time; without an offset it is read in "timezone"). "timezone" is an IANA name such as "Asia/Jerusalem" (the zone of the clock the person's time was given on: normally the speaker's own, not the shop's); daylight saving is handled. Use the exact minute asked; keep the requested metric verbatim in "prompt". When it fires, you get a turn in this conversation with "prompt" as a system message, and your final reply goes to this conversation. A brand may have at most ${config.maxSchedulesPerBrand} active schedules. Returns {id, nextRunAt, nextRunLocal, timezone, howToStop}: tell the person the local time with its zone and the howToStop line.`,
       shape: {
         cron: z.string().min(1).max(120).optional(),
         at: z.string().min(1).max(40).optional(),
@@ -164,6 +168,14 @@ export function scheduleToolSpecs(deps: ScheduleToolDeps, context: ToolContext):
           });
         });
         if (!created) return fail(`this brand already has ${config.maxSchedulesPerBrand} active schedules; delete one first`);
+        // The clock registers it after the write: a refusal there means it would never fire, so it is not reported as set (MLY-864).
+        try {
+          await deps.registered?.(created.id);
+        } catch (error) {
+          repo.deleteSchedule(brandId, created.id);
+          deps.logger?.error("schedules.create_not_registered", { brandId, scheduleId: created.id, ...failureFields(error) });
+          return fail("the schedule could not be put on the clock, so nothing is scheduled; tell the person it is not set");
+        }
         return ok({ id: created.id, nextRunAt: iso(nextRunAt), nextRunLocal: describeInstant(nextRunAt!, timezone), timezone,
           howToStop: `Tell the person: to stop this, say so in this chat and you will delete schedule ${created.id} (zs.schedule.delete).` });
       },
@@ -222,9 +234,9 @@ export function scheduleToolSpecs(deps: ScheduleToolDeps, context: ToolContext):
         const problem = validateFilter(event, filter ?? {});
         if (problem) return fail(problem);
         const target = conversationOf(context);
-        // One wait per thing in a conversation (2026-11-23, R2 sims: the front and then its worker each subscribed to the same data.source.ready filter, and each
+        // One wait per thing in a conversation (2026-11-23, R2 sims: the chat turn and then its worker each subscribed to the same data.source.ready filter, and each
         // fired its own turn). An identical active subscription of this conversation is returned, not doubled; the model decides whether its prompt covers the job.
-        // Inside the insert's transaction, since the front and its worker can call at the same moment.
+        // Inside the insert's transaction, since a chat turn and its worker can call at the same moment.
         const made = repo.transaction(() => {
           const same = repo.listSubscriptions(brandId).find((sub) => visible(sub) && sub.event === event && sub.once === (once === true) && filterKey(sub.filter) === filterKey(filter ?? {}));
           if (same) return { same };
@@ -232,6 +244,7 @@ export function scheduleToolSpecs(deps: ScheduleToolDeps, context: ToolContext):
           return { created: repo.insertSubscription({ brandId, event, prompt, filter: filter ?? {}, target, createdByMember: context.memberId, createdAt: deps.now(), once: once === true }) };
         });
         if (!made) return fail(`this brand already has ${config.maxSubscriptionsPerBrand} active subscriptions; unsubscribe one first`);
+        if (made.same) deps.logger?.info("events.subscribe_returned_existing", { brandId, code: "already_subscribed", subscriptionId: made.same.id, event, once: made.same.once });
         if (made.same) return ok({ id: made.same.id, event, filter: made.same.filter, once: made.same.once, alreadySubscribed: true, prompt: made.same.prompt, note: "This conversation already waits on this event with this filter; nothing new was created. If its prompt misses the job you meant, zs.events.unsubscribe it and subscribe once with both jobs in one prompt." });
         const created = made.created!;
         return ok({ id: created.id, event, filter: created.filter, once: created.once });

@@ -26,6 +26,9 @@
       ],
       "@zygstinct/brand-brain": [
         "./src/compat/zygstinct-brand-brain.ts"
+      ],
+      "@zygstinct/brand-intake": [
+        "./src/compat/zygstinct-brand-intake.ts"
       ]
     }
   },

@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/sandbox/brand-link.ts at 7110e58c8: only BrandLinks.
+// Extract of zygstinct apps/agent-server/src/sandbox/brand-link.ts at 854edecba: only BrandLinks.
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import type { Logger } from "../logger.js";
 import type { SshTarget } from "./ssh-target.js";

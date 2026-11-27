@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/routines/overrides.ts at 7110e58c8: only RoutineOverrides:declare.
+// Extract of zygstinct apps/agent-server/src/routines/overrides.ts at 854edecba: only RoutineOverrides:declare.
 import type Database from "better-sqlite3";
 import { z } from "zod";
 import { ok } from "../data-tools.js";

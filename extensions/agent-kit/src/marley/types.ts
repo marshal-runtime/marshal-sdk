@@ -75,6 +75,12 @@ export interface TurnRequest {
   dataRun?: { memberId: string };
   /** Set by the server (routines/vm-turns.ts) on a turn that runs a linked routine's fire, never from model or VM input: the turn runs on the routine role (the @marley/chat routine profile). */
   routine?: true;
+  /**
+   * Set by the router (Router.startCheckFor), never from model or VM input, on the conversation turn the composer started as the check of these messages:
+   * the composer's brief and the words it already sent in that moment, both model text and framed as data (checkTurnNote). Otherwise the same chat turn:
+   * the same tools and turn authority.
+   */
+  check?: { brief: string; said: string | null };
   signal: AbortSignal;
   /** Milliseconds the router spent before the turn runner started, for the `turn.start.timing` log: rollover, session row and files; the runtime-feature probe. */
   startTiming?: { setupMs: number; probeMs: number };
@@ -85,18 +91,18 @@ export interface TurnRequest {
   /** Called with the untrusted data-query log entries of a turn that failed or was aborted (a finished turn returns them in its result). */
   onDataQueries?(entries: unknown[]): void;
   /**
-   * Called when a tool call of the turn's model starts (allowed by the gate) and when it ends (succeeded or failed), by tool use id: the router
-   * never hands off a turn while a call is open, short of a stalled-call limit, and keeps a turn that is still working alive past its deadline.
-   * `sent` is true at the end of a send tool's call that succeeded (the typed tool name, as the SDK reported it): the tool has written its message.
+   * Called when a tool call of the turn's model starts and when it ends (succeeded or failed), by tool use id. `sent` is true at the end of a send
+   * tool's call that succeeded (the typed tool name, as the SDK reported it): the tool has written its message, so the router reads the sends now.
    */
   onTool?(phase: "start" | "end", toolUseId: string, sent?: boolean): void;
-  /** Set only for a front turn of a brand with background tasks on: the wall-clock moment after which it may use no tool but its reply tools (tasks/tool-gate.ts). */
   /** Set by the router, never from model or VM input, on an ungated scheduled wakeup of this DM member's own schedule (tasks/spawn.ts systemAuthority) when the VM takes host forks: the turn may start a follow-on task. */
   wakeSpawn?: boolean;
   /** Set by the router, never from model or VM input: the brand VM's runtime carries `outbox_put@1` (reply-protocol.ts), so the turn speaks through the outbox capabilities and its unsent final text goes to the outbox. Absent: the tags protocol. */
   replyTools?: boolean;
   /** Set by the router, never from model or VM input: the brand VM's runtime carries `living_state_tool@1` (reply-protocol.ts), so the turn keeps its living state with `state_set` calls and its final text is never searched for `<state>`. Absent: the directives. */
   stateTool?: boolean;
+  /** Set by the router, never from model or VM input, on a person's own chat turn: the brand VM's runtime carries `turn_asks_tool@1` (tasks/turn-asks.ts), so the turn lists the asks it handled with a `zs.asks.set` call. */
+  asksTool?: boolean;
   /**
    * Set by the router, never from model or VM input, on a turn that may reach no person (free time and the relays of the tasks it started, free-time.ts):
    * the session lists no send or react tool, a hook denies them, and the server starts no live sends and no end notice for it.
@@ -107,7 +113,13 @@ export interface TurnRequest {
    * (reply-parts.ts), after the turn ended. The routine layer decides from them whether anything is delivered; the model's final text is never searched for directives.
    */
   collectSends?(): Promise<import("./reply-parts.js").ReplyParts>;
-  background?: { deadlineAt: number; /** Set by the front's tool gate at its first hand-off denial: later tools are denied too. */ handedOff?: boolean; /** Set by the router on every gated turn from the brand VM's runtime: true when it takes host forks (the hand-off is marshal.tool.forkSubagents), false when it does not (the hand-off is the `<task>` directive, as before). */ spawn?: boolean; /** False when the speaker may not start background work (tasks/spawn.ts spawnSpeaker; a pending tester in an inspector chat): the front prompt and gate say nothing continues after this turn, and no worker, directive or copy starts. Absent means a hand-off is possible. */ handoff?: false; /** Set by the router, never from model or VM input, on a decide-first turn the decision let answer (decide-first.ts decisionNote): server-written, shown to the front as a turn note. */ decision?: string };
+  /**
+   * Set by the router, never from model or VM input, on a conversation turn of a person's own messages (a brand with background tasks on): Marley's chat
+   * turn, with the chat layer and every tool. `fork` is true when the speaker may start background work (tasks/spawn.ts spawnSpeaker) and the brand VM
+   * takes host forks (marshal.tool.forkSubagents); false otherwise (a pending tester, an operator nudge, a VM without host forks), and the turn then
+   * does all of its work itself.
+   */
+  chat?: { fork: boolean };
 }
 
 /** `reason` is the sentence the run log shows; `code` is the closed code the routine events carry, set by the code that decided the outcome (never derived from the sentence). Only a success may have none. */
@@ -118,6 +130,8 @@ export interface TurnResult {
   controlIntents?: unknown[];
   /** The living-state writes the turn's `state_set` calls queued (state/living-state.ts splitStateToolIntents), already taken out of `controlIntents`. Set only on a stateTool turn. */
   stateWrites?: { section: "picture" | "numbers" | "threads" | "found"; mode: "replace" | "add"; text: string }[];
+  /** On an asksTool turn: what its `zs.asks.set` calls listed (tasks/turn-asks.ts splitTurnAskIntents), already taken out of `controlIntents`; `asks` null when it made none. */
+  turnAsks?: { asks: import("./tasks/turn-asks.js").TurnAsk[] | null; unreadable: number };
   /** The brand's sign-off, for the router to add to what goes out. */
   signOff?: string;
   /** Untrusted data-query log entries the VM wrote this turn; the server validates and stores them (query-log.ts). */
@@ -142,7 +156,7 @@ export interface TurnResult {
   /** How a scheduled routine turn ended, set by the code that decided it (routines/vm-turns.ts); the Routines page records it. */
   run?: RunOutcome;
   memoryHash: string | null;
-  /** The model the turn ran on (the role's, or FRONT_MODEL for a front conversation turn). */
+  /** The model the turn ran on (its role's, or the Claude fallback when the role's model cannot run). */
   model?: string;
   /** Where this turn's conversation ends in its SDK session: a task the turn spawns forks the conversation here (tasks/fork.ts). */
   forkPoint?: ForkPoint | null;

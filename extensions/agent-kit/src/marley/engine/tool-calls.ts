@@ -6,7 +6,7 @@ export interface ToolCallEvents {
   /** The result of that call came back (succeeded or failed), with the result's content blocks as the tool server answered them. */
   end(id: string, name: string, failed: boolean, content?: unknown): void;
   /**
-   * A `start` or `end` handler threw, or the message could not be read: what it feeds (hand-off, skill uses, ran-tools, receipts) misses that call. Required, so
+   * A `start` or `end` handler threw, or the message could not be read: what it feeds (live sends, skill uses, ran-tools, receipts) misses that call. Required, so
    * no caller can drop it; callers log it with the code `tool.observe_failed`.
    */
   failed(error: ToolObserverError): void;

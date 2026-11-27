@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/mirror/mirror.ts at 7110e58c8: only BrandMirror, DivergedArchiveResult, MirrorVm.
+// Extract of zygstinct apps/agent-server/src/mirror/mirror.ts at 854edecba: only BrandMirror, DivergedArchiveResult, MirrorVm.
 /** What the mirror needs from a brand's machine: a command runner. `BrandVm` fits. */
 export interface MirrorVm {
   run(command: string, options?: { stdin?: string | Buffer; timeoutMs?: number }): Promise<{ code: number | null; stdout: string; stderr: string; raw: Buffer }>;

@@ -1,16 +1,19 @@
-// Extract of zygstinct apps/agent-server/src/claude.ts at 7110e58c8: only ComposeRunRequest, PortAllocator.
+// Extract of zygstinct apps/agent-server/src/claude.ts at 854edecba: only ComposeRunRequest, PortAllocator.
 import type { Role } from "./engine/roles.js";
 import { type ConversationKey } from "./store.js";
 import { ComposeToolRefusedError } from "./types.js";
 
-/** Gives each session a loopback port on its VM for the reverse tunnel; two live sessions never share one. */
+/**
+ * Gives each session a loopback port on its VM for the reverse tunnel; two live sessions never share one. 41000-44999: the rest of the Landlock range
+ * (45000-45999) is the Antigravity harnesses' (ssh.ts ANTIGRAVITY_HARNESS_PORTS), so a harness never holds a port a later tunnel needs.
+ */
 export class PortAllocator {
   private readonly used = new Set<number>();
   private next: number;
 
   constructor(
     private readonly low = 41_000,
-    private readonly high = 45_999,
+    private readonly high = 44_999,
   ) {
     this.next = low;
   }
@@ -26,6 +29,16 @@ export class PortAllocator {
     }
     throw new Error("no free tunnel port");
   }
+
+  /** How many ports the range holds. */
+  get size(): number {
+    return this.high - this.low + 1;
+  }
+
+  /** How many ports are free now. */
+  free(): number {
+    return this.size - this.used.size;
+  }
 }
 
 /** The composer's question (outbox/sandbox-composer.ts): which conversation and sandbox, its words, and the JSON Schema of its structured answer. */
@@ -36,7 +49,7 @@ export interface ComposeRunRequest {
   prompt: string;
   schema: Record<string, unknown>;
   signal: AbortSignal;
-  /** The outbox composer's own run takes `OUTBOX_COMPOSER_MODEL`; every other structured run (decide-first, the screen) keeps the fast front model. */
+  /** The outbox composer's own run takes `OUTBOX_COMPOSER_MODEL`; every other structured run (the confirm judge, the daily review) the chat role's model. */
   composer?: boolean;
   /** A model id for this run only (the daily review's reviewer); unset keeps the rule above. */
   model?: string;
@@ -46,6 +59,11 @@ export interface ComposeRunRequest {
   effort?: Role["effort"];
   /** The session to resume (the composer's own, outbox/session-composer.ts): its transcript is put back on the VM first. Unset: a fresh session. */
   resume?: string;
+  /**
+   * Run `resume` as a fork (the composer's pass after a send): the run sees that session's history under a new session id, and nothing it does is written
+   * into `resume`. Claude only: Antigravity keeps no native state the port can copy, so a Gemini run with it is refused before anything starts.
+   */
+  fork?: boolean;
   /** Tools this run may call, by name (only the composer's pass after a send): run by the chat's runtime on the VM, everything else refused. Unset: none. Needs `gate`. */
   tools?: readonly string[];
   /** The gate a run with tools must carry (the afterthought lane's COMPOSER_REFLECT_TOOLS): see ComposeGate. */

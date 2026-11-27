@@ -34,6 +34,13 @@ export interface BrandMember {
    * table could not be read, like `leaseEpoch`.
    */
   maintainerLease?: true;
+  /**
+   * False for a person the team added who has not registered on the web yet (no web user, no brand_members.registered_at): an
+   * invitation. Absent when it could not be read; absent never means false.
+   */
+  registered?: boolean;
+  /** For a member with `registered: false`: the name of the team member who added them, from brand_member_events; null when unknown. */
+  invitedBy?: string | null;
 }
 
 /** The member's IANA timezone as the agent sees it. A missing one is "unknown": never a guess and never the brand's timezone. */
@@ -101,6 +108,11 @@ export async function signupOwnerAnswerOf(directory: Pick<BrandDirectory, "signu
 export interface BrandDirectory {
   isSignupOwner?(brandId: string, memberId: string, phone: string): Promise<boolean>;
   /**
+   * True for a brand that started with a hello to Marley on WhatsApp and was set up on the web (it has an onboarding_journeys row, MLY-912): its owner
+   * already met Marley. Null when the database cannot be read. Absent (a static or test directory): no brand did.
+   */
+  startedWithHello?(brandId: string): Promise<boolean | null>;
+  /**
    * The member id of the brand's signup owner (brands.owner_user_id), read fresh: an active owner of a brand that finished
    * onboarding; null otherwise or when the database cannot be read. A co-owner is never this member.
    */
@@ -131,6 +143,11 @@ export interface BrandDirectory {
   browserUser?(brandId: string, userId: string): Promise<boolean | null>;
   /** The user behind an active member row of the brand (whose paired Chrome that member's turns use); null when none, undefined when unavailable. */
   memberUser?(brandId: string, memberId: string): Promise<string | null | undefined>;
+  /**
+   * The member row of this brand behind a web user, whatever its status (the person who started a connect, connect-attempts.ts): null when the
+   * user has no row in the brand, undefined when unavailable. Read fresh.
+   */
+  userMember?(brandId: string, userId: string): Promise<string | null | undefined>;
   /**
    * The brand profile, members and connections; null when the database is unavailable or the brand is unknown. `fresh` skips the
    * cache. An unreadable member list gives `members: []` with `membersUnreadable`.
@@ -300,6 +317,11 @@ export class PgBrandDirectory implements BrandDirectory {
     return rows?.length === 1;
   }
 
+  async startedWithHello(brandId: string): Promise<boolean | null> {
+    const rows = await this.db.query("SELECT 1 FROM onboarding_journeys WHERE brand_id=$1::uuid", [brandId]);
+    return rows === null ? null : rows.length > 0;
+  }
+
   async brandExists(brandId: string): Promise<boolean | null> {
     const rows = await this.db.query<{ present: boolean; total: string }>("SELECT EXISTS (SELECT 1 FROM brands WHERE id = $1::uuid) AS present, (SELECT count(*) FROM brands)::text AS total", [brandId]);
     const row = rows?.[0];
@@ -343,6 +365,13 @@ export class PgBrandDirectory implements BrandDirectory {
     const rows = await this.db.query<{ user_id: string }>(`SELECT user_id::text AS user_id FROM brand_members WHERE id=$2::uuid AND brand_id=$1::uuid AND user_id IS NOT NULL`, [brandId, memberId]);
     if (!rows) return undefined;
     return rows[0]?.user_id ?? null;
+  }
+
+  async userMember(brandId: string, userId: string): Promise<string | null | undefined> {
+    // Any row of the brand for that user, whatever its status: a connect that person started is theirs, and nobody else is reminded of it.
+    const rows = await this.db.query<{ id: string }>(`SELECT id::text AS id FROM brand_members WHERE brand_id=$1::uuid AND user_id=$2::uuid ORDER BY created_at LIMIT 1`, [brandId, userId]);
+    if (!rows) return undefined;
+    return rows[0]?.id ?? null;
   }
 
   /** The brand's assigned host, cached for a minute once found (an empty answer is never cached). */
@@ -421,7 +450,7 @@ export class PgBrandDirectory implements BrandDirectory {
    * `brand_members.timezone` (`packages/db/migrations-pgroll/a01_init.json`), so there is no read without them.
    */
   private async readMembers(brandId: string): Promise<Record<string, unknown>[] | null> {
-    const base = "m.id, m.display_name, m.phone_e164, m.status, m.timezone";
+    const base = "m.id, m.display_name, m.phone_e164, m.status, m.timezone, (m.user_id IS NOT NULL OR m.registered_at IS NOT NULL) AS registered";
     const attempt = async (withEmail: boolean, withLease: boolean) => {
       const failure = { sqlstate: null as string | null };
       const columns = [base, withEmail ? "u.email" : "", withLease ? `COALESCE(l.epoch, 0) AS lease_epoch, (l.target_member_id = m.id AND l.expires_at IS NOT NULL) AS maintainer_lease, ${MAINTAINER_ENTRY_SQL}, ${PARKED_ENTRY_SQL}` : ""].filter(Boolean).join(", ");
@@ -473,6 +502,24 @@ export class PgBrandDirectory implements BrandDirectory {
     return out;
   }
 
+  /**
+   * Who added each member who has not registered: the name, on this brand's team, of the web user behind the member's `added`
+   * event (brand_member_events.actor_user_id). A failed read or an unknown actor gives no name, never an error.
+   */
+  private async readInviters(brandId: string): Promise<Map<string, string>> {
+    const rows = await this.db.query<{ member_id: string; inviter: string }>(
+      `SELECT DISTINCT ON (e.member_id) e.member_id::text AS member_id, im.display_name AS inviter
+         FROM brand_member_events e
+         JOIN brand_members m ON m.id = e.member_id AND m.brand_id = $1 AND m.user_id IS NULL AND m.registered_at IS NULL
+         JOIN brand_members im ON im.brand_id = $1 AND im.user_id = e.actor_user_id
+        WHERE e.brand_id = $1 AND e.action = 'added'
+        ORDER BY e.member_id, e.created_at ASC
+        LIMIT 100`,
+      [brandId],
+    );
+    return new Map((rows ?? []).filter((row) => typeof row.inviter === "string" && row.inviter).map((row) => [String(row.member_id), row.inviter]));
+  }
+
   async get(brandId: string, options: { fresh?: boolean } = {}): Promise<BrandContext | null> {
     const hit = this.cache.get(brandId);
     if (hit && !options.fresh && this.now() - hit.at < CACHE_MS) return hit.value;
@@ -486,6 +533,8 @@ export class PgBrandDirectory implements BrandDirectory {
       readBrandTable(this.db, brandId, "connections", 100),
       this.readPreferences(brandId),
     ]);
+    // Only a brand with someone still to register pays for the inviter read.
+    const inviters = members?.some((row) => row.registered === false) ? await this.readInviters(brandId) : new Map<string, string>();
     const value: BrandContext = {
       brandId,
       name: String(brand[0].name ?? "the brand"),
@@ -503,6 +552,8 @@ export class PgBrandDirectory implements BrandDirectory {
           preferences: preferences.get(String(row.id)) ?? null,
           ...(row.lease_epoch === undefined || row.lease_epoch === null || !Number.isSafeInteger(Number(row.lease_epoch)) ? {} : { leaseEpoch: Number(row.lease_epoch) }),
           ...(row.maintainer_lease === true || row.maintainer_entry === true ? { maintainerLease: true as const } : {}),
+          ...(typeof row.registered === "boolean" ? { registered: row.registered } : {}),
+          ...(row.registered === false ? { invitedBy: inviters.get(String(row.id)) ?? null } : {}),
         })),
       // The shared store can hold a source a later release added (staging adds them first): skipped, never shown.
       connections: (connections ?? []).filter((row) => KNOWN_PROVIDERS.has(String(row.provider))).map((row) => ({

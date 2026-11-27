@@ -1,4 +1,4 @@
-import type { Converter } from "./convert.js";
+import type { Converter, PcmEncoder } from "./convert.js";
 import type { FetchLike, TokenProvider } from "./http.js";
 import type { SpeechProviderName } from "./types.js";
 
@@ -48,29 +48,39 @@ export type SpeechConfig = {
 };
 
 export type GoogleSpeechConfig = {
-  /** Default "zyg-ecom-zygstinct". */
+  /** Default "zyg-ecom-zygstinct". Used only for gs:// downloads; every model call goes through LiteLLM. */
   project?: string;
-  /** Speech-to-Text v2 location. Chirp 3 runs in the "us" and "eu" multi-regions. Default "us". */
-  sttLocation?: string;
-  /** Default "chirp_3". */
+  /** LiteLLM origin. Default "https://litellm.nolos.io" (decision of 2026-11-24): speech goes through its Gemini pass-through. */
+  litellmUrl?: string;
+  /** LiteLLM key (Secret Manager `zs-litellm-key`, env LITELLM_API_KEY). Required: the provider refuses to start without it. */
+  litellmKey?: string;
+  /** Gemini model that transcribes voice notes. Default "gemini-3.5-transcribe". */
   sttModel?: string;
-  /** "gemini" (default) or "chirp3-hd". */
-  ttsEngine?: "gemini" | "chirp3-hd";
-  /** Default "gemini-2.5-flash-tts". */
+  /** Gemini model that names a transcript's language when several are possible. Default "gemini-3.5-flash". */
+  languageModel?: string;
+  /** Called with a reason code (status_<n>, timeout, network, bad_body, off_list) when the language label fails. The caller logs it (the gateway: `speech.language_label_failed`). */
+  onLabelFailure?: (reason: string) => void;
+  /** Gemini TTS model. Default "gemini-2.5-flash-preview-tts" (the Gemini API name of the Cloud TTS model gemini-2.5-flash-tts). */
   geminiModel?: string;
-  /** Default voice name. Gemini: a prebuilt name such as "Charon". Chirp 3 HD: the part after the model, for example "Charon". */
+  /** Default voice name, a Gemini prebuilt voice such as "Charon". */
   ttsVoice?: string;
   /** Optional style prompt for Gemini TTS, for example "Say warmly and calmly". */
   ttsStylePrompt?: string;
-  /** Sent as x-goog-user-project. Needed only when calling with user credentials. */
+  /** Sent as x-goog-user-project on gs:// downloads. Needed only when calling with user credentials. */
   userProject?: string;
+  /** Turns Gemini's 16-bit PCM into mono 48 kHz Ogg Opus. Default ffmpeg; replaced in tests. */
+  encode?: PcmEncoder;
   /** Languages to expect when the caller gives no hints. Default ["he", "en"]. Use ["auto"] for language auto-detection (less reliable on long notes). */
   defaultLanguages?: string[];
   /** Longest audio to transcribe, in seconds. Default 900. */
   maxAudioSec?: number;
   /** Longest reply to synthesize, in characters. Default SPEECH_MAX_TEXT_CHARS (about 2 minutes of speech, under 512 KB). */
   maxTextChars?: number;
-  /** Gemini speaking rate, 0.25 to 2. Default unset (1.0). 1.15 shortens a 30 s note by about 4 s. Measured; whether it sounds better is a listening decision. */
+  /**
+   * Speaking rate, 0.25 to 2, applied to Gemini's audio with ffmpeg's pitch-keeping `atempo`. Default unset (1.0). The Gemini API voice at 1.0
+   * already runs about as fast as Cloud TTS's gemini-2.5-flash-tts did at 1.2 (11.2-12.4 s against 11.5-13.0 s for the same Hebrew text,
+   * 2026-11-24), so 1.0 keeps the pace owners heard before the move. Measured; whether it sounds better is a listening decision.
+   */
   ttsSpeakingRate?: number;
   /** Largest piece of text sent to Gemini in one request. Default 250; a larger piece keeps one voice and rhythm across more words but takes longer. */
   ttsChunkChars?: number;
@@ -105,7 +115,6 @@ export type ElevenLabsConfig = {
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): SpeechConfig {
   const choice = (value: string | undefined): SpeechConfig["provider"] =>
     value === "google" || value === "elevenlabs" || value === "auto" ? value : undefined;
-  const ttsEngine = env.SPEECH_GOOGLE_TTS_ENGINE === "chirp3-hd" ? "chirp3-hd" : undefined;
   const num = (value: string | undefined) => (value ? Number(value) : undefined);
   // Strict: an unset or empty variable means the default, anything else must be a plain number (no "abc", "1e9", " ").
   const strict = (name: string, pattern: RegExp, value: string | undefined): number | undefined => {
@@ -123,9 +132,9 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): SpeechConfi
     fallbackToGoogle: env.SPEECH_FALLBACK === "off" ? false : undefined,
     google: {
       project: env.SPEECH_GOOGLE_PROJECT || env.GOOGLE_CLOUD_PROJECT || undefined,
-      sttLocation: env.SPEECH_STT_LOCATION || undefined,
+      litellmUrl: env.LITELLM_URL || undefined,
+      litellmKey: env.LITELLM_API_KEY?.trim() || undefined,
       sttModel: env.SPEECH_STT_MODEL || undefined,
-      ttsEngine,
       geminiModel: env.SPEECH_GEMINI_TTS_MODEL || undefined,
       ttsVoice: env.SPEECH_TTS_VOICE || undefined,
       ttsStylePrompt: env.SPEECH_TTS_STYLE_PROMPT || undefined,

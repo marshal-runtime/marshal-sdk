@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 
-import { syncRuntimeRepo, verifyRuntimeSource } from "../../brand-runtime-repo.js";
+import { commitPendingRuntimeSource, syncRuntimeRepo, verifyRuntimeSource } from "../../brand-runtime-repo.js";
 import type { BrandMirror, DivergedArchiveResult, MirrorVm } from "../../mirror/mirror.js";
 import { OperationError } from "../../operation-error.js";
 import { shellQuote, type ExecResult } from "../ssh.js";
@@ -142,11 +142,14 @@ async function asRoot(exec: RootRun, unchecked: (error: unknown) => Error): Prom
   return viaSudo;
 }
 
-/** The chat ids whose home holds a file under `work/ua` or `work/store-watch`, read as root in one scan (the chat homes are 0700). Throws when the scan fails. */
+/**
+ * The chat ids whose home holds a file under `work/ua`, `work/store-watch` or a routine run folder (`state/<routine>/runs/<run>`, which the work-files scan
+ * refuses until the capture settles it), read as root in one scan (the chat homes are 0700). Throws when the scan fails.
+ */
 export async function routineChats(exec: RootRun, chats: string): Promise<Set<string>> {
   const failed = (error: unknown): Error => new Error(`the chats with routine files could not be listed (${error instanceof Error ? error.message : "exec failed"})`);
   const root = await asRoot(exec, failed);
-  const script = `if [ -d ${shellQuote(chats)} ]; then find ${shellQuote(chats)} -mindepth 4 -type f \\( -path ${shellQuote(`${chats}/*/work/ua/*`)} -o -path ${shellQuote(`${chats}/*/work/store-watch/*`)} \\) -print || exit 2; fi`;
+  const script = `if [ -d ${shellQuote(chats)} ]; then find ${shellQuote(chats)} -mindepth 4 -type f \\( -path ${shellQuote(`${chats}/*/work/ua/*`)} -o -path ${shellQuote(`${chats}/*/work/store-watch/*`)} -o -path ${shellQuote(`${chats}/*/state/*/runs/*`)} \\) -print || exit 2; fi`;
   const found = await root(script).catch((error: unknown) => { throw failed(error); });
   if (found.code !== 0) throw failed(new Error(`exit ${found.code}`));
   const prefix = `${chats.replace(/\/+$/, "")}/`;
@@ -184,7 +187,7 @@ export async function assertNoWorkFiles(exec: RootRun, dirs: string[], chats: st
   const parent = path.posix.dirname(chats);
   const script = [
     `if [ ! -x ${shellQuote(parent)} ]; then exit 2; fi`,
-    `if [ -e ${shellQuote(chats)} ] || [ -L ${shellQuote(chats)} ]; then [ -d ${shellQuote(chats)} ] || exit 2; find ${shellQuote(chats)} -mindepth 3 -type f \\( ${options.chatFilesCarried ? "" : `-path ${shellQuote(`${chats}/*/work/*`)} -o -path ${shellQuote(`${chats}/*/files/*`)} -o `}-path ${shellQuote(`${chats}/*/state/*/runs/*`)} -o \\( -path ${shellQuote(`${chats}/*/state/*`)} ! -path ${shellQuote(`${chats}/*/state/*/*`)} \\) \\) ${uaKeptGlobs().map((glob) => `! -path ${shellQuote(`${chats}/*/work/ua/${glob}`)} `).join("")}${chatDisposable.map((glob) => `! -path ${shellQuote(`${chats}/*/${glob}`)} `).join("")}! -path ${shellQuote(`${chats}/*/.claude/*`)} -print -quit 2>/dev/null || exit 2; fi`,
+    `if [ -e ${shellQuote(chats)} ] || [ -L ${shellQuote(chats)} ]; then [ -d ${shellQuote(chats)} ] || exit 2; find ${shellQuote(chats)} -mindepth 3 -type f \\( ${options.chatFilesCarried ? "" : `-path ${shellQuote(`${chats}/*/work/*`)} -o -path ${shellQuote(`${chats}/*/files/*`)} -o \\( -path ${shellQuote(`${chats}/*/state/*`)} ! -path ${shellQuote(`${chats}/*/state/*/*`)} \\) -o `}-path ${shellQuote(`${chats}/*/state/*/runs/*`)} \\) ${uaKeptGlobs().map((glob) => `! -path ${shellQuote(`${chats}/*/work/ua/${glob}`)} `).join("")}${chatDisposable.map((glob) => `! -path ${shellQuote(`${chats}/*/${glob}`)} `).join("")}! -path ${shellQuote(`${chats}/*/.claude/*`)} -print -quit 2>/dev/null || exit 2; fi`,
     ...dirs.map((dir) => `if [ -d ${shellQuote(dir)} ]; then find ${shellQuote(dir)} -type f ${[...TEMP_WORK_DIRS.map((name) => `${dir}/${name}/*`), `${dir}/outbox/*`, `${dir}/runtime/*`].map((glob) => `! -path ${shellQuote(glob)} `).join("")}-print -quit 2>/dev/null || exit 2; fi`),
   ].join("\n");
   // A find that outruns the exec timeout (60 s) on a heavy brand throws here: refused as unchecked, not logged as a repo problem.
@@ -247,6 +250,9 @@ export function createSnapshotUpgrade(deps: SnapshotUpgradeDeps): SnapshotUpgrad
     async mirrorCurrent(brandId, target, root, progress, files) {
       const at = (step: string): void => { if (progress) progress.step = step; };
       const run = (command: string, options?: { stdin?: string | Buffer; timeoutMs?: number }) => deps.run(target, brandId, command, options);
+      // What runs outside a chat turn left uncommitted is committed first (that turn-end commit, inside the hold), so it reaches the mirror instead of refusing the move.
+      at("commit_pending");
+      if (await commitPendingRuntimeSource({ brandId, repo: deps.repoDir(brandId), run: (command) => run(command) })) deps.log?.("daytona.repo_pending_committed", { brandId });
       at("verify_source");
       await verifyRuntimeSource({ brandId, repo: deps.repoDir(brandId), run: (command) => run(command) });
       at("mirror_push");
@@ -273,16 +279,22 @@ export function createSnapshotUpgrade(deps: SnapshotUpgradeDeps): SnapshotUpgrad
       }
       at("capture_routine_files");
       const captured = await (deps.capture ? routineChats(root, deps.chatsRoot(brandId)).then((chats) => deps.capture!(brandId, target, chats)) : Promise.resolve()).catch((error: unknown) => { throw Object.assign(new Error(`the routine state could not be captured (${error instanceof Error ? error.message : "error"})`), { name: CAPTURE_REFUSED, cause: error }); });
-      // Only what changed since the brand's last backup goes to the bucket (a full base when there is none), whole or not at all; the scan then ignores chat files (the rest of it is unchanged).
-      at("carry_chat_files");
-      let carried = false;
-      const manifest = files ? await archiveChatFiles({ brandId, chats: deps.chatsRoot(brandId), root, files, stateDir: deps.stateDir, store: deps.chatBackup, sentMedia: deps.sentMedia(brandId), ...(deps.keepCarried ? { keepCarried: deps.keepCarried(brandId), keepFailed: (error: unknown) => (deps.warn ?? deps.log)?.("daytona.outbox_videos_keep_failed", { brandId, error: error instanceof Error ? error.message : "error" }) } : {}), onMedia: mediaLog(deps, brandId, "upgrade") }) : null;
-      if (files) carried = true;
-      if (manifest) deps.log?.("daytona.chat_files_backed_up", { brandId, trigger: "upgrade", archives: manifest.entries.length, files: manifest.files });
+      // The scan runs before the carry: with the chat files carried it ignores them (it reads only run folders and the brand's work folders, which the carry
+      // never touches), so a refusal is known in seconds, before the archive is built and uploaded. Built first, a doomed attempt held the brand ~40 s on each
+      // try (2026-11-26: three brands refused on one store-watch run folder on every ensure, idle stop and sweep, with real turns waiting behind the hold).
+      // A refusal keeps the old sandbox with every original, so a pending-restore record is unused and goes (one an earlier attempt that timed out mid-archive left
+      // would otherwise make a later restore replay an older chain). The scan runs again after the archive, so a file written while it was built still refuses.
+      const scan = async (): Promise<void> => {
+        try { await assertNoWorkFiles(root, deps.workDirs(brandId), deps.chatsRoot(brandId), { secured: captured?.secured ?? [], chatFilesCarried: Boolean(files) }); }
+        catch (error) { if (files) dropUnusedCarry(deps.stateDir, brandId); throw error; }
+      };
       at("work_files_scan");
-      // A refusal here keeps the old sandbox with every original, so this attempt's archive goes: left behind, it would refuse every later attempt.
-      try { await assertNoWorkFiles(root, deps.workDirs(brandId), deps.chatsRoot(brandId), { secured: captured?.secured ?? [], chatFilesCarried: carried }); }
-      catch (error) { if (manifest) dropUnusedCarry(deps.stateDir, brandId); throw error; }
+      await scan();
+      // Only what changed since the brand's last backup goes to the bucket (a full base when there is none), whole or not at all.
+      at("carry_chat_files");
+      const manifest = files ? await archiveChatFiles({ brandId, chats: deps.chatsRoot(brandId), root, files, stateDir: deps.stateDir, store: deps.chatBackup, sentMedia: deps.sentMedia(brandId), ...(deps.keepCarried ? { keepCarried: deps.keepCarried(brandId), keepFailed: (error: unknown) => (deps.warn ?? deps.log)?.("daytona.outbox_videos_keep_failed", { brandId, error: error instanceof Error ? error.message : "error" }) } : {}), onMedia: mediaLog(deps, brandId, "upgrade") }) : null;
+      if (manifest) deps.log?.("daytona.chat_files_backed_up", { brandId, trigger: "upgrade", archives: manifest.entries.length, files: manifest.files });
+      if (files) { at("work_files_rescan"); await scan(); }
       return diverged ? { diverged } : undefined;
     },
     async repoProof(brandId, target) {

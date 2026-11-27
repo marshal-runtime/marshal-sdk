@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/sandbox/product-store-script.ts at 7110e58c8: only RECOVER_PRODUCT_MANIFEST.
+// Extract of zygstinct apps/agent-server/src/sandbox/product-store-script.ts at 854edecba: only RECOVER_PRODUCT_MANIFEST.
 /**
  * Python shared by the two maintenance scripts that touch `memory/products/.zs-generated.json`: the sync (brand-vm.ts) and the recovery that
  * runs before the root chat setup (ssh.ts). Both run as the maintenance identity.

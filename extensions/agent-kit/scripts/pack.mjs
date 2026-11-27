@@ -23,12 +23,13 @@ const sha = execFileSync("git", ["rev-parse", "--short=7", "HEAD"], { cwd: root,
 
 const aliases = {
   "@zygstinct/marshal-sdk-port": "src/compat/sdk-port-core.ts",
-  "@zygstinct/marshal-sdk-port/host": "src/compat/sdk-port-host.ts",
+  "@zygstinct/marshal-sdk-port/host": "src/compat/sdk-port-host-core.ts",
   "@zygstinct/marshal-sdk-port/agent-sdk": "src/compat/sdk-port-agent-sdk.ts",
   "@zygstinct/shared": "src/compat/zygstinct-shared.ts",
   "@zygstinct/log": "src/compat/zygstinct-log.ts",
   "@zygstinct/routines-public": "src/compat/zygstinct-routines-public.ts",
   "@zygstinct/brand-brain": "src/compat/zygstinct-brand-brain.ts",
+  "@zygstinct/brand-intake": "src/compat/zygstinct-brand-intake.ts",
 };
 const aliasResolver = {
   name: "kit-aliases",
@@ -106,6 +107,7 @@ const typeAliases = {
   "@zygstinct/log": "compat/zygstinct-log.js",
   "@zygstinct/routines-public": "compat/zygstinct-routines-public.js",
   "@zygstinct/brand-brain": "compat/zygstinct-brand-brain.js",
+  "@zygstinct/brand-intake": "compat/zygstinct-brand-intake.js",
 };
 const walk = (dir) => fs.readdirSync(dir).flatMap((name) => (fs.statSync(path.join(dir, name)).isDirectory() ? walk(path.join(dir, name)) : [path.join(dir, name)]));
 for (const file of walk(declarations).filter((name) => name.endsWith(".d.ts"))) {

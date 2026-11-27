@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/routines/owner-reports.ts at 7110e58c8: only ShopClock, ownerReportCoverage.
+// Extract of zygstinct apps/agent-server/src/routines/owner-reports.ts at 854edecba: only ShopClock, ownerReportCoverage.
 import { type Routine } from "@zygstinct/routines-public";
 import { wallOf } from "../agent-extensions/schedules/zone.js";
 

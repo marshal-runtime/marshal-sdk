@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -61,3 +61,47 @@ export const ffmpegConverter: Converter = async (input, options) => {
 };
 
 class NoAudioError extends Error {}
+
+export type PcmEncodeOptions = {
+  /** Sample rate of the signed 16-bit little-endian mono PCM. */
+  sampleRate: number;
+  /** Speaking rate applied with `atempo` (pitch kept). Omit or 1 for none. */
+  tempo?: number;
+  ffmpegPath?: string;
+  timeoutMs?: number;
+};
+
+/** Encodes mono 16-bit PCM as WhatsApp voice audio: mono 48 kHz Ogg Opus. */
+export type PcmEncoder = (pcm: Buffer, options: PcmEncodeOptions) => Promise<Buffer>;
+
+/** ffmpeg PCM encoder: stdin in, stdout out, about 32 kbps like the Cloud TTS notes it replaces. */
+export const ffmpegPcmEncoder: PcmEncoder = (pcm, options) =>
+  new Promise<Buffer>((resolve, reject) => {
+    const args = [
+      "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+      "-f", "s16le", "-ar", String(options.sampleRate), "-ac", "1", "-i", "pipe:0",
+      ...(options.tempo && options.tempo !== 1 ? ["-af", `atempo=${options.tempo}`] : []),
+      "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "32k", "-application", "voip",
+      "-f", "ogg", "pipe:1",
+    ];
+    const child = spawn(options.ffmpegPath ?? "ffmpeg", args, { stdio: ["pipe", "pipe", "pipe"] });
+    const out: Buffer[] = [];
+    let err = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new SpeechError("timeout", "ffmpeg timed out encoding the voice note"));
+    }, options.timeoutMs ?? 60_000);
+    child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+    child.stderr.on("data", (chunk: Buffer) => { if (err.length < 2000) err += chunk.toString(); });
+    child.on("error", (error: NodeJS.ErrnoException) => {
+      clearTimeout(timer);
+      reject(error.code === "ENOENT" ? new SpeechError("not-configured", `ffmpeg not found (${options.ffmpegPath ?? "ffmpeg"}); install it in the image`) : error);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (code === 0 && out.length) return resolve(Buffer.concat(out));
+      reject(new SpeechError("provider-error", `ffmpeg could not encode the voice note: ${err.trim().slice(0, 300)}`));
+    });
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(pcm);
+  });

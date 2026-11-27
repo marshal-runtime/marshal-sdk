@@ -8,7 +8,7 @@ export const WAKE_REASONS = [
   "turn", "task", "wake_on_arrival", "test_ingress",
   "brand_graph", "routines_brain_publish", "recall_publish", "store_watch", "owner_reports", "acting_ahead", "proactive", "pixel_watch",
   "onboarding_audit", "routine_import", "meta_change", "meta_grant", "brain_tokens", "server_vm_write", "composer", "transcript", "snapshot_upgrade",
-  "vm_command", "brain_memory", "brand_events", "daily_review",
+  "vm_command", "brain_memory", "brain_knowledge", "brand_events", "daily_review",
 ] as const;
 export type WakeReason = (typeof WAKE_REASONS)[number];
 

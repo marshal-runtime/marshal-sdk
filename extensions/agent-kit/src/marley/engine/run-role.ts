@@ -81,6 +81,12 @@ export async function runRole(request: RunRoleRequest, queryFn: QueryFn = query)
         record.costUsd = message.total_cost_usd ?? 0;
         record.turns = message.num_turns ?? 0;
         record.sessionId = message.session_id ?? record.sessionId;
+        // A routed provider (Antigravity) puts no usage on its assistant messages, only on the result, summed over the turn's model calls: without
+        // this a Gemini run's context stayed 0, so the session composer's size rollover (SESSION_CONTEXT_TOKENS) never fired for a Gemini session.
+        if (record.contextTokens === 0 && message.usage) {
+          const total = (message.usage.input_tokens ?? 0) + (message.usage.cache_read_input_tokens ?? 0) + (message.usage.cache_creation_input_tokens ?? 0);
+          record.contextTokens = Math.round(total / Math.max(1, message.num_turns ?? 1));
+        }
         if (message.subtype === "success" && !message.is_error) {
           record.text = message.result;
           if (message.structured_output !== undefined) record.structuredOutput = message.structured_output;

@@ -1,10 +1,10 @@
-// Extract of zygstinct apps/agent-server/src/tasks/origin-shape.ts at 7110e58c8: only TaskOrigin.
+// Extract of zygstinct apps/agent-server/src/tasks/origin-shape.ts at 854edecba: only TaskOrigin.
 import type { PixelPolicy } from "../pixel-audit.js";
 import type { HandoffChat } from "./handoff.js";
 
 /**
  * What a task keeps of the turn that started it, written by the server from that turn's fresh directory read (never from the brief or
- * the directive) and read back when the worker runs: whether the asker was the brand owner in their own direct chat, the pixel policy of
+ * the fork) and read back when the worker runs: whether the asker was the brand owner in their own direct chat, the pixel policy of
  * that turn (website host included, SB21) and the creative-quadrants host line. A task without it (a row from before this column)
  * carries nothing owner-only: every owner run, the pixel audit and the quadrants fail closed. This file holds only the shape and its
  * strict reader, so the ledger can import it without the directory and pixel modules (tasks/origin.ts builds one).

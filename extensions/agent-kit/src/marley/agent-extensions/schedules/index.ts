@@ -48,6 +48,8 @@ export interface ScheduleClock {
   start(): Promise<void>;
   pause(): void;
   resume(): void;
+  /** Settles once the schedule's latest change is on the clock; rejects when the clock refused it. */
+  registered?(scheduleId: string): Promise<void>;
 }
 
 /** Schedules, event subscriptions, the scheduler loop and the event ingest endpoint of the agent server. */
@@ -67,6 +69,8 @@ export class Schedules {
   private clock: ScheduleClock | null = null;
   /** The clock that fires due schedules (the Marshal SDK's automations, owner-schedules.ts): started, paused and resumed with the schedules. Without one nothing fires by time. */
   setClock(clock: ScheduleClock | null): void { this.clock = clock; }
+  /** Settles once the schedule's latest change is on the clock; rejects when the clock refused it. Without a clock (or one that cannot tell) it settles at once. */
+  registered(scheduleId: string): Promise<void> { return this.clock?.registered?.(scheduleId) ?? Promise.resolve(); }
   private reminderFn: SchedulerDeps["reminder"] | null = null;
   /** Which schedules are one-off reminders set in a conversation (set once at startup, after the server-owned wakeup owners exist). Unset, none is. */
   setReminder(reminder: SchedulerDeps["reminder"] | null): void { this.reminderFn = reminder ?? null; }
@@ -142,7 +146,7 @@ export class Schedules {
 
   /** The tools one model session may call, bound to its brand and conversation. */
   toolSpecs(context: ToolContext): ScheduleToolSpec[] {
-    return scheduleToolSpecs({ repo: this.repo, config: this.config, now: this.now, brandEvents: this.brandEvents }, context);
+    return scheduleToolSpecs({ repo: this.repo, config: this.config, now: this.now, brandEvents: this.brandEvents, logger: this.deps.logger, registered: (scheduleId) => this.registered(scheduleId) }, context);
   }
 
   /**

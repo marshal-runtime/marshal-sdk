@@ -39,6 +39,11 @@ export const NODE_KINDS = [
   "location",
   "board",
   "work_item",
+  "skill_doc",
+  "dbt_model",
+  "pipeline_task",
+  "pg_table",
+  "rule",
 ] as const;
 export type NodeKind = (typeof NODE_KINDS)[number];
 
@@ -97,6 +102,7 @@ export const EDGE_TYPES = [
   "DISTINCT_FROM",
   "CONFLICTS_WITH",
   "ASSIGNED_TO",
+  "BUILT_BY",
 ] as const;
 export type EdgeType = (typeof EDGE_TYPES)[number];
 
@@ -126,6 +132,8 @@ export interface GraphNode {
   snapshot_at: string;
   source: string;
   props: Props;
+  /** The text a `skill_doc` node serves (one of Zyg's eCom skill files, or one part of it). No other kind carries a body. */
+  body?: string;
 }
 
 export interface GraphEdge {

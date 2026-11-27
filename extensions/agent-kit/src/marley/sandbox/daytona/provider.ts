@@ -16,6 +16,7 @@ import { shellQuote, type Exec, type SshRunner } from "../ssh.js";
 import type { SshTarget } from "../ssh-target.js";
 import { SandboxBusyError, SandboxNotFoundError, SdkDaytonaClient, type DaytonaClient, type DaytonaSandboxInfo } from "./client.js";
 import { BrandNotInEnvironmentError } from "../brand-environment.js";
+import { reportedBridge, type RuntimeBridges } from "../runtime-bridges.js";
 
 /** Daytona's `recover` of a brand's sandbox in `error` failed; the sandbox is left as it is and the next ensure tries again. The cause is Daytona's error. */
 export class SandboxRecoverFailedError extends Error {
@@ -231,6 +232,8 @@ export interface SnapshotUpgrade {
 
 export interface DaytonaProviderOptions {
   client: DaytonaClient;
+  /** Where each boot's reported Antigravity bridge is recorded (runtime-bridges.ts); absent: not recorded. */
+  bridges?: RuntimeBridges;
   ssh: SshRunner;
   links: BrandLinks;
   logger: Logger;
@@ -371,19 +374,21 @@ export interface InitStatus {
   ready: boolean;
   hostKeyPub: string;
   errors: string[];
+  /** versions.antigravityBridge: the installed bridge's sha256, null without one (or a snapshot from before the key). */
+  antigravityBridge: string | null;
 }
 
 /** The JSON `zs-init status` prints; the toolbox returns stdout and stderr together, so the last JSON line is taken. */
 export function parseInitStatus(output: string): InitStatus {
   const line = output.split("\n").map((l) => l.trim()).reverse().find((l) => l.startsWith("{"));
   if (!line) throw new OperationError("daytona", null);
-  let parsed: { ready?: unknown; hostKeyPub?: unknown; errors?: unknown };
+  let parsed: { ready?: unknown; hostKeyPub?: unknown; errors?: unknown; versions?: unknown };
   try { parsed = JSON.parse(line); } catch { throw new OperationError("daytona", null); }
   const fields = typeof parsed.hostKeyPub === "string" ? parsed.hostKeyPub.trim().split(/\s+/) : [];
   if (parsed.ready !== true || fields.length < 2 || !/^(ssh-ed25519|ecdsa-sha2-nistp\d+|ssh-rsa)$/.test(fields[0]!) || !/^[A-Za-z0-9+/=]+$/.test(fields[1]!)) {
     throw new OperationError("daytona", null);
   }
-  return { ready: true, hostKeyPub: `${fields[0]} ${fields[1]}`, errors: Array.isArray(parsed.errors) ? parsed.errors.map(String) : [] };
+  return { ready: true, hostKeyPub: `${fields[0]} ${fields[1]}`, errors: Array.isArray(parsed.errors) ? parsed.errors.map(String) : [], antigravityBridge: reportedBridge(parsed.versions) };
 }
 
 /** Runs `work` while holding `<file>.lock` (created exclusively; a lock older than 10 s is a crashed holder's and is taken over). */
@@ -414,6 +419,9 @@ export function pinHostKey(file: string, alias: string, hostKeyPub: string): voi
     fs.renameSync(temp, file);
   });
 }
+
+/** A check of a running sandbox this slow is logged with its laps (`daytona.ensure_checked`). */
+const ENSURE_SLOW_MS = 1000;
 
 export class DaytonaSandboxProvider implements DaytonaProvider {
   private readonly live = new Map<string, Live>();
@@ -857,17 +865,27 @@ export class DaytonaSandboxProvider implements DaytonaProvider {
 
   private async ensureOnce(brandId: string, reason: WakeReason, upgraded = false): Promise<{ hostId: `dt:${string}`; target: SshTarget }> {
     const { client } = this.options;
+    // Where a check of a running sandbox spends its time (R50: a composer run waited 6 s for its VM address on staging). Logged only when it is slow.
+    const started = this.now();
+    const laps: Record<string, number> = {};
+    let mark = started;
+    const lap = (name: string): void => { const at = this.now(); laps[name] = at - mark; mark = at; };
     const settings = await this.options.settings(brandId);
+    lap("settingsMs");
     let sandbox = await this.find(brandId);
+    lap("findMs");
     // `ensure` runs only a brand this environment runs, so a sandbox still marked refused is counted by the release gate again.
     if (sandbox && sandbox.labels[RUNS_LABEL] === RUNS_REFUSED) await this.markRuns(brandId, sandbox, true);
     const cached = this.live.get(brandId);
     if (cached && sandbox && sandbox.id === cached.sandboxId && sandbox.state === "started" && (!this.options.upgrade || sandbox.labels[REPO_LABEL] === REPO_RESTORED)) {
       const retired = upgraded ? null : await this.retireIfStale(brandId, cached, sandbox, settings.snapshot, "ensure");
       if (retired) return this.ensureAfterRetire(brandId, retired, reason);
+      lap("staleMs");
       await client.refreshActivity(sandbox.id);
+      lap("refreshMs");
       if (!this.options.links.isOpen(brandId)) this.options.links.open(brandId, cached.target);
-      if (this.now() - cached.lastPushAt > (this.options.credentialRefreshMs ?? 40 * 60_000)) await this.push(brandId, cached);
+      const pushed = this.now() - cached.lastPushAt > (this.options.credentialRefreshMs ?? 40 * 60_000);
+      if (pushed) { await this.push(brandId, cached); lap("pushMs"); }
       else if (cached.speechPending && !cached.speechPushing) {
         // Off ensure's critical path: minting (10 s) and the ssh push (30 s) must not add to a turn's start. The step swallows its failures; one push at a time.
         cached.speechPushing = true;
@@ -876,6 +894,8 @@ export class DaytonaSandboxProvider implements DaytonaProvider {
       this.armIdle(brandId, cached, settings.idleStopMinutes);
       this.armRefresh(brandId, cached);
       cached.verifiedAt = this.now();
+      const totalMs = this.now() - started;
+      if (totalMs >= ENSURE_SLOW_MS) this.options.logger.info("daytona.ensure_checked", { brandId, reason, ...laps, totalMs });
       return { hostId: `dt:${cached.sandboxId}`, target: cached.target };
     }
     // The layer this server last put on this same sandbox: its files survive a stop, so a wake of it needs no layer exec.
@@ -1229,6 +1249,8 @@ export class DaytonaSandboxProvider implements DaytonaProvider {
       init = await this.awaitReady(sandboxId);
     }
     pinHostKey(this.options.knownHostsFile, alias, init.hostKeyPub);
+    // The status this boot read anyway: whether a Gemini session can run on this runtime (no probe of its own; runtime-bridges.ts).
+    this.options.bridges?.record(brandId, sandboxId, init.antigravityBridge);
     const target: SshTarget = { alias, proxyCommand: [this.options.nodeBin ?? process.execPath, this.options.proxyScript ?? DEFAULT_PROXY_SCRIPT, "--sandbox", sandboxId, "--secret-file", secretFile, ...(this.options.apiKeyFile ? ["--api-key-file", this.options.apiKeyFile] : [])] };
     return { sandboxId, alias, target, lastPushAt: 0, verifiedAt: 0, speechPending: false, speechPushing: false, idle: null, idleToken: 0, refreshToken: 0, codeLayer: null, strayLayer: undefined };
   }
@@ -1578,6 +1600,8 @@ export interface DaytonaProviderDeps {
   upgrade?: SnapshotUpgrade;
   /** Whether this environment runs the brand's sandbox (`brandRunsHere`); absent: every brand. */
   runsBrand?(brandId: string): Promise<boolean>;
+  /** Where each boot's reported Antigravity bridge is recorded (runtime-bridges.ts). */
+  bridges?: RuntimeBridges;
 }
 
 export const DAYTONA_API_KEY_SECRET = "zs-daytona-api-key";
@@ -1685,7 +1709,7 @@ export function createDaytonaProvider(deps: DaytonaProviderDeps): DaytonaProvide
     logger: deps.logger,
   });
   return new DaytonaSandboxProvider({
-    client: deps.client ?? lazyClient(deps, apiKeyFile), apiKeyFile, ssh, links, logger: deps.logger, env, project,
+    client: deps.client ?? lazyClient(deps, apiKeyFile), apiKeyFile, ssh, links, logger: deps.logger, env, project, ...(deps.bridges ? { bridges: deps.bridges } : {}),
     knownHostsFile: path.join(config.stateDir, "ssh", "known_hosts"), secretDir: path.join(config.stateDir, "ssh", "relay"),
     settings, zsConfig, sandboxSshKeys: config.daytona.sandboxSshKeys,
     upgradeSweepMs: config.daytona.upgradeSweepSeconds * 1000, upgradeDeadlineMs: config.daytona.upgradeDeadlineSeconds * 1000,

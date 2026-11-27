@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/store.ts at 7110e58c8: only ConversationKey, keyString, StoredMessage, Store:declare, ConversationRecord, isDeletion, MessageState.
+// Extract of zygstinct apps/agent-server/src/store.ts at 854edecba: only ConversationKey, keyString, StoredMessage, Store:declare, ConversationRecord, isDeletion, MessageState.
 import Database from "better-sqlite3";
 import type { Channel, ConversationKind } from "@zygstinct/shared";
 import type { Attachment, PublishedInbound, StoredAttachment } from "./attachments.js";
@@ -130,6 +130,18 @@ mergeTranscripts(messageId: string, updates: Attachment[]): boolean;
 openMessages(key: ConversationKey, limit?: any): StoredMessage[];
   /** The newest stored messages of a conversation (any state), newest first. */
 recentMessages(key: ConversationKey, limit?: any): StoredMessage[];
+  /** The conversation's newest message from a person (never a server-written `system:` row), however many server rows came after it. */
+newestHumanMessage(key: ConversationKey): StoredMessage | null;
+  /**
+   * A member's own direct chat on one channel: the one their newest message on it came from (by member id, or by their number for a row stored without
+   * one); null when they never wrote there.
+   */
+memberDm(brandId: string, memberId: string, channel: string, phone?: string | null): ConversationKey | null;
+  /**
+   * A conversation's messages from a person (never a server-written `system:` row) stored after `afterMs`, oldest first, at most `limit`,
+   * each with the time it was stored: competitor discovery reads the owner's reply to its ask with it (competitor-watch/discover-gate.ts).
+   */
+humanMessagesAfter(key: ConversationKey, afterMs: number, limit?: any): (StoredMessage & { storedAt: number })[];
   /** The newest texts the agent sent in a conversation (what the person saw or heard), newest first. */
 recentOutbound(key: ConversationKey, limit?: any): { text: string; createdAt: number }[];
   /** One sender's messages in a conversation that turns handled, stored by this server at or after `since`, newest first; never a server-written row. */
@@ -171,7 +183,10 @@ quotedMessages(key: ConversationKey, messages: StoredMessage[]): Map<string, Quo
   /** Records an agent reply on the inspector channel (nothing leaves the server) and returns its local message id. A retry of the same reply keeps its id. */
   /** `kind` is the outbound message's own type (text, voice, image, document, ...), kept so a reader never has to read it back out of the text. */
 recordInspectorReply(reply: { brandId: string; conversationId: string; idempotencyKey: string; text: string; kind?: string }, now?: number): string;
-  inspectorReplies(brandId: string, conversationId: string): { id: string; text: string; createdAt: number }[];
+  /** What Marley said in a test conversation: its replies, not reactions (the test chat's initial 👀, a reaction send), which carry no words. */
+inspectorReplies(brandId: string, conversationId: string): { id: string; text: string; createdAt: number }[];
+  /** The reactions in a test conversation (the test chat's initial 👀, a reaction send), each as its `[reaction <emoji> to <message id>]` line; `inspectorReplies` leaves them out. */
+inspectorReactions(brandId: string, conversationId: string): { id: string; text: string; createdAt: number }[];
   /**
    * One morning-brief video per chat and brief day. The first send to claim the day keeps it (a retry of the same turn and file claims again, as itself); any other
    * turn is `taken` and sends nothing, so a second build, a rerun or a model's own reply never puts a second video in the owner's chat.
@@ -223,7 +238,7 @@ releaseBriefVideo(key: ConversationKey, day: string, turnId: string): void;
    * labeled span of each layer when the caller has them. The spans belong to the text, so the first ones kept stay.
    */
   /**
-   * The system prompt of a background worker, kept under its own turn id (`tsk_…-wN`) so the inspector can show it like a front turn's.
+   * The system prompt of a background worker, kept under its own turn id (`tsk_…-wN`) so the inspector can show it like a chat turn's.
    * The row is written already ended (outcome "worker"), so it never counts as an open turn for the drain check.
    */
 recordWorkerPrompt(turnId: string, key: ConversationKey, text: string, segments: PromptSegment[], now?: number): void;

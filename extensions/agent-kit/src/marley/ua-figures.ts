@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/ua-figures.ts at 7110e58c8: only UaFigures:declare.
+// Extract of zygstinct apps/agent-server/src/ua-figures.ts at 854edecba: only UaFigures:declare.
 import type Database from "better-sqlite3";
 import { z } from "zod";
 

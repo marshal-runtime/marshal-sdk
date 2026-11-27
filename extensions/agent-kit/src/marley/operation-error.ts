@@ -58,3 +58,17 @@ export function failureFields(error: unknown): ReturnType<typeof operationFields
   const httpStatus = typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
   return { ...fields, ...(httpStatus !== undefined ? { providerStatus: httpStatus } : {}), ...(sdk.sdkErrorClass ? { sdkErrorClass: sdk.sdkErrorClass } : {}), ...(sdk.exitCode !== null ? { cliExitCode: sdk.exitCode } : {}), error: error instanceof OperationError ? error : withheldMessage(error, fields.errorClass) };
 }
+
+/**
+ * failureFields of a failed host start (the SDK host's own setup: extensions, kit, store), plus its message. failureFields withholds every message
+ * because a turn's error can carry what people wrote, but a start runs before any turn and its message is the only cause the log can show
+ * ("@marshal/brain ... entrypoint is invalid", gate E F2). The message is bounded, and URL credentials and query strings are cut from it.
+ */
+export function startFailureFields(error: unknown): ReturnType<typeof failureFields> & { startMessage: string } {
+  const raw = error instanceof Error ? error.message : String(error);
+  const startMessage = raw
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s@]*@/gi, "$1")
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s?#]*)[?#][^\s]*/gi, "$1")
+    .slice(0, 1000);
+  return { ...failureFields(error), startMessage };
+}

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 
+import { READY_SOURCES } from "@zygstinct/shared";
 import { z } from "zod";
 
 import { errorMessage, type Logger } from "../../logger.js";
@@ -298,6 +299,14 @@ export function validateFilter(event: EventName, filter: EventFilter): string | 
   const allowed = FILTER_FIELDS[event];
   for (const field of Object.keys(filter)) {
     if (!allowed.includes(field)) return `filter field "${field}" is not available for ${event}; use: ${allowed.join(", ")}`;
+  }
+  // data.source.ready carries a provider id from READY_SOURCES (pinned to what Airflow sends by data/airflow/tests/test_brands_events.py); a wait on any other
+  // value ("facebook_ads", "meta", "amazon_selling_partner") would be listed and never fire, so the caller hears the valid ids and corrects it in the same turn
+  // (data review N2 of 416bc76e8; the composer's wake-ups use the same list, outbox/composer.ts WAKEUP_SOURCES).
+  if (event === "data.source.ready" && filter.dataSource !== undefined) {
+    const values = Array.isArray(filter.dataSource) ? filter.dataSource : [filter.dataSource];
+    const unknown = values.find((value) => typeof value !== "string" || !(READY_SOURCES as readonly string[]).includes(value));
+    if (unknown !== undefined || !values.length) return `dataSource ${unknown === undefined ? "is empty" : `"${String(unknown)}" is never sent`} for data.source.ready; use one of: ${READY_SOURCES.join(", ")}`;
   }
   return null;
 }

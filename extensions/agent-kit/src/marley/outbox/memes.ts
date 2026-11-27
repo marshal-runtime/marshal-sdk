@@ -187,7 +187,7 @@ export function preparedMemeMaterial(meme: ComposeMeme, replyTo?: string): { kin
 }
 
 /**
- * A send decision that names a prepared meme's piece and has no meme of its own carries that meme (the first such piece it uses), so the outbox screens and
+ * A send decision that names a prepared meme's piece and has no meme of its own carries that meme (the first such piece it uses), so the outbox sends and
  * draws it like any composed meme. Nothing changes for any other decision, where memes are off, or for a prepared meme that no longer fits its template.
  */
 export function withPreparedMeme<D extends ComposeDecision>(decision: D, used: readonly { meme?: ComposeMeme | null }[], memesOn: boolean): D {

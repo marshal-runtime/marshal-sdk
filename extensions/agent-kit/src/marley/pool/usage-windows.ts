@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/pool/usage-windows.ts at 7110e58c8: only windowsFromHeaders.
+// Extract of zygstinct apps/agent-server/src/pool/usage-windows.ts at 854edecba: only windowsFromHeaders.
 import type { PlanUsage } from "./pool-types.js";
 
 const PERCENT = 100;

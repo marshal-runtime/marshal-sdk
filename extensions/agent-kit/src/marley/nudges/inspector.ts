@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/nudges/inspector.ts at 7110e58c8: only isInspectorNudgeConversation.
+// Extract of zygstinct apps/agent-server/src/nudges/inspector.ts at 854edecba: only isInspectorNudgeConversation.
 import type { ConversationKey } from "../store.js";
 
 const NUDGE_CONVERSATION = /^insp-nudge-(main|[a-z0-9]{6,32})$/;

@@ -1,9 +1,9 @@
-// Extract of zygstinct apps/agent-server/src/brand-runtime-repo.ts at 7110e58c8: only syncRuntimeRepo, verifyRuntimeSource.
+// Extract of zygstinct apps/agent-server/src/brand-runtime-repo.ts at 854edecba: only syncRuntimeRepo, verifyRuntimeSource, commitPendingRuntimeSource.
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import path from "node:path";
 import type { ExecResult } from "./sandbox/ssh.js";
-import { brandPaths, shellQuote } from "./sandbox/ssh.js";
+import { brandPaths, GIT_IDENTITY, shellQuote } from "./sandbox/ssh.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -15,10 +15,44 @@ const IMPORT_STAGES = ["open-repo", "open-git", "lock", "stage-bundle", "bundle"
 
 const IMPORT_REASONS = ["permission-denied", "not-directory", "symlink", "missing", "filesystem-error", "git-failed", "timeout", "invalid-head", "repo-owner-mismatch", "git-owner-mismatch", "lock-owner-mismatch", "target-not-main", "target-dirty", "bundle-too-large", "bundle-head-mismatch", "target-changed", "git-directory-changed", "target-refs-changed", "target-head-mismatch", "unexpected-failure"];
 
+/** The brand repo's own top-level entries, which a refusal may name; any other top-level entry is counted as `other` (a run chose its name). */
+const REPO_LAYOUT: ReadonlySet<string> = new Set(["memory", "files", "activity.log", ".marshal"]);
+
+/**
+ * What keeps a brand repo from being clean on main, as a refusal `detail` that names no file: `not_main`, or `dirty:<n>m:<n>u:<top-level parts>`
+ * (changed and untracked entries of `git status --porcelain`, and the layout parts they sit in). Null when the repo is clean on main.
+ */
+export function sourceDirt(code: number | null, stdout: string): string | null {
+  const [branch = "", ...entries] = stdout.split("\n").filter((line) => line !== "");
+  if (code !== 0 || branch !== "main") return "not_main";
+  if (entries.length === 0) return null;
+  const untracked = entries.filter((line) => line.startsWith("??")).length;
+  const parts = new Set(entries.map((line) => {
+    const top = (line.slice(3).split(" -> ").at(-1) ?? "").replace(/^"/, "").split("/")[0] ?? "";
+    return REPO_LAYOUT.has(top) ? top : "other";
+  }));
+  return `dirty:${entries.length - untracked}m:${untracked}u:${[...parts].sort().join(":")}`;
+}
+
 export async function verifyRuntimeSource(input: { brandId: string; repo?: string; run(command: string): Promise<Pick<ExecResult, "code" | "stdout">> }): Promise<void> {
   const repo = shellQuote(input.repo ?? brandPaths(input.brandId).repo);
   const state = await input.run(`git -C ${repo} symbolic-ref --short HEAD && git -C ${repo} status --porcelain --untracked-files=all`);
-  if (state.code !== 0 || state.stdout.trim() !== "main") throw new Error("source repo must be clean and on main; provider unchanged");
+  const detail = sourceDirt(state.code, state.stdout);
+  if (detail !== null) throw Object.assign(new Error("source repo must be clean and on main; provider unchanged"), { detail });
+}
+
+/**
+ * Commits what the brand's runs left in its repo since the last chat turn, before an upgrade checks it. Only a chat turn's end commits the repo
+ * (router commitMemory, `git add -A`), while routine runs, free time, composer passes and server lines (activity.log) write it too: a brand with no
+ * chat turn stayed dirty and every upgrade was refused for hours (2026-11-24, e0f5bba2: 79 refusals overnight). This is that same commit, run inside
+ * the upgrade's hold, so nothing of the brand writes meanwhile. A repo off main is left as it is (the check refuses it). True when it committed.
+ */
+export async function commitPendingRuntimeSource(input: { brandId: string; repo?: string; run(command: string): Promise<Pick<ExecResult, "code" | "stdout">> }): Promise<boolean> {
+  const repo = shellQuote(input.repo ?? brandPaths(input.brandId).repo);
+  const git = `git -C ${repo} -c core.hooksPath=/dev/null ${GIT_IDENTITY}`;
+  const result = await input.run(`[ "$(git -C ${repo} symbolic-ref --short HEAD 2>/dev/null)" = main ] || { echo off-main; exit 0; }; ${git} add -A && { ${git} diff --cached --quiet && echo clean || { ${git} commit -q -m 'memory: pending work before runtime upgrade' && echo committed; }; }`);
+  if (result.code !== 0) throw Object.assign(new Error("the brand repo's pending work could not be committed; provider unchanged"), { detail: "commit_failed" });
+  return result.stdout.trim().endsWith("committed");
 }
 
 // Like the brand-move import, stdin is the bundle and staging stays private. This variant never runs as root and never merges divergent histories.

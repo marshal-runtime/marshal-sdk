@@ -57,14 +57,15 @@ const neutralizeUpstream = (text: string): string => text.replace(/<\s*\/?\s*ups
  */
 export const REMINDER_OPENING = `Nobody just wrote to you, so when you message them, your first line says what this is: the earlier conversation it follows up on, in their words ("Following up on yesterday's question about matching ads to sales: checking again now."), or the reminder they asked for ("Your 5pm reminder: send the invoice."). Never a bare ack like "On it.", which reads as a reply to a message they never sent.`;
 
-export function scheduleText(input: { id: string; due: string; prompt: string; replyWindow?: "open" | "closed"; upstreamState?: string; operator?: boolean; setAt?: string }): string {
+export function scheduleText(input: { id: string; due: string; prompt: string; replyWindow?: "open" | "closed"; upstreamState?: string; operator?: boolean; setAt?: string; definitions?: string | null }): string {
   const block = input.replyWindow ? `\n<${SERVER_STATE_TAG} reply_window="${input.replyWindow}"/>` : "";
-  const upstream = input.upstreamState ? `\n${input.upstreamState}` : "";
+  // The server's note on definitions changed since the job was set (state/metric-revisions.ts jobRevisionNote) goes with the server's lines, after the job's words.
+  const upstream = `${input.definitions ? `\n${input.definitions}` : ""}${input.upstreamState ? `\n${input.upstreamState}` : ""}`;
   if (input.operator) return `[Scheduled wakeup ${input.id}, due ${input.due}. No person wrote this message: the Marley team asked you to send this follow-up.] A follow-up the Marley team asked you to send this person: ${neutralizeUpstream(neutralize(input.prompt))}\nWrite it yourself with fresh data.${upstream}${block}`;
   if (input.setAt) return `[Scheduled wakeup ${input.id}, due ${input.due}, set ${input.setAt}. No person wrote this message: it is a follow-up you set then.] ${neutralizeUpstream(neutralize(input.prompt))}\n${REMINDER_OPENING}${upstream}${block}`;
   return `[Scheduled wakeup ${input.id}, due ${input.due}. No person wrote this message: it is a reminder you set earlier.] ${neutralizeUpstream(neutralize(input.prompt))}${upstream}${block}`;
 }
 
-export function eventText(input: { subscriptionId: string; event: string; summary: string; prompt: string }): string {
-  return `[Event ${input.event} (subscription ${input.subscriptionId}): ${input.summary}. No person wrote this message: it is a subscription you set earlier.] ${input.prompt}`;
+export function eventText(input: { subscriptionId: string; event: string; summary: string; prompt: string; definitions?: string | null }): string {
+  return `[Event ${input.event} (subscription ${input.subscriptionId}): ${input.summary}. No person wrote this message: it is a subscription you set earlier.] ${input.prompt}${input.definitions ? `\n${input.definitions}` : ""}`;
 }

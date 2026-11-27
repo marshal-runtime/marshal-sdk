@@ -69,11 +69,6 @@ export const REPLY_TOOL_LIST = "marley.outbox.send_text, marley.outbox.send_voic
 const TOKENS: Record<string, Record<ReplyProtocol, string>> = {
   /** "…when everything went out, {{nothing_more}}." */
   nothing_more: { tags: `the final reply is ${NO_REPLY}`, tools: "you send nothing more and call no send tool again" },
-  /** The front's one-answer rule. */
-  goes_out_once: {
-    tags: `It goes out once: either as your final reply, or with reply_send_text and then ${NO_REPLY} as the final reply. Never both, and never two versions of the same line. Starting the worker is never a reason for ${NO_REPLY}: on a person's message it is your final reply only when the answer already went out in this turn.`,
-    tools: "It goes out once, with one send call, and never as two versions of the same line. Starting the worker is never a reason to send nothing: on a person's message you send nothing only when the answer already went out in this turn.",
-  },
   /** "…their message asked for nothing (banter, thanks, a greeting), so {{send_nothing}}: no recap…" */
   send_nothing: { tags: `the final reply is ${NO_REPLY} alone`, tools: "you call no send tool at all" },
   /** Where the filing sits relative to the answer. */
@@ -115,11 +110,7 @@ When you have nothing to say, put nothing and end your turn with ${NO_REPLY} alo
     tags: `If the server_state block says the reply window is closed, nothing you write reaches them: end with ${NO_REPLY} and keep what matters in the journal. Do everything before your final reply; nothing runs after it.`,
     tools: "If the server_state block says the reply window is closed, nothing you send reaches them: call no send tool and keep what matters in the journal.",
   },
-  /** The hand-off line and the learning filing order. */
-  handoff_send: {
-    tags: "send it in the final reply, never first with reply_send_text, never write the call into the reply as text",
-    tools: "send it with one marley.outbox.send_text call and nothing else, and never write the call as text",
-  },
+  /** The learning filing order. */
   filing_learning: {
     tags: "Nothing runs after your final reply, and words you write before a tool call never reach the person: when the answer goes out as your final reply rather than through the send tools, you file first and then write the whole answer as that final reply.",
     tools: "Your answer goes out with the send tools while you work and the turn ends when you stop calling tools, so you file after the answer has gone out and finish there.",
@@ -139,8 +130,8 @@ When you have nothing to say, put nothing and end your turn with ${NO_REPLY} alo
     tools: "you call no send tool at all (the server learns what happened from the video in the outbox and your run report).",
   },
   brief_not_ready: {
-    tags: "your final reply is the one line Your morning brief is not ready. (no figures, no reason, no text fallback).",
-    tools: "you send the one line Your morning brief is not ready. with marley.outbox.send_text (no figures, no reason, no text fallback).",
+    tags: `your final reply is ${NO_REPLY} alone: nothing is sent to the person (your run report says what failed).`,
+    tools: "you call no send tool at all: nothing is sent to the person (your run report says what failed).",
   },
   brief_reply: {
     tags: `The reply when the video is attached: exactly the text Here is your morning brief (no figures, no actions, no date, no other sentence, nothing from the command's textLines), then the video as one <file path="files/outbox/..."/> directive with no caption attribute. The figures are in the video, so a reply that carries the video never repeats them.`,

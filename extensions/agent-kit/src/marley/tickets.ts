@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/tickets.ts at 7110e58c8: only MarleyTickets:declare.
+// Extract of zygstinct apps/agent-server/src/tickets.ts at 854edecba: only MarleyTickets:declare.
 import { request as httpsRequest } from "node:https";
 import { knownTool } from "./brand-stack.js";
 import type { Logger } from "./logger.js";
@@ -161,9 +161,10 @@ static subjectOf(input: { kind: TicketKind; tool: string | null; shown?: string 
 ticketed(brandId: string, tool: string): Promise<boolean | "unknown">;
 }
 
-/** The board's settings: present only when the agent server holds LINEAR_API_KEY (Secret Manager `marley-linear-api-key`, never a brand VM). */
+/** The board's settings. The key is LINEAR_API_KEY when set, else read from Secret Manager by name on the agent server (never a brand VM). */
 export interface LinearBoardConfig {
-  apiKey: string;
+  /** The key, or null when there is none to read (the create is then refused before anything is sent). */
+  apiKey: () => Promise<string | null>;
   /** The team's key (MLY, Marley's board). */
   team: string;
   /** The label every issue Marley files carries. */
@@ -190,7 +191,10 @@ const postLinear: Post = (body, headers) => new Promise((resolve, reject) => {
 /** The team's Linear board: issues of one team with one label, found by the marker in their description. */
 export function linearBoard(config: LinearBoardConfig, post: Post = postLinear, logger?: Logger): TicketBoard {
   const gql = async <T>(query: string, variables: Record<string, unknown>): Promise<T> => {
-    const answer = await post(JSON.stringify({ query, variables }), { authorization: config.apiKey });
+    // A missing or unreadable key sends nothing, so the board provably did not take the request.
+    const key = await config.apiKey().catch((error: unknown) => { throw new BoardRefused(`linear key unreadable: ${error instanceof Error ? error.message.slice(0, 80) : "error"}`); });
+    if (!key) throw new BoardRefused("linear key missing");
+    const answer = await post(JSON.stringify({ query, variables }), { authorization: key });
     // A 4xx is Linear refusing the request before acting on it, except a timeout (408) or a closed client (499), which say nothing about the effect.
     if (answer.status >= 400 && answer.status < 500 && answer.status !== 408 && answer.status !== 499) throw new BoardRefused(`linear answered ${answer.status}`);
     if (answer.status !== 200) throw new Error(`linear answered ${answer.status}`);

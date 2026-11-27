@@ -5,7 +5,11 @@ import type { FetchFn, TokenSource } from "./gcp.js";
 export type MediaSendType = "image" | "document" | "audio" | "video";
 
 /** A body for the gateway's POST /v1/send. A body without `type` is a text message. */
-export type OutboundRequest = Omit<OutboundMessage, "text"> &
+/**
+ * `via: "outbox"` is set only by the outbox's own send (`Router.flushOutbox.send.attempt`, Omer R12: nothing reaches a person except through the outbox); the
+ * client carries it as the `X-Marley-Via` header, never in the body, and the gateway's `/v1/send` refuses a request without it.
+ */
+export type OutboundRequest = Omit<OutboundMessage, "text"> & { via?: "outbox" } &
   (
     | { type?: "text"; text: string }
     | { type: "reaction"; messageId: string; emoji: string }
@@ -14,6 +18,9 @@ export type OutboundRequest = Omit<OutboundMessage, "text"> &
     | { type: MediaSendType; uri: string; caption?: string; filename?: string }
     | { type: "voice"; text: string; language?: string; voice?: VoiceSelection }
   );
+
+/** The header the outbox's sends carry to the gateway's `/v1/send` (the gateway refuses a send without it). */
+export const OUTBOX_VIA_HEADER = "X-Marley-Via";
 
 export type BeforeDispatch = () => void | Promise<void>;
 export interface Sender {
@@ -103,8 +110,9 @@ export class GatewayClient implements Sender {
             "Content-Type": "application/json",
             Authorization: `Bearer ${token}`,
             "Idempotency-Key": message.idempotencyKey,
+            ...(message.via === "outbox" ? { [OUTBOX_VIA_HEADER]: "outbox" } : {}),
           },
-          body: JSON.stringify(message),
+          body: JSON.stringify({ ...message, via: undefined }),
           signal: AbortSignal.timeout(this.options.timeoutMs ?? 20_000),
         });
         if (response.ok) {

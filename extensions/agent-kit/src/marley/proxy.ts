@@ -3,24 +3,31 @@ import * as http from "node:http";
 import * as https from "node:https";
 import type { AddressInfo } from "node:net";
 
-import { errorMessage, type Logger } from "./logger.js";
+import { errorMessage, logCaughtError, type Logger } from "./logger.js";
 import { failureFields } from "./operation-error.js";
 import type { PlanUsage } from "./pool/pool-types.js";
 import { windowsFromHeaders } from "./pool/usage-windows.js";
-import { estimateVertexCostUsd, parseVertexTarget, vertexBodyRefusal, vertexUpstreamUrl, VertexUsageParser, type VertexAuth, type VertexConfig, type VertexSpendCap } from "./vertex.js";
-import { BROWSER_DECIDE_PATH, DECIDE_MAX_BODY_BYTES } from "./browser-decide.js";
+import { countedInputTokens, estimateVertexCostUsd, nothingBackUsage, parseVertexTarget, requestOutputLimit, vertexOutputBound, vertexBodyRefusal, vertexUpstreamUrl, VertexUsageParser, type VertexAuth, type VertexBudgetRefusal, type VertexConfig, type VertexSpendCap } from "./vertex.js";
+import { BROWSER_DECIDE_PATH, DECIDE_MAX_BODY_BYTES, type DecideUsage } from "./browser-decide.js";
 
 /** Which model API a session's key may call: the Anthropic API (Claude Code) or Vertex AI (the Antigravity bridge on the VM). */
 export type ProxyProvider = "anthropic" | "vertex";
 
 /** The Vertex side of the proxy (vertex.ts). Absent: every /vertex/ path is refused. */
 export interface ProxyVertex {
-  config: Pick<VertexConfig, "project" | "location" | "models" | "prices">;
+  config: Pick<VertexConfig, "project" | "models" | "prices" | "litellm">;
   auth: VertexAuth;
   spend: VertexSpendCap;
   /** Replaces the Vertex origin (`https://<host>`): a test's fake upstream only. */
   upstream?: string | (() => string);
+  /** How long the upstream may send nothing (before its answer starts, or between two of its chunks) before the call is ended. Default 10 minutes. */
+  idleMs?: number;
 }
+
+/** VERTEX `idleMs` default: past the longest silence a thinking model shows before or inside its answer, short of a reservation held for good. */
+const VERTEX_IDLE_MS = 600_000;
+/** Connection errors that prove the request never reached Vertex: such a call cost nothing, and its reservation is released. */
+const VERTEX_UNSENT_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH"]);
 
 /** What the proxy sends upstream for one session: a subscription setup token or an API key. */
 export interface ProxyMember {
@@ -64,21 +71,25 @@ export interface ProxyOptions {
   /** Called when upstream rejects the member (rate limit or auth), so the pool can rest it. */
   onMemberRejected?(member: ProxyMember, status: number): void;
   onMemberUsage?(member: ProxyMember, windows: Partial<PlanUsage>): void;
+  /** Called for each refused call with the member (model-account-watch.ts), so repeated refusals of one model account are told once (model-account-watch.ts). */
+  onAccountRefusal?(member: ProxyMember, status: number, brandId: string, providerErrorType: string | null): void;
   /**
    * The browser relay's step endpoint (POST /zs/browser/step, browser-relay.ts): served for an open session with its own brand, chat and role;
    * no pool member, no budget and no upstream call. Absent: the path is refused like any other.
    */
-  browserStep?(session: { brandId: string; front: boolean; chat: string | null; key: string }, input: unknown): Promise<{ status: number; body: Record<string, unknown> }>;
+  browserStep?(session: { brandId: string; chatTurn: boolean; chat: string | null; key: string }, input: unknown): Promise<{ status: number; body: Record<string, unknown> }>;
   /**
    * The stored UA analysis for the VM's read-only `latest` readers (POST /zs/ua/read, routines/ua-server): served for an open session with its own brand and chat; no
-   * pool member, no budget and no upstream call. The analysis itself runs only on the server's own schedule; nothing on this path starts it.
+   * pool member, no budget and no upstream call. The analysis itself runs only on the server's own schedule; nothing on this path starts it. `dry`: the session
+   * is a routine's dry run (its role says so from openRoutineSandbox), so the owner's target and terms are not set or cleared on it.
    */
-  uaRead?(session: { brandId: string; front: boolean; chat: string | null; key: string }, input: unknown): Promise<{ status: number; body: Record<string, unknown> }>;
+  uaRead?(session: { brandId: string; chatTurn: boolean; chat: string | null; key: string; dry: boolean }, input: unknown): Promise<{ status: number; body: Record<string, unknown> }>;
   /**
    * The VM browser's model (POST /zs/decide, browser-decide.ts): marshal-sdk's decide service on the server's OpenAI key, served for an open session with its
    * own brand; no pool member and no upstream Anthropic call. The body may carry screenshots (DECIDE_MAX_BODY_BYTES). Absent: the path is refused like any other.
+   * An answered decision's `usage` is charged to the session's ledger like a model call (sandbox review N1 of 6d561d725).
    */
-  browserDecide?(session: { brandId: string; front: boolean; chat: string | null; key: string }, input: unknown): Promise<{ status: number; body: Record<string, unknown> }>;
+  browserDecide?(session: { brandId: string; chatTurn: boolean; chat: string | null; key: string }, input: unknown): Promise<{ status: number; body: Record<string, unknown>; usage?: DecideUsage }>;
   now?: () => number;
   /**
    * LOCAL STACK ONLY (src/local-stack/model-tape.ts, set by src/local-stack/main.ts; production never sets it): records the model calls of a node, or
@@ -124,11 +135,13 @@ interface Session {
   ledger: string;
   key: string;
   openedAt: number;
-  /** A conversation's own (front) session and its chat; a background worker's session is not front. */
-  front: boolean;
+  /** A session of the conversation's own turns, and its chat; a background worker's session is none. */
+  chatTurn: boolean;
   chat: string | null;
   /** The outbox composer's session (claude.ts compose): it reaches no browser, neither a step nor /zs/decide. */
   composer: boolean;
+  /** A routine's dry run (openRoutineSandbox with dry): set by the server when it opened the session, never by the VM. */
+  dry: boolean;
   dummyKey: string;
   /** The only model API this session's key may call. */
   provider: ProxyProvider;
@@ -139,6 +152,8 @@ interface Session {
   unavailable: string | null;
   /** The provider's answer to the latest upstream call when it was an HTTP error passed through; cleared by the next upstream success. */
   refusal: ProviderRefusal | null;
+  /** The month and kind (budget reached or ledger unwritable) of the Vertex budget refusal of one of this session's calls (the cap refusal below), or unset. */
+  budgetRefused?: VertexBudgetRefusal;
   calls: number;
   costUsd: number;
 }
@@ -166,6 +181,8 @@ export interface OpenSession {
   refusal(): ProviderRefusal | null;
   /** Upstream calls made with this key so far. */
   calls(): number;
+  /** The month (YYYY-MM) and kind of the Vertex budget refusal of a call of this session, or null: the typed fact behind its 402, kept for the session's life. */
+  budgetRefused?(): VertexBudgetRefusal | null;
   close(): void;
 }
 
@@ -260,7 +277,7 @@ const errorBody = (type: string, message: string): string => JSON.stringify({ ty
 
 /**
  * The model proxy. The Claude Code process on a sandbox VM reaches it through the SSH reverse tunnel with a dummy key;
- * the proxy swaps in a pool credential, enforces the brand's daily budget, logs every call without its content and
+ * the proxy swaps in a pool credential, records each call's spend on the brand's daily ledger (accounting only: Budget), logs every call without its content and
  * refuses once the session is closed. The credential never leaves this process.
  */
 export class ModelProxy {
@@ -303,10 +320,10 @@ export class ModelProxy {
    * Opens a session for a brand; calls with the returned key are served until `close`. `ledger` is the budget it is charged to: the
    * brand's own unless the caller (the turn runner, from the server's record of the conversation) names `EVAL_LEDGER`.
    */
-  open(brandId: string, key: string, role: { front: boolean; chat: string | null; composer?: boolean } = { front: false, chat: null }, ledger: string = brandId, provider: ProxyProvider = "anthropic"): OpenSession {
+  open(brandId: string, key: string, role: { chatTurn: boolean; chat: string | null; composer?: boolean; dry?: boolean } = { chatTurn: false, chat: null }, ledger: string = brandId, provider: ProxyProvider = "anthropic"): OpenSession {
     if (provider === "vertex" && !this.options.vertex) throw new Error("vertex is not configured on this server");
     const dummyKey = `${provider === "vertex" ? "zs-vtx-" : "sk-ant-zs-"}${randomBytes(24).toString("base64url")}`;
-    const session: Session = { brandId, ledger: ledger === EVAL_LEDGER ? EVAL_LEDGER : brandId, key, openedAt: this.now(), front: role.front, chat: role.chat, composer: role.composer === true, dummyKey, provider, member: null, unavailable: null, refusal: null, calls: 0, costUsd: 0 };
+    const session: Session = { brandId, ledger: ledger === EVAL_LEDGER ? EVAL_LEDGER : brandId, key, openedAt: this.now(), chatTurn: role.chatTurn, chat: role.chat, composer: role.composer === true, dry: role.dry === true, dummyKey, provider, member: null, unavailable: null, refusal: null, calls: 0, costUsd: 0 };
     this.sessions.set(dummyKey, session);
     return {
       dummyKey,
@@ -314,6 +331,7 @@ export class ModelProxy {
       unavailable: () => session.unavailable,
       refusal: () => session.refusal,
       calls: () => session.calls,
+      budgetRefused: () => session.budgetRefused ?? null,
       close: () => { this.endSession(session); this.sessions.delete(dummyKey); },
     };
   }
@@ -331,7 +349,7 @@ export class ModelProxy {
     // The session may have closed while the body was arriving (its process is gone); a live conversation's session, reused across its
     // turns, stays open and is governed by the chat's current turn mark.
     if (session.closed) return this.fail(res, 401, "authentication_error", "session closed");
-    const answer = await this.options.browserStep!({ brandId: session.brandId, front: session.front, chat: session.chat, key: session.key }, input);
+    const answer = await this.options.browserStep!({ brandId: session.brandId, chatTurn: session.chatTurn, chat: session.chat, key: session.key }, input);
     if (!res.headersSent) res.writeHead(answer.status, { "content-type": "application/json" });
     res.end(JSON.stringify(answer.body));
   }
@@ -347,7 +365,15 @@ export class ModelProxy {
     let input: unknown;
     try { input = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return this.fail(res, 400, "invalid_request_error", "decision is not JSON"); }
     if (session.closed) return this.fail(res, 401, "authentication_error", "session closed");
-    const answer = await this.options.browserDecide!({ brandId: session.brandId, front: session.front, chat: session.chat, key: session.key }, input);
+    const day = new Date(this.now()).toISOString().slice(0, 10);
+    const answer = await this.options.browserDecide!({ brandId: session.brandId, chatTurn: session.chatTurn, chat: session.chat, key: session.key }, input);
+    // An answered decision is charged to the session's ledger as an Anthropic call is (budget.record): the brand's spend counts the browser's model too.
+    if (answer.usage) {
+      const usage: Usage = { model: answer.usage.model, inputTokens: answer.usage.inputTokens, outputTokens: answer.usage.outputTokens, cacheWriteTokens: 0, cacheReadTokens: 0 };
+      const cost = estimateCostUsd(usage);
+      this.options.budget.record(session.ledger, day, usage, cost);
+      session.costUsd += cost;
+    }
     if (!res.headersSent) res.writeHead(answer.status, { "content-type": "application/json" });
     res.end(JSON.stringify(answer.body));
   }
@@ -363,7 +389,7 @@ export class ModelProxy {
     let input: unknown;
     try { input = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return this.fail(res, 400, "invalid_request_error", "request is not JSON"); }
     if (session.closed) return this.fail(res, 401, "authentication_error", "session closed");
-    const answer = await this.options.uaRead!({ brandId: session.brandId, front: session.front, chat: session.chat, key: session.key }, input);
+    const answer = await this.options.uaRead!({ brandId: session.brandId, chatTurn: session.chatTurn, chat: session.chat, key: session.key, dry: session.dry }, input);
     if (!res.headersSent) res.writeHead(answer.status, { "content-type": "application/json" });
     res.end(JSON.stringify(answer.body));
   }
@@ -493,6 +519,7 @@ export class ModelProxy {
         if ([429, 401, 403].includes(status)) {
           logger.warn("proxy.member_retry", { brandId: session.brandId, session: session.key, member: member.id, path: url.pathname, status });
           this.options.onMemberRejected?.(member, status);
+          if (session.ledger !== EVAL_LEDGER) this.options.onAccountRefusal?.(member, status, session.brandId, null);
           this.options.releaseMember?.(member);
           if (session.member === member) session.member = null;
           response.resume();
@@ -528,6 +555,7 @@ export class ModelProxy {
             // the model-calls-refused monitor can read it (OB02).
             const requestId = response.headers["request-id"];
             session.refusal = { status, providerErrorType: parser.errorType, providerRequestId: typeof requestId === "string" ? requestId.slice(0, 128) : null, call: session.calls };
+            if (session.ledger !== EVAL_LEDGER) this.options.onAccountRefusal?.(member, status, session.brandId, session.refusal.providerErrorType);
             logger.warn("proxy.provider_refused", {
               brandId: session.brandId,
               session: session.key,
@@ -609,33 +637,69 @@ export class ModelProxy {
     // The cap is taken before any await that could let a second call pass the same check.
     const capRefusal = vertex.spend.reserve();
     if (capRefusal) {
+      const snapshot = vertex.spend.snapshot();
+      // The ledger's own state names the kind: a broken ledger refuses every call whatever was spent (vertex.spend_ledger_write_failed was its ERROR).
+      const kind = vertex.spend.room().kind ?? "budget";
       session.unavailable = capRefusal;
-      logger.warn("proxy.vertex_cap_refused", { brandId: session.brandId, session: session.key, model: target.model, ...vertex.spend.snapshot() });
+      session.budgetRefused = { month: snapshot.month, kind };
+      // Per call INFO (OB01). The monitored signal is the ledger's own INFO vertex.spend_cap_reached, at most once an hour while calls are refused.
+      logger.info("proxy.vertex_cap_refused", { brandId: session.brandId, session: session.key, model: target.model, kind, ...snapshot });
       return this.fail(res, 402, "permission_error", capRefusal, { "x-should-retry": "false" });
     }
-    let settled = false;
-    const settle = (cost: number | null, atLeastReserve = false): number => {
-      if (settled) return 0;
-      settled = true;
-      return vertex.spend.settle(cost, atLeastReserve);
-    };
-    const release = (): void => {
-      if (settled) return;
-      settled = true;
-      vertex.spend.release();
+    const day = new Date(started).toISOString().slice(0, 10);
+    const counted = countedInputTokens(body);
+    const outputLimit = requestOutputLimit(body);
+    let done = false;
+    /**
+     * Ends this call's reservation, exactly once, with its one `proxy.vertex_call` line: `usage` is priced and charged (what Vertex reported, or what
+     * is known of a call that ended without its totals), null releases it (the call certainly cost nothing). Later ends of the same call do nothing.
+     */
+    const end = (outcome: string, status: number, usage: ReturnType<VertexUsageParser["finish"]> | null): void => {
+      if (done) return;
+      done = true;
+      const charged = usage ? vertex.spend.settle(target.action === "countTokens" ? 0 : estimateVertexCostUsd(usage, vertex.config.prices)) : (vertex.spend.release(), 0);
+      const spend = vertex.spend.snapshot();
+      const seen = usage ?? { model: null, inputTokens: 0, outputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 0 };
+      logger.info("proxy.vertex_call", {
+        brandId: session.brandId,
+        session: session.key,
+        ...(session.ledger === EVAL_LEDGER ? { ledger: "evals" } : {}),
+        model: target.model,
+        action: target.action,
+        status,
+        outcome,
+        inputTokens: seen.inputTokens,
+        cachedInputTokens: seen.cacheReadTokens,
+        outputTokens: seen.outputTokens,
+        costUsd: Number(charged.toFixed(6)),
+        spentUsd: Number(spend.spentUsd.toFixed(6)),
+        reservedUsd: Number(spend.reservedUsd.toFixed(6)),
+        capUsd: spend.capUsd,
+        ms: this.now() - started,
+      });
+      if (charged > 0) {
+        session.costUsd += charged;
+        try {
+          budget.record(session.ledger, day, { ...seen, model: seen.model ?? target.model }, charged);
+        } catch (error) {
+          logCaughtError(error, "proxy.vertex_usage_record_failed", { brandId: session.brandId, session: session.key }, logger);
+        }
+      }
     };
     let auth: Record<string, string>;
     try {
       auth = await vertex.auth.headers();
     } catch (error) {
-      release();
       logger.error("proxy.vertex_auth_failed", { brandId: session.brandId, session: session.key, ...failureFields(error) });
+      end("auth_failed", 502, null);
       return this.fail(res, 502, "api_error", "model API credential unavailable");
     }
     if (session.closed) {
-      release();
+      end("session_closed", 401, null);
       return this.fail(res, 401, "authentication_error", "this session is closed or unknown");
     }
+    // The client left while the token was minted: nothing was sent.
+    if (res.destroyed) return end("client_closed_before_send", 499, null);
     session.unavailable = null;
     const headers: http.OutgoingHttpHeaders = { "content-type": "application/json", "accept-encoding": "identity", "content-length": String(body.length) };
     for (const name of ["accept", "user-agent", "x-goog-api-client"]) {
@@ -647,86 +711,79 @@ export class ModelProxy {
     const origin = typeof vertex.upstream === "function" ? vertex.upstream() : vertex.upstream;
     const url = new URL(origin ? real.replace(/^https:\/\/[^/]+/, origin.replace(/\/+$/, "")) : real);
     const transport = url.protocol === "http:" ? http : https;
-    const day = new Date(started).toISOString().slice(0, 10);
     session.calls += 1;
-    const record = (usage: ReturnType<VertexUsageParser["finish"]>, charged: number, status: number, outcome: string): void => {
-      if (charged > 0) {
-        budget.record(session.ledger, day, { ...usage, model: usage.model ?? target.model }, charged);
-        session.costUsd += charged;
-      }
-      const spend = vertex.spend.snapshot();
-      logger.info("proxy.vertex_call", {
-        brandId: session.brandId,
-        session: session.key,
-        ...(session.ledger === EVAL_LEDGER ? { ledger: "evals" } : {}),
-        model: target.model,
-        action: target.action,
-        status,
-        outcome,
-        inputTokens: usage.inputTokens,
-        cachedInputTokens: usage.cacheReadTokens,
-        outputTokens: usage.outputTokens,
-        costUsd: Number(charged.toFixed(6)),
-        spentUsd: Number(spend.spentUsd.toFixed(6)),
-        capUsd: spend.capUsd,
-        ms: this.now() - started,
-      });
-    };
+    const sentAt = this.now();
     await new Promise<void>((resolve) => {
+      let status = 0;
+      let parser: VertexUsageParser | null = null;
+      /**
+       * What a call that ended without its totals is charged now: the reported prompt or the request's counted input, and for output the most Google
+       * may have generated since it was sent (`vertexOutputBound`: the request's own limit or the elapsed time at the stated speed), never less than
+       * what it reported or sent.
+       */
+      const known = () => {
+        const bound = vertexOutputBound(outputLimit, this.now() - sentAt);
+        return parser?.known(counted, bound) ?? nothingBackUsage(counted, bound);
+      };
+      const finish = (outcome: string, at: number, usage: ReturnType<VertexUsageParser["finish"]> | null): void => { end(outcome, at, usage); resolve(); };
       const upstream = transport.request(url, { method: "POST", headers }, (response) => {
-        const status = response.statusCode ?? 502;
+        status = response.statusCode ?? 502;
         const outHeaders = { ...response.headers };
         for (const name of ["transfer-encoding", "connection", "set-cookie", "alt-svc"]) delete outHeaders[name];
-        res.writeHead(status, outHeaders);
-        const parser = new VertexUsageParser(String(response.headers["content-type"] ?? "").includes("event-stream"));
-        let ended = false;
+        if (!res.destroyed) res.writeHead(status, outHeaders);
+        const answer = new VertexUsageParser(String(response.headers["content-type"] ?? "").includes("event-stream"));
+        parser = answer;
         response.on("data", (chunk: Buffer) => {
-          parser.push(chunk);
-          res.write(chunk);
+          answer.push(chunk);
+          if (!res.destroyed) res.write(chunk);
         });
         response.on("end", () => {
-          ended = true;
+          if (done) return;
           res.end();
-          const usage = parser.finish();
+          const usage = answer.finish();
           if (status >= 400) {
             // A provider error answer is not billed; the client got it as it was.
-            release();
-            session.refusal = { status, providerErrorType: parser.errorStatus, providerRequestId: null, call: session.calls };
-            logger.warn("proxy.provider_refused", { brandId: session.brandId, session: session.key, provider: "vertex", path: url.pathname, status, providerErrorType: parser.errorStatus });
-            record(usage, 0, status, "provider_error");
+            session.refusal = { status, providerErrorType: answer.errorStatus, providerRequestId: null, call: session.calls };
+            logger.warn("proxy.provider_refused", { brandId: session.brandId, session: session.key, provider: "vertex", path: url.pathname, status, providerErrorType: answer.errorStatus });
+            finish("provider_error", status, null);
           } else {
             session.refusal = null;
-            const cost = parser.seen ? estimateVertexCostUsd(usage, vertex.config.prices) : target.action === "countTokens" ? 0 : null;
-            record(usage, settle(cost), status, parser.seen || target.action === "countTokens" ? "ok" : "usage_unknown");
+            // An answer that carried no usage is priced by what is known of it: the request's counted input and the output bound (unseen thinking).
+            finish(answer.seen || target.action === "countTokens" ? "ok" : "usage_unknown", status, answer.seen ? usage : known());
           }
-          resolve();
         });
+        // Cut mid-answer (the upstream connection broke): Google bills what it generated, priced by what is known of it.
         response.on("error", () => {
-          if (ended) return;
+          if (done) return;
           res.destroy();
-          const usage = parser.finish();
-          // Cut mid-answer: Google bills what it generated, which the last totals may undercount; at least the reservation is charged.
-          record(usage, settle(parser.seen ? estimateVertexCostUsd(usage, vertex.config.prices) : null, true), status, "cut");
-          resolve();
+          finish("cut", status, known());
         });
-        res.on("close", () => {
-          if (ended || settled) return;
-          response.destroy();
-          const usage = parser.finish();
-          record(usage, settle(parser.seen ? estimateVertexCostUsd(usage, vertex.config.prices) : null, true), status, "client_closed");
-          resolve();
-        });
+      });
+      // Bounded: an upstream that sends nothing for `idleMs` (no answer at all, or a stall inside one) is ended and the call priced by what is known.
+      upstream.setTimeout(vertex.idleMs ?? VERTEX_IDLE_MS, () => {
+        if (done) return;
+        upstream.destroy();
+        logger.warn("proxy.vertex_upstream_idle", { brandId: session.brandId, session: session.key, model: target.model, answered: parser !== null, idleMs: vertex.idleMs ?? VERTEX_IDLE_MS });
+        if (res.headersSent) res.destroy();
+        else this.fail(res, 504, "api_error", "model API did not answer in time");
+        finish("upstream_timeout", parser ? status : 504, known());
       });
       upstream.on("error", (error) => {
-        if (settled) { resolve(); return; }
-        // Whether Google ran the call is unknown (a lost answer is not proof it did not): the reservation is charged.
+        if (done) { resolve(); return; }
+        const code = (error as NodeJS.ErrnoException).code;
+        // A connection that was never made sent nothing (released); any other failure may have reached Google, so it is charged by `known()`.
+        const unsent = parser === null && typeof code === "string" && VERTEX_UNSENT_CODES.has(code);
         logger.warn("proxy.upstream_error", { brandId: session.brandId, session: session.key, provider: "vertex", ...failureFields(error) });
-        record({ model: null, inputTokens: 0, outputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 0 }, settle(null), 502, "upstream_error");
-        this.fail(res, 502, "api_error", "model API unreachable");
-        resolve();
+        if (res.headersSent) res.destroy();
+        else this.fail(res, 502, "api_error", "model API unreachable");
+        finish(unsent ? "upstream_unreachable" : parser ? "cut" : "upstream_error", parser ? status : 502, unsent ? null : known());
       });
+      // The client left before the call ended: Google may have gone on generating (thinking included) until it noticed, so the call is charged by
+      // `known()` (counted or reported input plus the output bound), never the whole reservation and never the input alone.
       res.on("close", () => {
-        if (!res.writableEnded) upstream.destroy();
+        if (done || res.writableEnded) return;
+        upstream.destroy();
+        finish(parser ? "client_closed" : "client_closed_before_answer", parser ? status : 499, known());
       });
       upstream.end(body);
     });

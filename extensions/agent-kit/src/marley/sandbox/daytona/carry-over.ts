@@ -8,7 +8,8 @@ import { chatBackupPrefix, type ChatBackupStore } from "./chat-backup-store.js";
 import type { RootRun } from "./provider.js";
 
 /**
- * Chat files across a snapshot upgrade. Every chat's `work/` and `files/` (inbox, outbox, store-watch JSON, scratch) are in no repo or mirror, so they are backed up to the
+ * Chat files across a snapshot upgrade. Every chat's `work/` and `files/` (inbox, outbox, store-watch JSON, scratch), and its recent Gemini conversations
+ * (`CARRY_SESSIONS`), are in no repo or mirror, so they are backed up to the
  * brand's own prefix in the private chat-files bucket: a full `base` archive about once a day (`backupChatFiles` mode "base") and, at an upgrade, only the `delta` of files
  * changed since the last backup (mode "delta"). The server pulls each archive through the sandbox's root exec; the sandbox holds no credentials. The old sandbox is retired at
  * once and the new one restores base + deltas, in order, under its new chat accounts. Videos are left out (a sent one is an artifact in GCS), except those in a chat's `files/outbox` that the server's send records do not cover (a built video not yet sent exists nowhere else): those
@@ -63,6 +64,22 @@ export const CARRY_SKIP_CACHES = [...CARRY_PURGE_CACHES, "copycat/*/copycats", "
 export const BACKUP_SKIP_VIDEO_NAMES = ["*.mp4", "*.mov", "*.m4v", "*.webm", "*.mkv"] as const;
 /** Whether a file name is one of the video names the chat backup leaves out (and the outbox scan lists). */
 export const isBackupSkippedVideo = (name: string): boolean => BACKUP_SKIP_VIDEO_NAMES.some((pattern) => name.toLowerCase().endsWith(pattern.slice(1)));
+/**
+ * Where a chat's Gemini (Antigravity) conversations are saved (ssh.ts `antigravitySpawner`, save_dir under the chat's home): one SQLite file per conversation,
+ * `<conversation id>.db`, with its write-ahead log `<id>.db-wal` while the harness that wrote it did not close it (the bridge is stopped after every run,
+ * so the newest turns are often only in the log). A resume finds the conversation only there: before these were carried, every new sandbox (441 snapshot
+ * upgrades in production, 2026-11-23 22:30Z to 11-26 09:00Z) lost every composer session of the brand, and each next turn failed its resume ("conversation
+ * not found ... (cannot resume)", 55 of 55 such failures came after a new sandbox; 0 of 313 resumes without one failed) and started again with no history.
+ * Only a regular, singly linked `<uuid>.db` and its `-wal` are taken, never refused: anything else there (a link, the `-shm` index SQLite rebuilds, a
+ * stray name) is left behind, so a chat cannot refuse an upgrade with this folder.
+ */
+export const CARRY_SESSIONS = ".antigravity/sessions";
+/**
+ * A conversation whose file and log are both older than this is not carried: the composer starts a session idle that long again anyway (session-composer.ts
+ * SESSION_IDLE_MS, 14 days), and the folder keeps every conversation a chat ever had.
+ */
+export const CARRY_SESSION_MAX_AGE_DAYS = 15;
+const UUID_GLOB = [8, 4, 4, 4, 12].map((n) => "[0-9a-f]".repeat(n)).join("-");
 export const CARRY_REFUSED = "CarryOverRefused";
 /**
  * Limits on the unsent outbox videos one backup carries, because a chat owns its outbox (its file names, count, sizes and modification times) and must not be able to refuse the whole
@@ -155,12 +172,24 @@ export function archiveScript(chats: string, options: ArchiveOptions = {}): stri
     `    if [ -L "$c/$s" ]; then exit 3; fi`,
     `    if [ -d "$c/$s" ]; then echo "$c/$s" >> "$out/dirs"; fi`,
     `  done`,
+    // A routine's loose state file (`state/<name>.json`, its dedupe record) is carried too; the folders under `state/` are the routine state the capture restores.
+    `  if [ -L "$c/state" ]; then exit 3; fi`,
+    `  if [ -d "$c/state" ]; then echo "$c/state" >> "$out/loose"; fi`,
+    // The Gemini conversations (CARRY_SESSIONS): a link on the way is not followed and not refused, the chat's conversations are just not taken.
+    `  if [ ! -L "$c/.antigravity" ] && [ -d "$c/.antigravity" ] && [ ! -L "$c/${CARRY_SESSIONS}" ] && [ -d "$c/${CARRY_SESSIONS}" ]; then echo "$c/${CARRY_SESSIONS}" >> "$out/sessions"; fi`,
     `done`,
     ...(since === undefined ? [] : [
       `ref="$out/ref"`,
       `touch -d "@${since - DELTA_SLACK_S}" "$ref" 2>/dev/null || touch -t "$(date -r ${since - DELTA_SLACK_S} +%Y%m%d%H%M.%S)" "$ref"`,
     ]),
     `: > "$out/list"; files=0`,
+    `touch "$out/loose"`,
+    `while IFS= read -r p; do`,
+    `  bad=$(find "$p" -mindepth 1 -maxdepth 1 -type f -links +1 -print -quit)`,
+    `  [ -z "$bad" ] || exit 4`,
+    `  find "$p" -mindepth 1 -maxdepth 1 -type f${newer} -print0 >> "$out/list"`,
+    `  n=$(find "$p" -mindepth 1 -maxdepth 1 -type f${newer} | wc -l); files=$((files + n))`,
+    `done < "$out/loose"`,
     `while IFS= read -r p; do`,
     `  bad=$(find "$p" \\( -type l -o \\( ! -type f ! -type d \\) -o \\( -type f -links +1 \\) \\) ${cacheSkips} -print -quit)`,
     `  [ -z "$bad" ] || exit 4`,
@@ -168,6 +197,23 @@ export function archiveScript(chats: string, options: ArchiveOptions = {}): stri
     `  find "$p" -type f ${videoNames} ${cacheSkips}${newer} -print0 >> "$out/list"`,
     `  n=$(find "$p" -type f ${videoNames} ${cacheSkips}${newer} | wc -l); files=$((files + n))`,
     `done < "$out/dirs"`,
+    // A conversation recent by its file or its log. A delta takes a changed log alone, and a changed file always with its log, so that an archive holding a
+    // conversation's file holds that file's log too (the restore drops an older archive's log for a file it brings: SQLite would replay a stale log).
+    `touch "$out/sessions"`,
+    `while IFS= read -r s; do`,
+    `  find "$s" -mindepth 1 -maxdepth 1 -type f -links 1 -name '${UUID_GLOB}.db' > "$out/dbs"`,
+    `  while IFS= read -r d; do`,
+    `    w="$d-wal"`,
+    `    if [ -L "$w" ] || [ ! -f "$w" ] || [ -z "$(find "$w" -prune -links 1 -print)" ]; then w=""; fi`,
+    `    [ -n "$(find "$d" \${w:+"$w"} -prune -mmin -${CARRY_SESSION_MAX_AGE_DAYS * 1440} -print)" ] || continue`,
+    `    if [ -n "$(find "$d" -prune${newer} -print)" ]; then`,
+    `      printf '%s\\0' "$d" >> "$out/list"; files=$((files + 1))`,
+    `      if [ -n "$w" ]; then printf '%s\\0' "$w" >> "$out/list"; files=$((files + 1)); fi`,
+    `    elif [ -n "$w" ] && [ -n "$(find "$w" -prune${newer} -print)" ]; then`,
+    `      printf '%s\\0' "$w" >> "$out/list"; files=$((files + 1))`,
+    `    fi`,
+    `  done < "$out/dbs"`,
+    `done < "$out/sessions"`,
     ...include.flatMap((entry) => [`[ -f ${shellQuote(entry)} ] && [ ! -L ${shellQuote(entry)} ] || exit 6`, `printf '%s\\0' ${shellQuote(entry)} >> "$out/list"; files=$((files + 1))`]),
     `if [ "$files" -eq 0 ]; then rm -rf "$out"; ${since === undefined ? `echo '{"none":true}'` : `printf '{"empty":true,"at":%s}\\n' "$at"`}; exit 0; fi`,
     `if [ "$files" -gt ${limits.files} ]; then printf '{"over":true,"files":%s,"kib":0}\\n' "$files"; exit 5; fi`,
@@ -182,12 +228,14 @@ export function archiveScript(chats: string, options: ArchiveOptions = {}): stri
 }
 
 /**
- * Runs as root in the new sandbox after every chat account exists: checks the uploaded archive's hash and that every member is `<chat>/work|files/...` with no `..` or absolute
+ * Runs as root in the new sandbox after every chat account exists: checks the uploaded archive's hash and that every member is `<chat>/work|files/...`, a loose `<chat>/state/<file>`
+ * or a Gemini conversation `<chat>/.antigravity/sessions/<uuid>.db[-wal]` (CARRY_SESSIONS) with no `..` or absolute
  * name and that it holds the files its record says, extracts without taking the owners, and gives each chat's folders to that chat's own account (the numbers `ls -ln` shows for
  * the chat's home).
  */
 export function restoreScript(chats: string, dir: string, expect: { sha256: string; files: number; chats: string[] }): string {
-  const pattern = "^[a-f0-9]{64}/(work|files)(/.*)?$";
+  const session = `\\.antigravity/sessions/[0-9a-f-]{36}\\.db`;
+  const pattern = `^[a-f0-9]{64}/((work|files)(/.*)?|state/[^/]+|${session}(-wal)?)$`;
   return [
     "set -eu",
     `chats=${shellQuote(chats)}; dir=${shellQuote(dir)}; f="$dir/carry.tar.gz"`,
@@ -200,13 +248,26 @@ export function restoreScript(chats: string, dir: string, expect: { sha256: stri
     `n=$(grep -vc '/$' "$dir/members" || true)`,
     `[ "$n" -eq ${expect.files} ] || exit 7`,
     `cd "$chats"`,
-    `for c in ${expect.chats.map(shellQuote).join(" ")}; do [ -d "$c" ] && [ ! -L "$c" ] || exit 6; done`,
+    `for c in ${expect.chats.map(shellQuote).join(" ")}; do [ -d "$c" ] && [ ! -L "$c" ] || exit 6; if [ -L "$c/state" ] || [ -L "$c/.antigravity" ] || [ -L "$c/${CARRY_SESSIONS}" ]; then exit 6; fi; done`,
+    // A conversation file this archive brings replaces an earlier archive's with its own log (or none): an older log left beside it would be replayed into it.
+    `grep -E ${shellQuote(`^[a-f0-9]{64}/${session}$`)} "$dir/members" | while IFS= read -r m; do rm -f "$m-wal" "$m-shm"; done`,
     `tar -xpzf "$f" --no-same-owner`,
     `for c in ${expect.chats.map(shellQuote).join(" ")}; do`,
     `  ids=$(ls -ldn "$c" | awk '{print $3":"$4}')`,
     `  for s in work files; do`,
     `    if [ -d "$c/$s" ]; then chown -hR "$ids" "$c/$s"; fi`,
     `  done`,
+    // Loose state files take the owner of the chat's state folder (its group is the chat's own); a folder the archive made takes the chat's home owner.
+    `  if [ -d "$c/state" ]; then`,
+    `    sids=$(ls -ldn "$c/state" | awk '{print $3":"$4}')`,
+    `    case "$sids" in 0:*) chown -h "$ids" "$c/state"; chmod 700 "$c/state"; sids=$ids;; esac`,
+    `    grep -E "^$c/state/[^/]+$" "$dir/members" | while IFS= read -r m; do chown -h "$sids" "$m"; done`,
+    `  fi`,
+    // The conversations' folders (made by the extraction when the chat has none yet) and files are the chat's, as the bridge that runs as it made them.
+    `  if [ -d "$c/${CARRY_SESSIONS}" ]; then`,
+    `    chown -h "$ids" "$c/.antigravity" "$c/${CARRY_SESSIONS}"`,
+    `    grep -E "^$c/${session}(-wal)?$" "$dir/members" | while IFS= read -r m; do chown -h "$ids" "$m"; done`,
+    `  fi`,
     `done`,
     `rm -rf "$dir"`,
     `echo ok`,
@@ -365,6 +426,22 @@ export async function unsentOutboxVideos(root: RootRun, chats: string, sentMedia
   }
   return { carry, carried: carry.length, sent: listed.length - unsent.length, released };
 }
+
+/** At most this many deltas follow a base; the next upgrade takes a fresh base instead. */
+export const CARRY_MAX_DELTAS = 4;
+
+/**
+ * Whether an upgrade should take a fresh base rather than add one more delta: the chain already holds `CARRY_MAX_DELTAS` deltas, or its deltas together weigh as much as
+ * its base. The new sandbox restores every archive, one by one, while the brand is held, so a long chain is a long outage. On 2026-11-25 OKOA's chain was a base and 55
+ * deltas of ~300 MB each (an unsent video goes into every delta whatever its age, and every upgrade attempt added one); the restore took about 25 minutes and every turn
+ * of the brand waited for it.
+ */
+export function chainTooHeavy(manifest: CarryManifest): boolean {
+  const deltas = manifest.entries.slice(1);
+  if (deltas.length >= CARRY_MAX_DELTAS) return true;
+  return deltas.length > 0 && deltas.reduce((sum, entry) => sum + entry.tarBytes, 0) >= manifest.entries[0]!.tarBytes;
+}
+
 export type BackupOutcome = { result: "none" } | { result: "fresh" } | { result: "base" | "delta" | "unchanged"; manifest: CarryManifest; bytes: number };
 
 /**
@@ -376,12 +453,21 @@ export function backupChatFiles(input: BackupInput & { mode: "base" | "delta"; f
   return serial(input.brandId, async () => {
     const now = input.now ?? Date.now;
     const existing = await readBackup(input.store, input.brandId);
-    const base = input.mode === "base" || !existing;
     if (input.mode === "base" && existing && !input.force && now() - existing.entries[0]!.at * 1000 < BASE_MAX_AGE_MS) return { result: "fresh" };
-    const since = base ? undefined : existing!.entries[existing!.entries.length - 1]!.at;
     const media = input.sentMedia ? await unsentOutboxVideos(input.root, input.chats, input.sentMedia, now()) : { carry: [], carried: 0, sent: 0, released: [] };
     const include = media.carry;
     if (input.sentMedia) input.onMedia?.({ carried: media.carried, sent: media.sent, released: media.released });
+    // A compacting base that fails before its record is stored (over the archive bounds, an archive too big to build in time or on the sandbox's disk, a failed upload)
+    // falls back to the delta the upgrade took before: a brand too big for a whole archive (its daily base fails too) keeps upgrading on deltas rather than being blocked.
+    // Until then the chain is as it was (at most an orphan object). Once the base's record is stored the old chain's objects go, so a later failure (the pending record on
+    // the server's disk) is the answer: a delta then would name the removed objects.
+    let recorded = false;
+    if (input.mode === "delta" && existing && chainTooHeavy(existing)) {
+      try { return await attempt(true); } catch (error) { if (recorded) throw error; }
+    }
+    return attempt(input.mode === "base" || !existing);
+  async function attempt(base: boolean): Promise<BackupOutcome> {
+    const since = base ? undefined : existing!.entries[existing!.entries.length - 1]!.at;
     const script = archiveScript(input.chats, { limits: input.limits, tag: input.tag, since, purge: input.mode === "delta", include });
     const result = await input.root(script).catch((error: unknown) => { throw refuse(CARRY_REFUSED, `the chat files could not be archived (${error instanceof Error ? error.message : "exec failed"})`); });
     if (result.code !== 0) {
@@ -416,12 +502,15 @@ export function backupChatFiles(input: BackupInput & { mode: "base" | "delta"; f
       await input.store.put(entry.object, file).catch((error: unknown) => { throw refuse(CARRY_REFUSED, `the archive could not be stored (${error instanceof Error ? error.message : "error"})`); });
       const manifest = summarize(input.brandId, base ? [entry] : [...existing!.entries, entry]);
       await input.store.putJson(manifestObject(input.brandId), manifest).catch((error: unknown) => { throw refuse(CARRY_REFUSED, `the backup record could not be stored (${error instanceof Error ? error.message : "error"})`); });
-      // The new base replaces the old chain: the old objects are no longer in the record, so they go (best effort: an orphan is harmless, only storage).
-      if (base && existing) for (const old of existing.entries) await input.store.remove(old.object).catch(() => undefined);
+      recorded = true;
+      // The new base replaces the old chain: the old objects are no longer in the record, so they go (best effort: an orphan is harmless, only storage). An object is named by
+      // its scan second and content, so a new base made in the same second as an old archive with the same content has that archive's name: it is the new base, and stays.
+      if (base && existing) for (const old of existing.entries) if (old.object !== entry.object) await input.store.remove(old.object).catch(() => undefined);
       if (input.keepCarried && media.carry.length > 0) await input.keepCarried(file, media.carry).catch((error: unknown) => input.keepFailed?.(error));
       if (input.mode === "delta") writePending(input.stateDir, manifest);
       return { result: base ? "base" : "delta", manifest, bytes: data.length };
     } finally { fs.rmSync(scratch, { recursive: true, force: true }); await cleanup(); }
+  }
   });
 }
 

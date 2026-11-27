@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/routine-state/ua-files.ts at 7110e58c8: only UA_DURABLE_PATTERNS, UA_SCRATCH_PATTERNS.
+// Extract of zygstinct apps/agent-server/src/routine-state/ua-files.ts at 854edecba: only UA_DURABLE_PATTERNS, UA_SCRATCH_PATTERNS.
 // UA (Meta ad analysis) keeps its working files in the chat's `~/work/ua/` (the recipe is unchanged); the server captures the durable ones into the store after
 // each turn and before the next, and restores what is missing on a fresh machine (D121). This file says which files are durable (a key), which are scratch (rebuilt
 // or disposable) and everything else is unknown, which the move check refuses. The python scripts in sandbox/ua-files-scripts.ts apply the same lists.

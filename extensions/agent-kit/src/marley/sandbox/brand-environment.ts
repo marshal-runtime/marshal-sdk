@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/sandbox/brand-environment.ts at 7110e58c8: only BrandNotInEnvironmentError.
+// Extract of zygstinct apps/agent-server/src/sandbox/brand-environment.ts at 854edecba: only BrandNotInEnvironmentError.
 /** Thrown before any sandbox call when this environment does not run the brand's runtime (`brandRunsHere`). */
 export class BrandNotInEnvironmentError extends Error {
   constructor(readonly brandId: string, readonly environment: string) {

@@ -37,14 +37,14 @@ export const OutputsSchema = z.strictObject({ video: z.boolean(), voice: z.boole
 export type Outputs = z.infer<typeof OutputsSchema>;
 
 /** The parts of the brief the build may keep (what `zs.brief.gather {sections}` accepts); a part left out is not fetched, waited for or shown. */
-export const BRIEF_SECTIONS = ["sales", "orderAlerts", "storeWatch", "attribution", "ads", "support"] as const;
-/** The parts an owner can decline by name (`zs.brief.gather {omit}`); every other part is chosen by listing it in `sections`. Customer support is on by default. */
-export const BRIEF_OMITTABLE = ["support"] as const;
+export const BRIEF_SECTIONS = ["sales", "orderAlerts", "storeWatch", "attribution", "ads", "support", "rivals"] as const;
+/** The parts an owner can decline by name (`zs.brief.gather {omit}`); every other part is chosen by listing it in `sections`. Customer support and the competitor watch's week (`rivals`) are on by default. */
+export const BRIEF_OMITTABLE = ["support", "rivals"] as const;
 
 export const GraphNodeSchema = z.strictObject({
   /**
    * Every run is a background run (strong model, may edit). A node that `delivers` ends by posting its outputs (video, text, voice memo) into the owner's DM through
-   * the router, where the front answers from it; `none` sends nothing. There is no front-facing node (Omer, 2026-11-09).
+   * the router's outbox; `none` sends nothing.
    */
   delivers: z.enum(["none", "owner-dm"]),
   /** What the node builds (and, when it delivers, posts). Absent: the routine's own default. */
@@ -215,7 +215,7 @@ const reasonOf = (value: string | null | undefined): string | null => {
   return text ? text.slice(0, 120) : null;
 };
 
-/** A stored node of the first release said `facing`; it reads as the delivery it meant (`front` ended with a message to the owner). */
+/** A stored node of the first release said `facing`; it reads as the delivery it meant (its stored value `front` ended with a message to the owner). */
 const migrate = (raw: unknown): unknown => {
   if (typeof raw !== "object" || raw === null || !("facing" in raw)) return raw;
   const { facing, ...rest } = raw as Record<string, unknown>;

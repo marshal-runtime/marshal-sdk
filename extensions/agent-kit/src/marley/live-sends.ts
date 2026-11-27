@@ -71,6 +71,8 @@ const Envelope = z.discriminatedUnion("kind", [
   z.strictObject({ version: z.literal(1), turnId: z.string().min(1).max(80), id: z.uuid(), kind: z.literal("invite"), input: ASK_INPUT, askedAt: z.number().int().positive().optional() }),
   // zs.nudge.propose: an operator nudge turn's proposal (nudges/service.ts); the answer is the stored nudge or why it was refused.
   z.strictObject({ version: z.literal(1), turnId: z.string().min(1).max(80), id: z.uuid(), kind: z.literal("nudge"), input: ASK_INPUT, askedAt: z.number().int().positive().optional() }),
+  // zs.team.send: words for a teammate's own chat (team-send.ts); the answer is whether they are in that chat's outbox.
+  z.strictObject({ version: z.literal(1), turnId: z.string().min(1).max(80), id: z.uuid(), kind: z.literal("team_send"), input: ASK_INPUT, askedAt: z.number().int().positive().optional() }),
   z.strictObject({ version: z.literal(1), turnId: z.string().min(1).max(80), id: z.uuid(), kind: z.literal("steer"), input: STEER_INPUT }),
   z.strictObject({ version: z.literal(1), turnId: z.string().min(1).max(80), id: z.uuid(), kind: z.literal("outbox"), input: OUTBOX_INPUT }),
 ]);
@@ -187,7 +189,6 @@ export const MAX_LIVE_ATTEMPTS = 3;
 /** How long the final drain may hold the final reply and the conversation's turn slot, whatever the gateway is doing. */
 export const LIVE_FINISH_DEADLINE_MS = 45_000;
 const LIVE_RETRY_PAUSE_MS = 500;
-const LIVE_REPORT_DEADLINE_MS = 5_000;
 
 export interface LiveSendsDeps {
   turnId: string;
@@ -205,8 +206,6 @@ export interface LiveSendsDeps {
    * "rejected" is a refusal that repeating cannot change (the gateway answered 4xx other than 429): the message is lost at once, without further attempts.
    */
   deliver(message: LiveMessage, ordinal: number): Promise<"sent" | "answered" | "stopped" | "failed" | "rejected">;
-  /** Called once, before the final reply, when messages could not be delivered after every attempt. */
-  reportLost?(lost: LiveMessage[]): Promise<void>;
   logger: Logger;
   intervalMs?: number;
   /** Wall-clock limit of `finish`; what is still unsent when it passes counts as lost. Default LIVE_FINISH_DEADLINE_MS. */
@@ -243,15 +242,15 @@ export class LiveSends {
   sent = 0;
   /**
    * Live texts that count as said this turn: delivered by the gateway, or handed to the outbox as material of this turn's moment (the router adds those; the
-   * outbox sends them in the composed message before the turn's closing text is decided). Not voice, images, or the lost-message notice.
+   * outbox sends them in the composed message before the turn's closing text is decided). Not voice or images.
    */
   textsSent = 0;
   /** The text of every delivered live text, in order: what the person has already read this turn. */
   readonly textsDelivered: string[] = [];
   /** Every live message the model queued this turn, sent or not. */
   get queued(): number { return this.tracked.size; }
-  /** Live messages queued this turn that speak to the person: a zs.nudge.propose request is answered to the model and says nothing to anyone. */
-  get spoken(): number { return [...this.tracked.values()].filter((entry) => entry.message.kind !== "nudge").length; }
+  /** Live messages queued this turn that speak to the person: a zs.nudge.propose request is answered to the model and says nothing to anyone, and a zs.team.send speaks in another chat. */
+  get spoken(): number { return [...this.tracked.values()].filter((entry) => entry.message.kind !== "nudge" && entry.message.kind !== "team_send").length; }
 
   /** Reads what the VM has queued so far (sending it as the poll would) and answers how many messages the model queued this turn. */
   async refresh(): Promise<number> {
@@ -330,20 +329,6 @@ export class LiveSends {
       const stranded = this.pending();
       if (stranded.length > 0) this.deps.logger.warn("live_sends.gave_up", { turnId: this.deps.turnId, reason: outcome === "expired" ? "deadline" : failure, unsent: stranded.length });
       for (const entry of stranded) entry.state = "lost";
-    }
-    const lost = [...this.tracked.values()].filter((entry) => entry.state === "lost");
-    if (lost.length > 0 && !wasClosed && failure !== "authorize" && this.deps.reportLost) {
-      let reportTimer: NodeJS.Timeout | undefined;
-      try {
-        await Promise.race([
-          this.deps.reportLost(lost.map((entry) => entry.message)),
-          new Promise<void>((resolve) => { reportTimer = setTimeout(resolve, LIVE_REPORT_DEADLINE_MS); }),
-        ]);
-      } catch (error) {
-        this.deps.logger.warn("live_sends.report_failed", { turnId: this.deps.turnId, error: (error as Error).message });
-      } finally {
-        clearTimeout(reportTimer);
-      }
     }
   }
 

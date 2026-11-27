@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/config.ts at 7110e58c8: only ServerConfig.
+// Extract of zygstinct apps/agent-server/src/config.ts at 854edecba: only ServerConfig.
 import * as path from "node:path";
 import { type ConnectOffers } from "./connect-ladder.js";
 import { type CodeLayerPin } from "./sandbox/daytona/code-layer.js";
@@ -27,6 +27,22 @@ export interface ServerConfig {
   workspaceActionsBrands: ReadonlySet<string>;
   /** BRAIN_WORKER_BRANDS: the brands whose graph the always-on brain worker writes to Spanner while their sandbox is stopped (docs/design/brain-worker.md). Canonical lower-case UUIDs, comma separated; empty or malformed means none (default off). */
   brainWorkerBrands: ReadonlySet<string>;
+  /** COMPETITOR_WATCH_BRANDS: the brands the competitor watch exists for (MLY-870; today the collect run of @marley/competitor-watch, agent-extensions/competitor-watch.ts). Canonical lower-case UUIDs, comma separated; empty or malformed means none (default off). */
+  competitorWatchBrands: ReadonlySet<string>;
+  /** COMPETITOR_SCOUT_BRANDS (feature flag `competitor-watch`, MLY-907): the brands of COMPETITOR_WATCH_BRANDS whose free-time scouting step is folded into the watch. Empty: every brand keeps today's scout. */
+  competitorScoutBrands: ReadonlySet<string>;
+  /** BRIGHTDATA_UNLOCKER_ZONE: the Bright Data Web Unlocker zone the collect job sends a refused read through (MLY-870). Unset: that door is recorded as `brightdata_no_zone` and Bright Data's hosted scrape stands in. */
+  brightDataUnlockerZone: string | null;
+  /** BRIGHTDATA_SERP_ZONE: the Bright Data search zone the competitor watch's search run asks Google results through (MLY-880). Unset: a search run sends nothing and ends `no_zone`. */
+  brightDataSerpZone: string | null;
+  /** BRIGHTDATA_BROWSER_ZONE: the Bright Data Browser API zone the collect job pictures rivals' pages and the cart drawer through (MLY-877). Unset: the look is `not_configured` and the cart step reads the cart without its picture. */
+  brightDataBrowserZone: string | null;
+  /** COMPETITOR_UCP_PROFILE_URL: the public agent profile (a UCP document over HTTPS) the cart step names to a store's own agent interface (MLY-877). Unset: a store with an agent interface answers `ucp_no_profile` and its cart is not read (the cart endpoint is only for a store with no agent interface). */
+  competitorUcpProfileUrl: string | null;
+  /** The competitor page read (MLY-876): COMPETITOR_ANALYSIS_MODEL, the LiteLLM model it reads with (default gemini-3.5-flash), and COMPETITOR_ANALYSIS_MONTHLY_USD, the month's spend after which no new pass starts (checked before each pass; default 25). */
+  competitorAnalysis: { model: string; monthlyCapUsd: number };
+  /** COMPETITOR_WATCH_TICK_SECONDS in ms: how often the competitor watch's schedule looks for due rivals (MLY-873; default 300 seconds). 0 turns the schedule off; operator runs still start. */
+  competitorWatchTickMs: number;
   /** BRAIN_RUNTIME_ROOT: where the image installed the corpus engine packages for the brain worker (default /opt/zygstinct/brain-runtime). */
   brainRuntimeRoot: string;
   /** Every brand: everything a session says goes to the one outbox (docs/design/organism-outbox.md), and the outbox agent decides what reaches the person. No setting turns it off. */
@@ -37,11 +53,20 @@ export interface ServerConfig {
    * (PI09/D53). Canonical lower-case UUIDs, comma separated; empty or malformed means none (default off).
    */
   organismFirstContactBrands: ReadonlySet<string>;
-  /** ORGANISM_DECIDE_BRANDS: the brands whose people's messages are decided first into answer, hold_and_check, join_task or from_task before the front runs (decide-first.ts). Canonical lower-case UUIDs, comma separated; empty or malformed means none (default off). */
-  organismDecideBrands: ReadonlySet<string>;
-  /** ORGANISM_DECIDE_TIMEOUT_MS: how long decide-first waits for the decider's sandbox run before the fallback hold (decide-first.ts DECIDE_TIMEOUT_MS when unset). Read only for a brand on ORGANISM_DECIDE_BRANDS. */
-  organismDecideTimeoutMs: number | undefined;
-  /** ORGANISM_DATA_CARDS_BRANDS: the brands whose front and worker prompts carry the product-cost card and the data-event text, and whose pixel-walk workers carry the walk card (src/cards). Same format; default off. */
+  /**
+   * AUTO_INTAKE_BRANDS: the brands whose intake Marley fills and researches from their own website at onboarding, with no owner input (auto-intake.ts,
+   * the @marley/auto-intake routine). Canonical lower-case UUIDs, comma separated, or `*` for every brand, production included (Omer R7, 2026-11-25:
+   * every brand gets its intake; it reads only the brand's public site and tells the owner once through the intake reveal); empty or malformed means none.
+   */
+  autoIntakeBrands: ReadonlySet<string>;
+  /** AUTO_INTAKE_SKIP_BRANDS: brands never run even under `*` (Omer R7: Amit Pasha, a brand we are stepping out of). Canonical UUIDs, comma separated. */
+  autoIntakeSkipBrands: ReadonlySet<string>;
+  /**
+   * AUTO_INTAKE_VENDORS: the auto intake's paid sources (auto-intake-vendors.ts): `trustpilot` (DataForSEO, about $0.015 a brand) and `deep_research`
+   * (Gemini Deep Research through LiteLLM, about $2-4 a brand), comma separated; empty means none (default off). Only for AUTO_INTAKE_BRANDS brands.
+   */
+  autoIntakeVendors: { trustpilot: boolean; deepResearch: boolean };
+  /** ORGANISM_DATA_CARDS_BRANDS: the brands whose chat and worker prompts carry the product-cost card and the data-event text, and whose pixel-walk workers carry the walk card (src/cards). Canonical lower-case UUIDs, comma separated; empty or malformed means none (default off). */
   organismDataCardsBrands: ReadonlySet<string>;
   /** CONNECTOR_REQUESTS_ENABLED=true: any active member's DM may file a request for a source the site has no tile for (connector-requests.ts). */
   connectorRequestsEnabled: boolean;
@@ -65,56 +90,73 @@ export interface ServerConfig {
   onboardingJourney: boolean;
   /** TEAM_ROUTINE_ACCESS_ENABLED (default on; exactly `false` turns it off): any active member in their own direct chat gets the morning-brief voice and mapper grant and the brand's latest routine results (routines/team-results.ts). */
   teamRoutineAccess: boolean;
-  /** FRONT_MODEL: the model id every brand's front conversation turn uses (the evolving agent's fast front, docs/design/evolving-agent.md). Unset or malformed gives none (the role's model). */
-  frontModel: string | null;
   /**
    * ROUTINE_MODEL, for model experiments without a package edit: the chat package's routine role (over its profile and AGENT_MODEL), and every Opus
-   * profile the routine engine runs (free time and its scout/unlock agents, forks, lanes and server breakers, the daily brief, onboarding, the intake
-   * reveal; routine-engine.ts routineModelFor). Sonnet and Haiku profiles keep theirs. Unset: the first VERTEX_MODELS model (gemini-4-neon) when
-   * Vertex is configured, otherwise none (the profiles' models); `profile` keeps the profiles' models even with Vertex (Omer R2, 2026-11-22: Neon in
-   * place of Opus). Malformed gives none.
+   * profile the routine engine runs (free time, forks, lanes and server breakers, the daily brief, onboarding, the intake reveal; routine-engine.ts
+   * routineModelFor). Sonnet and Haiku profiles keep theirs. Unset: the first VERTEX_MODELS model (gemini-4-neon) when Vertex is configured, otherwise
+   * none (the profiles' models); `profile` keeps the profiles' models even with Vertex (Omer R2, 2026-11-22: Neon in place of Opus). Malformed gives none.
    */
   routineModel: string | null;
   /**
-   * VERTEX_PROJECT and the other VERTEX_* settings (vertex.ts): Vertex AI with a hard spend cap (VERTEX_SPEND_CAP_USD, required). Null when VERTEX_PROJECT
+   * FREE_TIME_MODEL: explicit model override for free-time frontier runs (`free-time` daily hunt and its forks, lanes and server breakers), independent
+   * of ROUTINE_MODEL so free time can switch cleanly between `gemini-4-neon` and `claude-opus-5-5` (Omer R12, 2026-11-25). Unset inherits `routineModel`
+   * (default `gemini-4-neon` whenever Vertex is configured); `profile` keeps the package profile's own `claude-opus-5-5`; malformed gives none.
+   */
+  freeTimeModel: string | null;
+  /**
+   * FREE_TIME_HUNT_EVERY_DAYS: how many days of the brand's calendar lie between two free-time hunts of a brand (free-time.ts `huntNotDue`, gate
+   * G-T-free-time-hunt-cadence): a whole number from 1 (every day) to 30. Unset: 3 (Omer R25, 2026-11-25: a daily hunt cost $8-14 a brand a day). The
+   * follow-through pass and the dream keep their own daily schedules.
+   */
+  freeTimeHuntEveryDays: number;
+  /**
+   * VERTEX_PROJECT and the other VERTEX_* settings (vertex.ts): Vertex AI with a monthly budget (VERTEX_MONTHLY_SPEND_CAP_USD, required). Null when VERTEX_PROJECT
    * is unset.
    */
   vertex: VertexConfig | null;
   /**
-   * OUTBOX_COMPOSER_MODEL: the model the outbox composer writes every message with. Unset or malformed gives gemini-4-neon (Omer, 2026-11-22), which runs
-   * as one Vertex call from this server (outbox/vertex-composer.ts) when `vertex` is set and lists the model; otherwise the composer is the Claude run of
-   * `composerFallbackModel`. A claude-* id runs that model on the brand's sandbox as before (claude.ts compose).
+   * OUTBOX_COMPOSER_MODEL: the model of a direct chat's composer session (outbox/session-composer.ts). Unset or malformed gives gemini-4-neon (Omer,
+   * 2026-11-22), which runs on Antigravity on the brand VM through this server's /vertex route when `vertex` is set; otherwise the session runs
+   * `composerFallbackModel`. A claude-* id runs that model on the brand's sandbox (claude.ts compose).
    */
   composerModel: string;
-  /** OUTBOX_COMPOSER_FALLBACK_MODEL: the Claude model that composes when a Gemini composer fails, runs out of its share of the budget, or was refused once. Default claude-sonnet-5-5: on Haiku it relayed its turns' notes flat (bench 2026-11-18). */
+  /**
+   * OUTBOX_COMPOSER_FALLBACK_MODEL: the Claude model of the one-call composer run: beside a direct chat's Gemini session, every retry of a refused answer, and
+   * a group's composer. Default claude-opus-5-5 (Omer, 2026-11-26): on the composer bench (62 cases x3, main f362cfdca738) Opus scored 0.809 against
+   * Sonnet's 0.781 with 5 red lines against 7, and on dev its call took 7.5 s median and 12.1 s p90 against 4.9 / 6.7 s, both inside the 17 s
+   * preference, so the owner's wait when Neon is slow does not change. On Haiku it relayed its turns' notes flat (bench 2026-11-18).
+   */
   composerFallbackModel: string;
-  /** OUTBOX_COMPOSER_THINKING: a Gemini composer's thinkingLevel (`low` default; Gemini 4 Neon refuses `minimal`), or `default` for the model's own. */
+  /** OUTBOX_COMPOSER_THINKING: the composer session's reply effort (`low` default; Gemini 4 Neon refuses `minimal`), or `default` for the model's own. */
   composerThinking: string | null;
   /**
-   * OUTBOX_COMPOSER_HEDGE_SECONDS (default 12) and OUTBOX_COMPOSER_PRIMARY_SECONDS (default 22): a Gemini composer's first attempt that has not answered
-   * after the hedge has the fallback start beside it; a valid Gemini answer still wins until the primary limit, after which the fallback's answer is the
-   * moment's (FallbackComposer). On the Nov 20 moments Neon took 13/19/20/25 s at p25/50/75/90; the answer budget is 25 s (outbox.ts ANSWER_BUDGET_MS).
-   */
-  composerHedgeMs: number;
-  composerPrimaryMs: number;
-  /**
-   * The composer's own session per direct chat (outbox/session-composer.ts, docs/design/composer-agent.md). OUTBOX_COMPOSER_SESSION_HEDGE_SECONDS (default 12):
-   * a session turn that has not answered by then has the one-call composer start beside it, and the first valid answer is the moment's.
+   * The composer's own session per direct chat (outbox/session-composer.ts, docs/design/composer-agent.md). OUTBOX_COMPOSER_SESSION_HEDGE_SECONDS (default 0, at once):
+   * when the Claude run on the sandbox starts beside a session turn (by the budget less its 22 s p90 at the latest). OUTBOX_COMPOSER_SESSION_PREFER_SECONDS
+   * (default 17): until then a Claude answer waits for the session's, which wins if it comes; after that, or once the session failed, the first answer is the
+   * moment's.
    * OUTBOX_COMPOSER_CONTEXT_TOKENS (default 120000): past it the session is summarized and started again at its next pass after a send (at a reply, only past
-   * one and a half times it, carrying the last summary). OUTBOX_COMPOSER_REFLECT_SECONDS (default 300): the pass after a send's own budget.
+   * one and a half times it, carrying the last summary). OUTBOX_COMPOSER_GEMINI_CONTEXT_TOKENS (default 64000): the same bound for a session on Gemini, whose
+   * first call slows past about 100k input. OUTBOX_COMPOSER_REFLECT_SECONDS (default 300): the pass after a send's own budget.
    */
   composerSessionHedgeMs: number;
+  composerSessionPreferMs: number;
+  /**
+   * OUTBOX_COMPOSER_PRIME_SECONDS (default 600, 0 = off): a direct chat that had a Gemini reply run keeps its next reply's Antigravity bridge started on the
+   * brand VM (ClaudeTurnRunner.primeComposer) for this long unused, so a reply run does not wait for the bridge's ssh, launcher and import.
+   */
+  composerPrimeMs: number;
+  /** OUTBOX_COMPOSER_PRIME_PER_HOST (default 8, at least 1): the most primed bridges kept on one host; the oldest is closed for a new one. */
+  composerPrimesPerHost: number;
   composerContextTokens: number;
+  composerGeminiContextTokens: number;
   composerReflectMs: number;
-  /** OPENAI_API_KEY: the key of the OpenAI Decisions model behind POST /zs/decide (browser-decide.ts), which the VM's browser asks for each step; the same secret the channel gateway's reaction picker reads. Unset: /zs/decide answers unavailable and the VM's browser task stops. */
-  openaiApiKey: string | null;
-  /** Wall-clock budget of a front turn before it is handed off (BACKGROUND_FRONT_TURN_BUDGET_SECONDS, default 15), and the grace after it before the turn is aborted and converted (default 20). */
-  frontTurnBudgetMs: number;
-  frontTurnGraceMs: number;
-  /** Most workers at once for one conversation (default 2), for one brand (default 3) and the front capacity kept free of workers (default 1). */
+  /** OPENAI_BASE_URL: LiteLLM's OpenAI pass-through ending in `/v1` (default `https://litellm.nolos.io/openai/v1`), the only route of the OpenAI Decisions
+   *  call behind POST /zs/decide; held here without the `/v1` because marshal-sdk's decide service appends `/v1/decisions`. The key is SECRET_LITELLM_KEY. */
+  openaiRoot: string;
+  /** Most workers at once for one conversation (default 3), for one brand (default 3) and the capacity kept free of workers for people's chat turns (BACKGROUND_TURN_RESERVE, default 1). */
   backgroundWorkersPerConversation: number;
   backgroundWorkersPerBrand: number;
-  backgroundFrontReserve: number;
+  backgroundTurnReserve: number;
   /** Bucket the gateway saves inbound media to and the server writes outbound files to. */
   attachmentsBucket: string;
   /** Marley's artifact store (ARTIFACTS_BUCKET): set, a reply's documents go to this bucket and the chat gets a link to the web app's Files page; unset, they go as WhatsApp documents. */
@@ -138,8 +180,12 @@ export interface ServerConfig {
   shutdownGraceMs: number;
   healthIntervalMs: number;
   poolRefreshMs: number;
-  secrets: { pool: string; pgPassword: string; pgAppPassword: string; pgDataPassword: string; pgRlsKey: string; connectLinkKey: string; browserPairingKey: string };
-  pg: { host: string | null; port: number; database: string; user: string; appUser: string; dataDatabase: string; dataUser: string; sourcesDatabase: string };
+  /** brightDataKey: SECRET_BRIGHTDATA_KEY, the Secret Manager name of the Bright Data key the competitor watch's collect job reads rivals' public pages through when the plain read is refused (MLY-870). Read by the server only, never sent to a brand VM, never logged. */
+  /** foreplayKey: SECRET_FOREPLAY_KEY, the Secret Manager name of the Foreplay API key the ad ledger reads rivals' Meta ads through (MLY-875). metaAdLibraryToken: SECRET_META_AD_LIBRARY_TOKEN, the name of the Meta Ad Library API token for the cross-check. Both read per pull by the server only; no secret means the pull answers `no_key`. Never sent to a brand VM, never logged. */
+  /** trustpilotKey: SECRET_TRUSTPILOT_KEY, the Secret Manager name of the Trustpilot API key the competitor watch's reviews run reads a rival's Trustpilot reviews with (MLY-880). Read per run by the server only; no secret means Trustpilot is recorded as not read (`vendor_no_key`). Never sent to a brand VM, never logged. */
+  secrets: { litellmKey: string; pgPassword: string; pgAppPassword: string; pgDataPassword: string; pgRlsKey: string; connectLinkKey: string; browserPairingKey: string; dataForSeoLogin: string; dataForSeoPassword: string; brightDataKey: string; foreplayKey: string; metaAdLibraryToken: string; trustpilotKey: string };
+  /** competitorsDatabase: PG_COMPETITORS_DATABASE, the shared competitor store (MLY-870), reached as `appUser` on the same host. */
+  pg: { host: string | null; port: number; database: string; user: string; appUser: string; dataDatabase: string; dataUser: string; sourcesDatabase: string; competitorsDatabase: string };
   bigQueryMaxBytes: number;
   /** Brand id to the sandbox host id that serves it, for every brand whose brain broker needs a pushed Spanner token. Empty: no token is minted or pushed. */
   brainTokenBrands: Record<string, string>;
@@ -167,6 +213,7 @@ export interface ServerConfig {
     liveMaxTurns: number;
   };
   proxy: {
+    /** MODEL_UPSTREAM: the LiteLLM proxy every model call goes to (D-LITELLM); default https://litellm.nolos.io. A test points it at a fake. */
     upstream: string;
   };
   backup: { bucket: string };
@@ -197,6 +244,15 @@ export interface ServerConfig {
   testIngress: { enabled: boolean; host: string; port: number; tokenFile: string };
   /** Per-brand hold and state over the admin API (admin-api.ts; the provisioner's brain job reads it). Off unless ADMIN_API_ENABLED=1, so the old stack opens no listener. */
   adminApi: { enabled: boolean; host: string; port: number; audience: string; callers: string[]; maxHoldMs: number };
+  /**
+   * The Marley Brain route (brain-knowledge/route.ts): Marley's knowledge.* served from this server over the brand corpora, called by the SDK kit's
+   * Brain with this server's own ID token. Off unless BRAIN_ROUTE_ENABLED=1 (the VM has no knowledge.* any more, so every
+   * environment sets it: compose and the services values; an off route logs `brain_route.disabled` at start). `callers` is BRAIN_ROUTE_CALLERS, or when
+   * empty this server's own service account from the metadata server at start (fillRouteCallers); with neither every call is refused and
+   * `brain_route.no_callers` is logged. Sessions get knowledge.* from it. `url` is what the kit calls (default the loopback listener; the kit accepts plain
+   * http only on 127.0.0.1/localhost). The kit mints the ID token from the metadata server (GKE workload identity) for `audience`.
+   */
+  brainRoute: { enabled: boolean; host: string; port: number; url: string; audience: string; callers: string[] };
   /** Daytona sandboxes (every brand). The required settings are checked on first use. */
   daytona: {
     /**

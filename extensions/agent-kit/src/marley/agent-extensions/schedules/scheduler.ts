@@ -1,5 +1,6 @@
 import { type Logger } from "../../logger.js";
 import { failureFields } from "../../operation-error.js";
+import { jobRevisionNote } from "../../state/metric-revisions.js";
 import type { ConversationKey, Store } from "../../store.js";
 import { nextFire, parseCron } from "./cron.js";
 import { scheduleText, storeSystemMessage } from "./deliver.js";
@@ -285,7 +286,7 @@ export class Scheduler {
         target: job.target,
         origin: SCHEDULE_ORIGIN,
         memberId: job.createdByMember,
-        text: scheduleText({ id: job.id, due: describeInstant(scheduledFor, job.timezone), prompt: this.deps.prompt?.(job, scheduledFor) ?? job.prompt, replyWindow: this.replyWindow(job, now), upstreamState, operator: job.origin === "operator", setAt: this.setAt(job) }),
+        text: scheduleText({ id: job.id, due: describeInstant(scheduledFor, job.timezone), prompt: this.deps.prompt?.(job, scheduledFor) ?? job.prompt, replyWindow: this.replyWindow(job, now), upstreamState, operator: job.origin === "operator", setAt: this.setAt(job), definitions: jobRevisionNote(job.createdAt, now) }),
         now,
       });
       repo.advanceSchedule(job.id, next, now, true);
@@ -317,7 +318,7 @@ export class Scheduler {
       if (!repo.recordFire(job.id, now, now, "started", messageId)) { why = "slot_taken"; return false; }
       return storeSystemMessage(store, {
         id: messageId, brandId: job.brandId, target: job.target, origin: SCHEDULE_ORIGIN, memberId: job.createdByMember,
-        text: scheduleText({ id: job.id, due: describeInstant(now, job.timezone), prompt: this.deps.prompt?.(job, now) ?? job.prompt, replyWindow: this.replyWindow(job, now), upstreamState, setAt: this.setAt(job) }), now,
+        text: scheduleText({ id: job.id, due: describeInstant(now, job.timezone), prompt: this.deps.prompt?.(job, now) ?? job.prompt, replyWindow: this.replyWindow(job, now), upstreamState, setAt: this.setAt(job), definitions: jobRevisionNote(job.createdAt, now) }), now,
       });
     });
     if (!started) return refuse(why || "not_started");

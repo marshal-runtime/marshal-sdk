@@ -2,20 +2,48 @@
 // (the org store's sessions of the brand, the extension registry of record), so the routine engine's host answers them itself, as it answers the memory
 // tools (marshal-sdk #124 `remoteEmbedderTools`); the @marley/authoring package's sandbox binding is not wired and the brand VM runtime does not list them.
 // The brand is the calling session's own `brand` label, set by the server when it started the run, never an input; a call without one is refused.
-// `marley.fork.run`, `marley.lane.start` and `marley.lane.list` (Omer R9) are the engine's forks and lanes of the calling run (routine-delegation.ts).
+// `marley.fork.run`, `marley.lane.start` and `marley.lane.list` (Omer R9) are the engine's forks and lanes of the calling run (routine-delegation.ts);
+// `marley.breaker.verdict` is how a breaker fork gives its verdict as a typed value.
 import { MARLEY_IMPL } from "../org-store/index.js";
+import { STANDS_LENGTH } from "./routine-delegation.js";
 
 /**
  * The capabilities a routine run reaches on the host besides the fixed memory and session tools (routine-engine.ts `remoteEmbedderTools`). The fork and lane
  * ones are answered by the engine's RoutineDelegations (routine-delegation.ts), for the calling session only.
  */
-export const ROUTINE_EMBEDDER_TOOLS = ["marley.runs.today", "marley.extension.list", "marley.fork.run", "marley.lane.start", "marley.lane.list"] as const;
+export const ROUTINE_EMBEDDER_TOOLS = ["marley.runs.today", "marley.extension.list", "marley.fork.run", "marley.lane.start", "marley.lane.list", "marley.breaker.verdict"] as const;
+/**
+ * A dry run's own capability (contracts C-D3): its browser is not signed in, so a step behind a sign-in cannot be rehearsed; the run names the site here
+ * and the proposal tells the owner which sites were not rehearsed. Listed only to dry runs (routine-engine.ts `remoteHostToolsFor`), refused for any other.
+ */
+export const DRY_RUN_SIGN_IN_TOOL = "marley.dry_run.sign_in";
+/** At most this many sites a dry run can name; more are refused, the first ones are kept. */
+export const DRY_RUN_SIGN_IN_MAX = 10;
+/** The captured item kind that carries one such site in the dry run's record (never something the run would have sent). */
+export const DRY_RUN_SIGN_IN_KIND = "sign_in";
+
+/**
+ * The host name a dry run named (a bare host or a URL; parsed as a URL, never matched as text), lower case, or null when it is not one. Only the host
+ * is kept, so no path, query or credential of the page reaches the proposal.
+ */
+export function signInSite(value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim() || value.length > 2000) return null;
+  const text = value.trim();
+  let host: string;
+  try {
+    host = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  return /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(host) ? host : null;
+}
 
 /** The engine's side of the fork and lane capabilities (RoutineDelegations). */
 export interface RoutineDelegate {
   fork(caller: string | undefined, brandId: string, input: Record<string, unknown>): Promise<unknown>;
   lane(caller: string | undefined, brandId: string, input: Record<string, unknown>): unknown;
   lanes(brandId: string): unknown;
+  verdict(caller: string | undefined, brandId: string, input: Record<string, unknown>): unknown;
 }
 
 const PROTOCOL_VERSION = "1.0";
@@ -47,6 +75,8 @@ export interface RoutineHostCapabilityDeps {
   exchanges?: (brand: string, conversation: string, from: string, to: string) => RunExchange[];
   /** Forks and lanes of the calling run; absent: those capabilities refuse. */
   delegate?: RoutineDelegate;
+  /** Notes a site a dry run could not rehearse behind its sign-in, for the calling session only; absent: the capability refuses. */
+  signIn?: (caller: string | undefined, brandId: string, site: string) => unknown;
   now?: () => Date;
 }
 
@@ -74,7 +104,7 @@ const CAPABILITIES = [
     name: "marley.fork.run",
     title: "Fork parts of this run and wait for them",
     description:
-      "Runs independent parts of this run at once, each a fork on the brand's machine with your data tools, guides and memory but no send tool. The call waits until every fork ends and returns each one's final message (or error). A brief is all a fork knows: give it the context, what to look at and what to bring back. A fork may fork its own parts. A task with breaks is a breaker: it gets your move and its grounds in its brief and tries to break it; its answer ends with a VERDICT line (held, broken or partly).",
+      "Runs independent parts of this run at once, each a fork on the brand's machine with your data tools, guides and memory but no send tool. The call waits until every fork ends and returns each one's final message (or error). A brief is all a fork knows: give it the context, what to look at and what to bring back. A fork may fork its own parts. A task with breaks is a breaker: it gets your move and its grounds in its brief and tries to break it; it gives its verdict (held, partly or broken) with marley.breaker.verdict, and the verdict comes back with its answer.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -107,6 +137,33 @@ const CAPABILITIES = [
       additionalProperties: false,
       required: ["task"],
       properties: { task: { type: "string", minLength: 1 }, name: { type: "string", minLength: 1 } },
+    },
+  },
+  {
+    name: "marley.breaker.verdict",
+    title: "Give a breaker's verdict",
+    description:
+      "Only for a breaker (a fork started with breaks): your verdict on the move you were given, once, when you are done. held: you tried and could not break it; partly: part of it fell; broken: it does not stand. On partly, stands is the finding as everyone the move reaches may be told it, cut to what you could not break: the move and the brand figures it rests on, while the owner's own financials and what a person said only in their own chat stay in that chat; the server tells them that text instead of the run's words. Your final message still says what you checked and what fell.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["verdict"],
+      properties: {
+        verdict: { type: "string", enum: ["held", "partly", "broken"] },
+        stands: { type: "string", minLength: 1, maxLength: STANDS_LENGTH },
+      },
+    },
+  },
+  {
+    name: DRY_RUN_SIGN_IN_TOOL,
+    title: "Name a site this rehearsal could not reach",
+    description:
+      "Only in a dry run, whose browser is not signed in: when a page asks for a sign-in, call this once with that site, then carry on with what can be read. The owner is told which sites the rehearsal could not reach before they approve.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["site"],
+      properties: { site: { type: "string", minLength: 1, maxLength: 2000, description: "The site's address, e.g. admin.shopify.com or the page's URL." } },
     },
   },
   {
@@ -267,10 +324,17 @@ export function createRoutineHostCapabilities(deps: RoutineHostCapabilityDeps) {
         if (!deps.extensionList) return { output: { result: { extensions: [], bindings: [], unavailable: "no extension registry on this server" } } };
         return { output: { result: await deps.extensionList(brand) } };
       }
-      if (name === "marley.fork.run" || name === "marley.lane.start" || name === "marley.lane.list") {
+      if (name === DRY_RUN_SIGN_IN_TOOL) {
+        if (!deps.signIn) throw refused(`${name} is not available on this server`);
+        const site = signInSite(input.site);
+        if (!site) throw refused("site must be a site's address, such as admin.shopify.com");
+        return { output: { result: deps.signIn(context?.scope?.sessionId, brand, site) } };
+      }
+      if (name === "marley.fork.run" || name === "marley.lane.start" || name === "marley.lane.list" || name === "marley.breaker.verdict") {
         if (!deps.delegate) throw refused(`${name} is not available on this server`);
         const caller = context?.scope?.sessionId;
         if (name === "marley.fork.run") return { output: { result: await deps.delegate.fork(caller, brand, input) } };
+        if (name === "marley.breaker.verdict") return { output: { result: deps.delegate.verdict(caller, brand, input) } };
         if (name === "marley.lane.start") return { output: { result: deps.delegate.lane(caller, brand, input) } };
         return { output: { result: deps.delegate.lanes(brand) } };
       }

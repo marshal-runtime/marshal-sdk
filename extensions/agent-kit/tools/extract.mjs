@@ -72,6 +72,13 @@ while (grew) {
   for (const s of statements) if (!picked.has(s) && declNames(s).some((n) => wordIn(n, all)) && pick(s)) grew = true;
 }
 const ordered = statements.filter((s) => picked.has(s)).map((s) => picked.get(s).body);
+// A requested name the file only re-exports (`import { X } ...; export { X };`) is carried as that export statement; the import it uses stays below.
+const reexported = new Set();
+for (const s of sf.statements) {
+  if (!ts.isExportDeclaration(s) || s.moduleSpecifier || !s.exportClause || !ts.isNamedExports(s.exportClause)) continue;
+  for (const el of s.exportClause.elements) if (requested.some((r) => r.name === el.name.text) && !statements.some((d) => declNames(d).includes(el.name.text))) reexported.add(el.name.text);
+}
+if (reexported.size) ordered.push(`export { ${[...reexported].join(", ")} };`);
 const body = ordered.join("\n\n");
 const imports = [];
 for (const s of sf.statements) {
@@ -90,6 +97,6 @@ for (const s of sf.statements) {
   if (nsName) imports.push(`import ${typeOnly}* as ${nsName} from "${spec}";`);
   else imports.push(`import ${typeOnly}${def ?? ""}${def && els.length ? ", " : ""}${els.length ? `{ ${els.join(", ")} }` : ""} from "${spec}";`);
 }
-const missing = requested.filter((r) => ![...picked.values()].some((p) => declNames(p.statement).includes(r.name))).map((r) => r.name);
+const missing = requested.filter((r) => !reexported.has(r.name) && ![...picked.values()].some((p) => declNames(p.statement).includes(r.name))).map((r) => r.name);
 process.stdout.write(`${imports.join("\n")}${imports.length ? "\n\n" : ""}${body}\n`);
 if (missing.length) process.stderr.write(`missing: ${missing.join(",")}\n`);

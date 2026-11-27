@@ -25,6 +25,9 @@ export type SynthesizeInput = {
   language?: string;
   /** Provider voice name or id. Omit for the configured default. */
   voice?: string;
+  /** Google Gemini TTS only: this call's speaking rate and style prompt, in place of the configured ttsSpeakingRate / ttsStylePrompt. Other providers ignore them. */
+  speakingRate?: number;
+  stylePrompt?: string;
 };
 
 export type SynthesizeResult = {

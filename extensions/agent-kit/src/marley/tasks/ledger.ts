@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/tasks/ledger.ts at 7110e58c8: only TaskLedger:declare.
+// Extract of zygstinct apps/agent-server/src/tasks/ledger.ts at 854edecba: only TaskLedger:declare.
 import type Database from "better-sqlite3";
 import { type ListTasksQuery, type RelayState, type SpawnedVia, type Task, type TaskStatus } from "./schema.js";
 import type { TaskOrigin } from "./origin-shape.js";
@@ -98,7 +98,7 @@ rehost(taskId: string, claimId: string, hostId: string, now: number): boolean;
 finish(taskId: string, claimId: string, record: FinishRecord, now: number): boolean;
   /** working -> failed with a bounded reason. */
 fail(taskId: string, claimId: string, reason: string, now: number, costUsd?: number | null): boolean;
-  /** queued or working -> cancelled, from the member (through the front) or the server. A cancelled task relays nothing. */
+  /** queued or working -> cancelled, from the member (through their chat turn) or the server. A cancelled task relays nothing. */
 cancel(taskId: string, reason: string, now: number): Task | null;
   private addedCost;
   /**
@@ -120,5 +120,12 @@ recoverWorking(now: number): { requeued: Task[]; failed: Task[] };
 unrelayed(): Task[];
   /** The one place a task's result is marked handed over (or settled without one): once, and only for a finished task. */
 markRelayed(taskId: string, state: RelayState, now: number): boolean;
+  /** This conversation's finished tasks whose result is with the outbox and not yet settled (`outboxed`), newest last; bounded. */
+outboxedIn(key: { brandId: string; channel: string; conversationId: string }, limit?: any): Task[];
+  /**
+   * What became of a result handed to the outbox: `sent` when the composer's message carrying it went out, `withheld` or `dropped` when it did not reach
+   * them. Only from `outboxed`, once (compare-and-set), so the row says whether the person was told, as the relay turn's own bookkeeping did.
+   */
+settleOutboxed(taskId: string, state: "sent" | "withheld" | "dropped", now: number): boolean;
   result(taskId: string): string | null;
 }

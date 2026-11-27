@@ -1,4 +1,4 @@
-// Extract of zygstinct apps/agent-server/src/query-log.ts at 7110e58c8: only recordDataQueries.
+// Extract of zygstinct apps/agent-server/src/query-log.ts at 854edecba: only recordDataQueries.
 import type Database from "better-sqlite3";
 
 export interface DataQueryEntry {
