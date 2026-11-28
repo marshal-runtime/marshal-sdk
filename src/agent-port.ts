@@ -264,9 +264,9 @@ export interface AgentPortOptions {
   defaultReasoningEffort?: string;
   workspaceName?: string;
   /** Marshal's system prompt for a session, unless the launch replaces it. */
-  systemPrompt: (session: SessionRecord) => string | undefined;
+  systemPrompt: (session: SessionRecord, prepared?: unknown) => string | undefined;
   /** Awaited before each turn's prompt is assembled: the host reads what the prompt renders (the session's memories). */
-  prepareTurn?: (session: SessionRecord, message: string) => Promise<void>;
+  prepareTurn?: (session: SessionRecord, message: string) => Promise<unknown>;
   /** MCP servers of one session; called per turn because an in-process server serves one connection. */
   mcpServers: (session: SessionRecord) => Record<string, unknown>;
   /** Tool allowlist handed to the backend; undefined leaves its defaults. */
@@ -784,14 +784,16 @@ export class ClaudeAgentPort {
     store.appendMessage(agent.id, { role: "user", content: message, ...(from ? { from } : {}) });
     const abort = new AbortController();
     agent.abort = abort;
+    // What preparation returns belongs to this turn alone: it goes to this turn's own prompt render below and is held nowhere else.
+    let prepared: unknown;
     if (this.options.prepareTurn) {
       try {
-        await this.options.prepareTurn(session, message);
+        prepared = await this.options.prepareTurn(session, message);
       } catch (error) {
         this.options.log?.(`prepareTurn for ${session.id} failed: ${errorText(error)}`);
       }
     }
-    const basePrompt = this.options.systemPrompt(session);
+    const basePrompt = this.options.systemPrompt(session, prepared);
     const hostPrompt = basePrompt !== undefined && session.systemPromptAppend ? `${basePrompt}\n\n${session.systemPromptAppend}` : basePrompt;
     const systemPrompt = agent.systemPrompt ?? hostPrompt;
     const launch = mergeLaunchOptions(this.options.launchOptionsFor?.(session), agent.launchOptions);
