@@ -89,7 +89,7 @@ export function sdkBaseLayer(input: {
 
 export interface HostPrompts {
   /** The prompt of this session (or of a top-level session when none is given); undefined when it can't be assembled. */
-  forSession(session?: SessionRecord): string | undefined;
+  forSession(session?: SessionRecord, prepared?: { readonly memories: NonNullable<PromptLayer["sessionContext"]>["memories"] }): string | undefined;
   /** Give one session its own layer (soul, role, sections, context, override) before or between its turns. */
   setSessionLayer(sessionId: string, layer: PromptLayer | undefined): void;
 }
@@ -110,11 +110,12 @@ export function createHostPrompts(
   const sessionLayers = new Map<string, PromptLayer>();
   const { session: sessionLayerOf, ...hostLayer } = host ?? {};
   return {
-    forSession(session) {
+    forSession(session, prepared) {
       const role: HostPromptRole | undefined = session?.parentId ? "fork" : session?.launchedBy ? "lane" : undefined;
       const own = session ? (sessionLayers.get(session.id) ?? sessionLayerOf?.(session)) : undefined;
       const sections = sessionSections?.(session);
-      const memories = sessionMemories?.(session);
+      // A turn's own prepared block replaces the host's public render of the session.
+      const memories = prepared ? prepared.memories : sessionMemories?.(session);
       const hosted = mergePromptLayers(
         mergePromptLayers(mergePromptLayers(base, hostLayer), sections?.length ? { sections } : undefined),
         memories ? { sessionContext: { memories } } : undefined,

@@ -99,6 +99,12 @@ export interface BrainMemoryRoute {
   search(input: { query: string; scopes: string[]; limit: number; category?: MemoryCategory }): Promise<BrainMemory[]>;
   /** Memories of one scope, newest first: the prompt block (`alwaysOn`) and a day's review (`since`). */
   list(input: { scope: string; alwaysOn?: boolean; since?: string; limit: number }): Promise<BrainMemory[]>;
+  /**
+   * The Brain's `memory_start` answer for the signed-in person (their page, what they saved since it was compiled, the
+   * workspace's rules); the Brain derives the person from the sign-in, so the input names only the workspace. Only a
+   * route of the person's own home offers it.
+   */
+  start?(input: { workspace: string }): Promise<unknown>;
 }
 
 /** What a session's memory uses: one Brain store and the scopes it reads, broadest first. */
@@ -121,6 +127,17 @@ export interface MemoryOptions {
    * `personal` home (scope `person:email=<email>`). Default: the kit's `brain.callerEmail`. Never taken from model input.
    */
   personEmail?: string;
+  /**
+   * The address the Brain answers as right now (the live sign-in), for a host whose person can change under it. When set,
+   * every read of the `personal` home is bound to it: the address must be this host's person before the read and after it,
+   * and when it is not (signed out, another person, unreadable) the read keeps nothing, the held personal memories and
+   * start answers are dropped, and the workspace home is read as before. Unset: the personal home is bound by what it
+   * answers alone (an answer carrying another person's memories is discarded whole). Never taken from model input.
+   * With the kit's default company-Brain stores and no `signedIn` of the host's, the host supplies one itself: the principal's `callerEmail`
+   * in delegated / service-key mode (it cannot change under the host), and none in desktop mode, where the signed-in person can change and a
+   * configured address is no proof of who is signed in: the default personal home is then omitted.
+   */
+  signedIn?: () => Promise<string | undefined>;
   /**
    * How a session's memory block is filled (R153). `relevant`: on the session's first turn each home's Brain search runs
    * with the task, a judgement keeps the memories that shape it, and only those are rendered, with their ids. `newest`:
@@ -152,6 +169,13 @@ export interface MemoryOptions {
    * Default 60 s. A turn never waits for it: only the first read of a scope this host has not seen is awaited.
    */
   refreshMs?: number;
+  /**
+   * Fill a session's memory block from the Brain's `memory_start` answer (the person's page and recent preferences, and the
+   * workspace's rules) instead of their always-on memories and a task search. Fetched once per session, before its first
+   * turn. Default off, and it stays off until the Brain tool and the extension's `memory.start` capability are deployed.
+   * When the answer is unavailable the block holds the person's own home only, never the workspace's memories.
+   */
+  memoryStart?: boolean;
 }
 
 /** Decides which candidate memories shape a task; returns the ids to keep. */
@@ -319,6 +343,7 @@ export function brainCapabilityRoute(id: string, rawCall: BrainCall, options: { 
         throw error;
       }
     },
+    start: async (input) => call("memory.start", input),
   };
 }
 
@@ -356,6 +381,71 @@ const scopeHome = (scope: string | undefined): MemoryHome | undefined =>
   scope?.startsWith("person:") ? "personal" : scope?.startsWith("workspace:") ? "workspace" : undefined;
 const homeRank = (home: MemoryHome | undefined) => (home === "personal" ? 0 : home === "workspace" ? 1 : 2);
 
+/** What a start answer may put in a prompt: the Brain's own block budgets, bounded item counts, plain one-line text. */
+const START_BUDGETS = { page: 6 * 1024, since: 2 * 1024, rules: 4 * 1024 } as const;
+const START_ID = /^[A-Za-z0-9_.:-]{1,80}$/;
+const START_MAX_ITEMS = 80;
+const START_BLOCKS = ["page", "since", "workspace"] as const;
+const START_ORIGIN: Record<string, string> = { project: " [this project]", person: " [all projects]" };
+const START_BLOCK_NAME = { page: "the rules page", since: "rules saved since the page", workspace: "the workspace's team rules" } as const;
+const START_TIMEOUT_MS = 6_000;
+const START_RETRY_MS = 60_000;
+/** The viewer a selection carries when the viewer could not be confirmed when it was made (never a real address). */
+const UNCONFIRMED = "\u0000unconfirmed";
+
+/** One `memory_start` answer as prompt entries, read defensively; undefined when it is not an answer. */
+export function startPromptEntries(output: unknown, now = Date.now()): PromptMemoryEntry[] | undefined {
+  const answer = output as Record<string, any> | null | undefined;
+  if (!answer || typeof answer !== "object" || Array.isArray(answer) || typeof answer.workspace !== "string") return undefined;
+  const list = (value: unknown): Record<string, any>[] =>
+    (Array.isArray(value) ? value : []).slice(0, START_MAX_ITEMS).filter((item) => item && typeof item === "object" && START_ID.test(String(item.id)) && typeof item.text === "string");
+  const stamp = (value: unknown): string => (typeof value === "string" && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : new Date(now).toISOString());
+  const fit = (items: Record<string, any>[], budget: number, make: (item: Record<string, any>, text: string) => PromptMemoryEntry): PromptMemoryEntry[] => {
+    const out: PromptMemoryEntry[] = [];
+    let used = 0;
+    for (const item of items) {
+      const text = String(item.text).replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 400);
+      if (!text) continue;
+      const size = Buffer.byteLength(text, "utf8") + 1;
+      if (used + size > budget) break;
+      used += size;
+      out.push(make(item, text));
+    }
+    return out;
+  };
+  const compiled = stamp(answer.page?.compiledAt);
+  // Incomplete only on the server's own word (`current: false`); the blocks it names come from a closed list, never from its text.
+  const named = (value: unknown): string[] => (Array.isArray(value) ? START_BLOCKS.filter((block) => value.includes(block)).map((block) => START_BLOCK_NAME[block]) : []);
+  // A list the server shortened to its budget (`truncated.<block>` = entries left out): named from the closed block list with an integer count, never from server text.
+  const shortened = START_BLOCKS.flatMap((block) => {
+    const left = answer.truncated && typeof answer.truncated === "object" ? answer.truncated[block] : undefined;
+    return typeof left === "number" && Number.isSafeInteger(left) && left > 0 ? [`${START_BLOCK_NAME[block]} (${Math.min(left, 99999)} left out)`] : [];
+  });
+  const incomplete = answer.current === false;
+  const notice: PromptMemoryEntry[] =
+    incomplete || shortened.length
+      ? [{
+          fact: [
+            incomplete
+              ? "The Brain could not give the full session-start list this time, so rules may be missing from the memories below; do not treat them as everything the user or the team has stated."
+              : "The session-start list was shortened to fit its budget, so rules may be missing from the memories below; do not treat them as everything the user or the team has stated.",
+            ...(incomplete && named(answer.degraded).length ? [`Not read in full: ${named(answer.degraded).join(", ")}.`] : []),
+            ...(incomplete && named(answer.capped).length ? [`Longer than could be read: ${named(answer.capped).join(", ")}.`] : []),
+            ...(shortened.length ? [`Shortened to fit the budget: ${shortened.join(", ")}.`] : []),
+          ].join(" "),
+          category: "context",
+          createdAt: stamp(now),
+          source: "brain",
+        }]
+      : [];
+  return [
+    ...notice,
+    ...fit(list(answer.page?.rules), START_BUDGETS.page, (item, text) => ({ fact: `${text}${START_ORIGIN[String(item.source)] ?? ""} (memory ${item.id})`, category: "preference", createdAt: compiled, source: "brain" })),
+    ...fit(list(answer.since), START_BUDGETS.since, (item, text) => ({ fact: `${text} (memory ${item.id})`, category: "preference", createdAt: stamp(item.createdAt), source: "brain" })),
+    ...fit(list(answer.rules), START_BUDGETS.rules, (item, text) => ({ fact: `${text} (memory ${item.id})`, category: "decision", createdAt: stamp(now), source: "brain" })),
+  ];
+}
+
 const invalid = (message: string) => Object.assign(new Error(message), { code: "invalid-request" });
 
 /**
@@ -364,6 +454,11 @@ const invalid = (message: string) => Object.assign(new Error(message), { code: "
  * host's own writes keep current, and is re-read in the background at most every `refreshMs` for other hosts' writes.
  * A session may have one store, or one per home (`personal`, `workspace`): writes go to one home, reads merge both.
  */
+/** What `warm` hands to the turn that asked for it: the memory block its prompt renders. Carried by the caller, never stored on the host. */
+export interface PreparedMemory {
+  readonly memories: SessionPromptContext["memories"] | undefined;
+}
+
 export class HostMemory {
   private readonly cache = new Map<string, Held>();
   private readonly readAt = new Map<string, number>();
@@ -372,8 +467,13 @@ export class HostMemory {
   private readonly forgotten = new Set<string>();
   /** `relevant` mode: the memories chosen for each session on its first turn. */
   private readonly relevant = new Map<string, BrainMemory[]>();
+  /** The viewer each selection was made for: the confirmed person (or none for a home with no person), or `UNCONFIRMED` when the viewer could not be confirmed. A selection is used only under the viewer it was made for, even when it holds team rows alone. */
+  private readonly relevantViewer = new Map<string, string | undefined>();
   private judge: RelevanceJudge | undefined;
   private planner: MemoryQueryPlanner | undefined;
+  /** `memoryStart`: each session's start entries, fetched once before its first turn; a failed fetch is retried after a minute. */
+  private readonly starts = new Map<string, PromptMemoryEntry[]>();
+  private readonly startFailedAt = new Map<string, number>();
 
   constructor(
     private readonly options: MemoryOptions & { fallback?: (session: SessionRecord | undefined) => MemoryStore | readonly MemoryStore[] | undefined },
@@ -415,6 +515,31 @@ export class HostMemory {
     return stores.sort((a, b) => homeRank(a.home) - homeRank(b.home));
   }
 
+  /** `memoryStart` on and the session has a personal home whose route offers `start`. */
+  private startRouteOf(session: SessionRecord | undefined): { route: BrainMemoryRoute; workspace: string } | undefined {
+    if (!this.options.memoryStart || !session) return undefined;
+    let stores: MemoryStore[];
+    try {
+      stores = this.storesOf(session);
+    } catch {
+      return undefined;
+    }
+    const personal = stores.find((store) => store.home === "personal" && store.route.start);
+    const workspace = stores.find((store) => store.home === "workspace")?.scopes.find((scope) => scope.name)?.name;
+    return personal && workspace ? { route: personal.route, workspace } : undefined;
+  }
+
+  /**
+   * The stores a session's prompt block reads. With `memoryStart` on and a personal home, a session without its start
+   * answer reads that home only: the workspace's memories (other people's always-on rows among them) never fill the gap.
+   */
+  private promptStoresOf(session: SessionRecord | undefined): MemoryStore[] {
+    const stores = this.storesOf(session);
+    if (!this.startRouteOf(session) || (session && this.starts.has(session.id))) return stores;
+    const own = stores.filter((store) => store.home === "personal");
+    return own.length ? own : stores;
+  }
+
   /** The session's first store (personal when it has one). */
   storeOf(session: SessionRecord | undefined): MemoryStore | undefined {
     return this.storesOf(session)[0];
@@ -442,13 +567,74 @@ export class HostMemory {
     return store.home ? records.map((record) => ({ ...record, home: scopeHome(record.scope) ?? record.home ?? store.home })) : records;
   }
 
+  /** The address a personal store's scopes name (scope id `person`, key `email`), lower case. */
+  private personOf(store: MemoryStore): string | undefined {
+    return store.scopes.find((scope) => scope.id === "person")?.key.email?.trim().toLowerCase() || undefined;
+  }
+
+  /** The person a session's selection is made for: its personal home's person, none for a session with no personal home. */
+  private viewerOf(personal: MemoryStore | undefined): string | undefined {
+    return personal ? this.personOf(personal) : undefined;
+  }
+
+  /** True while the live sign-in is the store's person (always true for a non-personal store or a host with no `signedIn`). */
+  private async confirmed(store: MemoryStore): Promise<boolean> {
+    if (store.home !== "personal" || !this.options.signedIn) return true;
+    const live = (await this.options.signedIn().catch(() => undefined))?.trim().toLowerCase();
+    return live !== undefined && live !== "" && live === this.personOf(store);
+  }
+
+  /** Forgets what a personal store (and the start answers, which are the person's own) holds: the identity behind it is no longer confirmed. */
+  private dropPersonal(store: MemoryStore): void {
+    for (const key of [...this.cache.keys()]) if (key.startsWith(`${store.route.id}|personal|`)) { this.cache.delete(key); this.readAt.delete(key); }
+    // The personal rows of every selection go; the workspace home's picks are not the person's and stay usable, but no selection is tied to a confirmed viewer any more:
+    // the next turn with a confirmed viewer chooses again, whether or not the old selection held personal rows.
+    for (const [id, chosen] of this.relevant) {
+      this.relevant.set(id, chosen.filter((record) => record.home !== "personal"));
+      this.relevantViewer.set(id, UNCONFIRMED);
+    }
+    this.starts.clear();
+    this.startFailedAt.clear();
+  }
+
+  /**
+   * One read of the personal home, bound to the person throughout: the sign-in is confirmed before it and after it, and an answer
+   * that carries a memory of another person's scope is discarded whole. Anything uncertain keeps no personal content and throws.
+   */
+  private async bound<T>(store: MemoryStore, run: () => Promise<T>, recordsOf: (value: T) => BrainMemory[]): Promise<T> {
+    if (store.home !== "personal") return run();
+    const uncertain = (why: string) => {
+      this.dropPersonal(store);
+      return Object.assign(new Error(`personal memories not read: ${why}`), { code: "identity-uncertain" });
+    };
+    if (this.options.signedIn && !(await this.confirmed(store))) throw uncertain("the signed-in person is not this host's person");
+    const value = await run();
+    // Another person's memory is one whose `person:` scope is neither this person's scope nor one under it (`person:email=<own>/project=…`: the Brain lists a scope with what is under it).
+    const own = store.scopes.map((scope) => scopeString(scope).toLowerCase());
+    const foreign = (scope: string) => {
+      const lower = scope.toLowerCase();
+      return lower.startsWith("person:") && !own.some((mine) => lower === mine || lower.startsWith(`${mine}/`));
+    };
+    if (recordsOf(value).some((record) => foreign(record.scope))) throw uncertain("the answer carries another person's memories");
+    if (this.options.signedIn && !(await this.confirmed(store))) throw uncertain("the sign-in changed during the read");
+    return value;
+  }
+
   private async read(store: MemoryStore, scope: string): Promise<Held> {
     const key = this.cacheKey(store, scope);
     const startedAt = Date.now();
-    const [alwaysOn, recent] = await Promise.all([
-      store.route.list({ scope, alwaysOn: true, limit: this.options.alwaysOnLimit ?? 50 }),
-      store.route.list({ scope, alwaysOn: false, limit: this.options.promptLimit ?? 20 }),
-    ]);
+    const [listedOn, listedRecent] = await this.bound(
+      store,
+      () => Promise.all([
+        store.route.list({ scope, alwaysOn: true, limit: this.options.alwaysOnLimit ?? 50 }),
+        store.route.list({ scope, alwaysOn: false, limit: this.options.promptLimit ?? 20 }),
+      ]),
+      ([on, recentList]) => [...on, ...recentList],
+    );
+    // The personal home keeps only the scope it was asked for: another scope through that route is not this person's block.
+    const ofScope = (records: BrainMemory[]) => (store.home === "personal" ? records.filter((record) => record.scope === scope) : records);
+    const alwaysOn = ofScope(listedOn);
+    const recent = ofScope(listedRecent);
     // A write by this host while the lists ran is newer than them: keep it.
     const held = this.cache.get(key);
     const newer = (records: BrainMemory[] | undefined, listed: BrainMemory[]) =>
@@ -477,7 +663,20 @@ export class HostMemory {
    * Before a turn: awaits the Brain only for a scope this host has never read; a held scope is served from the cache
    * and refreshed in the background. A failed first read leaves the scope empty for this turn and is retried next turn.
    */
-  async warm(session: SessionRecord | undefined, log?: (line: string) => void, task?: string): Promise<void> {
+  async warm(session: SessionRecord | undefined, log?: (line: string) => void, task?: string): Promise<PreparedMemory> {
+    await this.warmReads(session, log, task);
+    // The reads above can wait on the Brain, a planner and a judge: the sign-in is confirmed once more as the last step, and the block that goes to
+    // the prompt is built right after it, in the same synchronous step, and handed to the caller that is preparing its own turn. It is not stored
+    // anywhere another renderer could reach.
+    const personal = session ? this.storesOf(session).find((store) => store.home === "personal") : undefined;
+    if (!session || !personal || !this.options.signedIn) return { memories: this.render(session, true) };
+    if (await this.confirmed(personal)) return { memories: this.render(session, true) };
+    this.dropPersonal(personal);
+    log?.("memory: the sign-in changed before the prompt was handed over; no personal memories are shown");
+    return { memories: this.render(session, false) };
+  }
+
+  private async warmReads(session: SessionRecord | undefined, log?: (line: string) => void, task?: string): Promise<void> {
     let scopes: ReturnType<HostMemory["scopesOf"]>;
     try {
       scopes = this.scopesOf(session);
@@ -485,13 +684,28 @@ export class HostMemory {
       log?.(`memory: ${error instanceof Error ? error.message : String(error)}`);
       return;
     }
+    // A personal home whose sign-in is no longer this host's person holds nothing and is not asked (neither for its start answer nor its rows).
+    const personal = session ? this.storesOf(session).find((store) => store.home === "personal") : undefined;
+    let viewerConfirmed = true;
+    if (personal && this.options.signedIn && !(await this.confirmed(personal))) {
+      viewerConfirmed = false;
+      this.dropPersonal(personal);
+      log?.("memory: the signed-in person is not this host's person; no personal memories are read or shown");
+    } else {
+      await this.fetchStart(session, log);
+    }
+    if (session && this.starts.has(session.id)) return;
     if (this.mode() === "relevant") {
-      if (session && scopes.length > 0) await this.chooseRelevant(session, task, log);
+      // A selection serves only the viewer it was made for: another confirmed viewer (or one after an unconfirmed spell) starts from nothing, so
+      // nothing chosen for the previous viewer is rendered even when no new choice can be made this turn.
+      const viewer = viewerConfirmed ? this.viewerOf(personal) : UNCONFIRMED;
+      if (session && viewerConfirmed && this.relevant.has(session.id) && this.relevantViewer.get(session.id) !== viewer) this.relevant.delete(session.id);
+      if (session && scopes.length > 0) await this.chooseRelevant(session, task, log, viewer);
       return;
     }
     // Homes are read side by side: a slow Brain of one home does not hold up the other.
     await Promise.all(
-      this.storesOf(session).map(async (store) => {
+      this.promptStoresOf(session).map(async (store) => {
         for (const { key: scope } of scopes.filter((entry) => entry.store === store)) {
           if (this.readAt.has(this.cacheKey(store, scope))) {
             this.refresh(store, scope, log);
@@ -507,12 +721,45 @@ export class HostMemory {
     );
   }
 
+  /** `memoryStart`: the session's start answer, asked once and held; unavailable or unusable leaves the session on its own home. */
+  private async fetchStart(session: SessionRecord | undefined, log?: (line: string) => void): Promise<void> {
+    const target = this.startRouteOf(session);
+    if (!target || !session || this.starts.has(session.id)) return;
+    if (Date.now() - (this.startFailedAt.get(session.id) ?? 0) < START_RETRY_MS) return;
+    try {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const answer = await Promise.race([
+        target.route.start!({ workspace: target.workspace }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("memory_start timed out")), START_TIMEOUT_MS);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      // The whole start answer (the person's page and rules, and the workspace's rules read with that person's rights) is shown only when the answer itself
+      // names the person it was read for (`caller`: the Brain's verified credential on this response, not a host probe, a configured address or a returned
+      // scope) and that person is this host's person, confirmed now and again after the wait. Anything else holds nothing (no part of it is kept) and is
+      // asked again after a minute, not on every turn.
+      const own = this.storesOf(session).find((store) => store.home === "personal");
+      const named = typeof (answer as { caller?: unknown } | null)?.caller === "string" ? (answer as { caller: string }).caller.trim().toLowerCase() : "";
+      if (!own || named === "" || named !== this.personOf(own)) throw new Error("the start answer does not name the signed-in person; it was dropped");
+      if (this.options.signedIn && !(await this.confirmed(own))) {
+        this.dropPersonal(own);
+        throw new Error("the signed-in person changed while the start answer was read; it was dropped");
+      }
+      const entries = startPromptEntries(answer);
+      if (!entries) throw new Error("memory_start answered something that is not a start answer");
+      this.starts.set(session.id, entries);
+    } catch (error) {
+      this.startFailedAt.set(session.id, Date.now());
+      log?.(`memory: no start answer for session ${session.id}; the block holds the person's own home only: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   /**
    * `relevant` mode, a session's first turn with a task: each home's Brain search with the task, homes interleaved by
    * rank, then the judgement keeps the memories that shape it. Later turns reuse the choice (`recall` serves mid-task
    * lookups). When every home fails, nothing is held and the next turn tries again.
    */
-  private async chooseRelevant(session: SessionRecord, task: string | undefined, log?: (line: string) => void): Promise<void> {
+  private async chooseRelevant(session: SessionRecord, task: string | undefined, log?: (line: string) => void, viewer?: string): Promise<void> {
     if (this.relevant.has(session.id)) return;
     const text = task?.trim();
     if (!text) return;
@@ -532,13 +779,13 @@ export class HostMemory {
         return;
       }
     }
-    const stores = this.storesOf(session);
+    const stores = this.promptStoresOf(session);
     const perQuery = this.options.relevantCandidates ?? 12;
     // One store's hits: its queries' lists interleaved by rank.
     const results = await Promise.allSettled(
       stores.map(async (store) => {
         const scopes = store.scopes.map(scopeString);
-        const lists = await Promise.all(queries.map((query) => store.route.search({ query, scopes, limit: perQuery })));
+        const lists = await this.bound(store, () => Promise.all(queries.map((query) => store.route.search({ query, scopes, limit: perQuery }))), (found) => found.flat());
         const merged: BrainMemory[] = [];
         for (let rank = 0; rank < Math.max(0, ...lists.map((list) => list.length)); rank++) {
           for (const list of lists) if (list[rank]) merged.push(list[rank]!);
@@ -574,6 +821,7 @@ export class HostMemory {
       how = `search rank only (${error instanceof Error ? error.message : String(error)})`;
     }
     this.relevant.set(session.id, chosen);
+    this.relevantViewer.set(session.id, viewer);
     log?.(`memory: ${chosen.length} of ${candidates.length} memories loaded by relevance (${how}; ${summary ? `task ${JSON.stringify(summary)}; ` : ""}queries ${JSON.stringify(queries)}) for session ${session.id}${chosen.length ? `: ${chosen.map((record) => `${record.id} [${record.home ?? record.scope}]`).join(", ")}` : ""}`);
   }
 
@@ -587,6 +835,13 @@ export class HostMemory {
    * within a home), then the newest others of every home.
    */
   promptContext(session: SessionRecord | undefined): SessionPromptContext["memories"] | undefined {
+    // Any render that is not a turn's own prepared handoff (a preview, an inspector, a bridge) cannot confirm the viewer: with a sign-in probe it shows
+    // nothing of the person's home and nothing of the start answer (its team rules were read with that person's rights). It changes no stored state.
+    const personalStore = session ? this.storesOf(session).find((store) => store.home === "personal") : undefined;
+    return this.render(session, !personalStore || !this.options.signedIn);
+  }
+
+  private render(session: SessionRecord | undefined, withPersonal: boolean): SessionPromptContext["memories"] | undefined {
     let scopes: ReturnType<HostMemory["scopesOf"]>;
     try {
       scopes = this.scopesOf(session);
@@ -594,8 +849,13 @@ export class HostMemory {
       return undefined;
     }
     if (scopes.length === 0) return undefined;
+    if (session && this.starts.has(session.id)) {
+      if (!withPersonal) return undefined;
+      const held = this.starts.get(session.id)!;
+      return held.length ? { entries: held } : undefined;
+    }
     if (this.mode() === "relevant") {
-      const chosen = (session ? this.relevant.get(session.id) ?? [] : []).filter((record) => !this.forgotten.has(record.id));
+      const chosen = (session ? this.relevant.get(session.id) ?? [] : []).filter((record) => !this.forgotten.has(record.id) && (withPersonal || record.home !== "personal"));
       if (chosen.length === 0) return undefined;
       return {
         entries: chosen.map((record): PromptMemoryEntry => ({ fact: `${record.content} (memory ${record.id})`, category: record.category, createdAt: record.createdAt, source: "brain" })),
@@ -605,7 +865,7 @@ export class HostMemory {
     const newest = (a: BrainMemory, b: BrainMemory) => b.createdAt.localeCompare(a.createdAt);
     const heldOf = (store: MemoryStore) =>
       scopes.filter((entry) => entry.store === store).map(({ key }) => this.cache.get(this.cacheKey(store, key)) ?? { alwaysOn: [], recent: [] });
-    const stores = this.storesOf(session);
+    const stores = this.promptStoresOf(session).filter((store) => withPersonal || store.home !== "personal");
     const alwaysOn = stores.flatMap((store) => heldOf(store).flatMap((entry) => entry.alwaysOn).sort(newest)).slice(0, this.options.alwaysOnLimit ?? 50);
     const recent = stores
       .flatMap((store) => heldOf(store).flatMap((entry) => entry.recent))
@@ -656,10 +916,19 @@ export class HostMemory {
   }
 
   /** Runs a write by id on each candidate store until one has the memory; the first error is thrown when none does. */
+  /** A write or delete in a personal home needs the signed-in person to be that home's person, confirmed now: otherwise nothing is sent and the caches of the identity are dropped. */
+  private async requireViewer(store: MemoryStore): Promise<void> {
+    if (store.home !== "personal" || !this.options.signedIn) return;
+    if (await this.confirmed(store)) return;
+    this.dropPersonal(store);
+    throw Object.assign(new Error("personal memories not changed: the signed-in person is not this host's person"), { code: "identity-uncertain" });
+  }
+
   private async byId<T>(session: SessionRecord | undefined, id: string, run: (store: MemoryStore, scopes: string[]) => Promise<T>): Promise<{ store: MemoryStore; value: T }> {
     let first: unknown;
     for (const store of this.storesFor(session, id)) {
       try {
+        await this.requireViewer(store);
         return { store, value: await run(store, store.scopes.map(scopeString)) };
       } catch (error) {
         first ??= error;
@@ -697,6 +966,7 @@ export class HostMemory {
       // Within a store: a preference goes to the narrowest scope (the person), anything else to the broadest.
       scope = category === "preference" ? store.scopes.at(-1) : store.scopes[0];
     }
+    await this.requireViewer(store);
     const record = await store.route.create({
       content: fact,
       category,
@@ -726,8 +996,9 @@ export class HostMemory {
     const results = await Promise.allSettled(
       stores.map(async (store) => {
         const scopes = store.scopes.map(scopeString);
-        if (query) return this.tagged(store, this.ofSession(stores, await store.route.search({ query, scopes, limit, ...(category ? { category } : {}) })));
-        const lists = await Promise.all(scopes.map((scope) => store.route.list({ scope, since: input.since, limit })));
+        // Every personal read is authorized first: the sign-in is confirmed before it and after it, and an answer with another person's memory is discarded whole.
+        if (query) return this.tagged(store, this.ofSession(stores, await this.bound(store, () => store.route.search({ query, scopes, limit, ...(category ? { category } : {}) }), (found) => found)));
+        const lists = await this.bound(store, () => Promise.all(scopes.map((scope) => store.route.list({ scope, since: input.since, limit }))), (found) => found.flat());
         return this.tagged(store, this.ofSession(stores, lists.flat()));
       }),
     );
@@ -788,6 +1059,7 @@ export class HostMemory {
     let first: unknown;
     for (const store of this.storesFor(session, id)) {
       try {
+        await this.requireViewer(store);
         const removed = await store.route.delete({ id, scopes: store.scopes.map(scopeString) });
         if (removed) {
           this.drop(store.route, id);
@@ -1022,4 +1294,20 @@ export function createMemoryToolsProvider(memory: HostMemory): CapabilityProvide
       }
     },
   } as unknown as CapabilityProvider;
+}
+
+/**
+ * The live identity probe the host gives the kit's default personal home when the host gave none. The default home needs an identity of its
+ * own, never the configured address alone: only a host principal that cannot change under the host (delegated / service-key: the Brain answers
+ * as that `callerEmail`) confirms its person; a desktop sign-in can change, so without the host's own `memory.signedIn` the person cannot be
+ * confirmed and the default personal home's memories are omitted (the workspace home is unaffected). Undefined when the host's own store or
+ * probe is in use, or the kit has no memory part.
+ */
+export function defaultSignedInOf(
+  brain: { callerMode?: string; callerEmail?: string } | undefined,
+  input: { kitMemory: boolean; ownStore: boolean; ownProbe: boolean },
+): (() => Promise<string | undefined>) | undefined {
+  if (!input.kitMemory || input.ownStore || input.ownProbe) return undefined;
+  const fixed = brain?.callerMode === "delegated" || brain?.callerMode === "service-key" ? brain.callerEmail?.trim().toLowerCase() || undefined : undefined;
+  return async () => fixed;
 }
