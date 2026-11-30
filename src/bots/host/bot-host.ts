@@ -1,0 +1,526 @@
+import fs from "node:fs";
+import path from "node:path";
+
+import type { QueryFn } from "../../agent-port.js";
+import type { JobHandler, JobRequest } from "../../automations.js";
+import { readExtensionAgents } from "../../agent-entries.js";
+import { FilePersonRoute } from "../../decisions.js";
+import { createMarshalHost, type MarshalHost, type MarshalHostOptions } from "../../host.js";
+import { readPackageManifest } from "../../onboarding.js";
+import type { SessionRecord } from "../../session-store.js";
+import {
+  BotRoute,
+  botMemoryStores,
+  buildReportCard,
+  evaluateBudget,
+  FileLedgerStore,
+  FileRunStateStore,
+  ledgerMonth,
+  monthToDate,
+  parseKpiMeasurement,
+  readExtensionBots,
+} from "../core/index.js";
+import type { BotEntry, BudgetRow, ControlRow, CostRow, KpiRow, LedgerRow, LedgerStore, MonthToDate, ReportCard, RunStateStore } from "../types.js";
+import type { BotsConfig } from "./config.js";
+import { createBotsProvider, type BotsApi } from "./capabilities.js";
+import { claudeLaunchOptions } from "./claude-launch.js";
+import { botBroker, botCanUseTool, prepareBotEnvironment, type BotSessionInfo } from "./guards.js";
+import { botPromptLayer } from "./prompt-layer.js";
+import { BOT_JOBS, reconcileBots, setBotEnabled, type LoadedBot, type ReconcileResult } from "./reconcile.js";
+
+/** One bot as this host runs it. */
+export interface HostedBot extends LoadedBot {
+  capabilities: ReadonlySet<string>;
+  /** Time limit of each of the bot's agents, minutes. */
+  timeouts: ReadonlyMap<string, number | undefined>;
+  outDir: string;
+  stateDir: string;
+}
+
+export interface BotHostOptions {
+  config: BotsConfig;
+  log?: (line: string) => void;
+  /** Test hooks: every turn on this instead of Claude; a fake clock; no Brain kit. */
+  query?: QueryFn;
+  now?: () => Date;
+  kit?: false;
+  /** Default: the config's `overrides.scheduler`, else true. */
+  startScheduler?: boolean;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface BotHost {
+  readonly host: MarshalHost;
+  readonly bots: ReadonlyMap<string, HostedBot>;
+  readonly ledger: LedgerStore;
+  readonly runState: RunStateStore;
+  readonly api: BotsApi;
+  readonly removedEnv: readonly string[];
+  reconcile(): Promise<ReconcileResult>;
+  dispose(): Promise<void>;
+}
+
+const HOUR_MS = 3_600_000;
+const LIVENESS_MS = 60_000;
+
+/** The previous month's first instant: month-to-date reads that month too (a session crossing the boundary). */
+function previousMonthStart(now: Date): string {
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1)).toISOString();
+}
+
+function loadBots(config: BotsConfig, log: (line: string) => void): Map<string, HostedBot> {
+  const bots = new Map<string, HostedBot>();
+  for (const packageRoot of config.packages) {
+    const declared = readExtensionBots(packageRoot);
+    const manifest = readPackageManifest(packageRoot);
+    const agents = readExtensionAgents(packageRoot);
+    for (const entry of declared.bots) {
+      if (bots.has(entry.id)) throw new Error(`Bot id "${entry.id}" is declared by ${bots.get(entry.id)!.identity} and ${declared.identity}; bot ids are unique per host.`);
+      const timeouts = new Map(agents.agents.filter((agent) => entry.agents.includes(agent.id)).map((agent) => [agent.id, agent.profile.limits?.timeoutMinutes]));
+      bots.set(entry.id, {
+        entry,
+        identity: declared.identity,
+        version: declared.version,
+        packageRoot: declared.packageRoot,
+        capabilities: new Set(manifest.capabilities),
+        timeouts,
+        outDir: path.join(config.outRoot, entry.id),
+        stateDir: path.join(config.stateRoot, "bots", entry.id, "state"),
+      });
+      log(`bot ${entry.id} (${declared.identity}@${declared.version}): ${entry.agents.length} agents, ${entry.routines.length} routines, ${entry.kpis?.length ?? 0} KPIs`);
+    }
+  }
+  return bots;
+}
+
+/**
+ * The bot host (DESIGN §12): a Marshal SDK host that runs the bots of the listed packages on HostAutomations, with the
+ * read-only guards of §10, the ledger and budget of §5-§6, the pause switch of §7, KPI jobs and the report card of §8,
+ * and Claude on the token file of §12.
+ */
+export async function createBotHost(options: BotHostOptions): Promise<BotHost> {
+  const { config } = options;
+  const log = options.log ?? (() => undefined);
+  const now = options.now ?? (() => new Date());
+  const removedEnv = prepareBotEnvironment(options.env ?? process.env);
+  if (removedEnv.length) log(`removed ${removedEnv.join(", ")} from the environment: bots run on the subscription token only`);
+  for (const [key, value] of Object.entries(config.overrides ?? {})) log(`WARNING test override ${key} applied: ${JSON.stringify(value)}`);
+
+  const bots = loadBots(config, log);
+  for (const directory of [config.stateRoot, config.outRoot]) fs.mkdirSync(directory, { recursive: true });
+  fs.mkdirSync(config.claude.configDir, { recursive: true, mode: 0o700 });
+  for (const bot of bots.values()) fs.mkdirSync(bot.outDir, { recursive: true });
+
+  const ledger = new FileLedgerStore(config.stateRoot);
+  const runState = new FileRunStateStore(config.stateRoot);
+  const hostId = `bots:${config.workspace.name}`;
+  const indexFile = path.join(config.stateRoot, "bot-host", "reconcile.json");
+
+  // Paused state and month-to-date, rebuilt from the ledger at start (DESIGN §6, §7).
+  const paused = new Map<string, boolean>();
+  for (const row of (await ledger.query({ kinds: ["control"] })) as ControlRow[]) paused.set(row.bot, row.action === "pause");
+  const spend = new Map<string, MonthToDate>();
+  const budgetOf = (bot: HostedBot) => config.overrides?.budgetUsd?.[bot.entry.id] ?? bot.entry.budget?.monthlyUsd;
+
+  let host: MarshalHost | undefined;
+  const sessionOf = (id: string | undefined): SessionRecord | undefined => (id && host ? host.sessions.get(id) : undefined);
+  const botNameOf = (session: SessionRecord | undefined): string | undefined => {
+    const name = session?.labels?.bot;
+    return name && bots.has(name) ? name : undefined;
+  };
+  const infoOf = (session: SessionRecord | undefined): BotSessionInfo | undefined => {
+    const name = botNameOf(session);
+    if (!name) return undefined;
+    const bot = bots.get(name)!;
+    return { bot: name, ownCapabilities: bot.capabilities, readRoots: [config.workspace.root, bot.outDir] };
+  };
+  const botOfSessionId = (id: string | undefined) => infoOf(sessionOf(id));
+
+  /** Host-originated desk entries go to the bot's own route. */
+  const gap = async (bot: string, text: string) => {
+    if (!host) return undefined;
+    try {
+      return await host.decisions.record({ kind: "gap", text, to: [`bot:${bot}`] });
+    } catch (error) {
+      log(`desk gap for ${bot} failed: ${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    }
+  };
+  const lastTokenGap = new Map<string, number>();
+  const tokenGap = (bot: string, reason: string) => {
+    const at = now().getTime();
+    if (at - (lastTokenGap.get(bot) ?? 0) < HOUR_MS) return;
+    lastTokenGap.set(bot, at);
+    void gap(bot, `Claude token missing or expired; ${bots.get(bot)?.entry.identity?.displayName ?? bot} runs fail until it is refreshed. ${reason}`);
+  };
+
+  const ledgerRows = async (bot: string, since: string) => ledger.query({ label: { key: "bot", value: bot }, since });
+  const refreshSpend = async (bot: HostedBot): Promise<MonthToDate> => {
+    const at = now();
+    const rows = await ledgerRows(bot.entry.id, previousMonthStart(at));
+    const mtd = monthToDate(rows, bot.entry.id, ledgerMonth(at.toISOString()));
+    spend.set(bot.entry.id, mtd);
+    return mtd;
+  };
+  const accountableOf = async (bot: HostedBot) => {
+    const kpi = bot.entry.kpis?.find((each) => each.role === "accountable");
+    if (!kpi) return undefined;
+    const rows = (await ledger.query({ kinds: ["kpi"], label: { key: "bot", value: bot.entry.id }, since: previousMonthStart(now()) })) as KpiRow[];
+    const last = rows.filter((row) => row.kpi === kpi.id).at(-1);
+    return { kpi: kpi.id, value: last?.value ?? null, ...(kpi.target !== undefined ? { target: kpi.target } : {}), ...(last ? { asOf: last.asOf } : {}) };
+  };
+
+  /** DESIGN §6: report the highest newly crossed threshold; the desk entry first, then the row (at-least-once). */
+  const checkBudget = async (bot: HostedBot) => {
+    const budgetUsd = budgetOf(bot);
+    const mtd = await refreshSpend(bot);
+    if (!budgetUsd) return;
+    const reported = (await ledger.query({ kinds: ["budget"], label: { key: "bot", value: bot.entry.id }, since: previousMonthStart(now()) })) as BudgetRow[];
+    const notice = evaluateBudget({ bot: bot.entry, budgetUsd, mtd, reported });
+    if (!notice) return;
+    const entry = await gap(bot.entry.id, notice.text);
+    if (!entry) return;
+    await ledger.append([{ ...notice.row, at: now().toISOString(), host: hostId, deskEntryId: entry.id } as BudgetRow]);
+    log(`bot ${bot.entry.id}: budget notice at ${notice.threshold} (${entry.id})`);
+  };
+
+  const rootOf = (session: SessionRecord): string => {
+    let current = session;
+    for (let depth = 0; current.parentId && depth < 32; depth += 1) {
+      const parent = sessionOf(current.parentId);
+      if (!parent) break;
+      current = parent;
+    }
+    return current.id;
+  };
+
+  /** DESIGN §5.3: a cost row per bot session on each idle or failure (cumulative usage, the backend's own cost). */
+  const onSessionEvent = (type: "session.idle" | "session.failed", payload: Record<string, unknown>) => {
+    const session = sessionOf(typeof payload.sessionId === "string" ? payload.sessionId : undefined);
+    const name = botNameOf(session);
+    if (!session || !name) return;
+    const bot = bots.get(name)!;
+    const usage = session.usage as SessionRecord["usage"] & { costUnknownTurns?: number };
+    const row: CostRow = {
+      v: 1,
+      kind: "cost",
+      id: session.id,
+      at: now().toISOString(),
+      host: hostId,
+      ...(session.labels.automation ? { automationId: session.labels.automation } : {}),
+      labels: { ...session.labels },
+      sessionId: session.id,
+      rootSessionId: rootOf(session),
+      model: session.model ?? "unknown",
+      costUsd: usage.costUsd,
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      cacheReadTokens: usage.cacheReadTokens,
+      cacheWriteTokens: usage.cacheWriteTokens,
+      costUnknownTurns: usage.costUnknownTurns ?? 0,
+    };
+    // A login failure is told by structure (Fable r2 M7): an API error that used no tokens.
+    const tokens = usage.inputTokens + usage.outputTokens + usage.cacheReadTokens + usage.cacheWriteTokens;
+    if (payload.outcome === "error" && (payload.apiErrorStatus === 401 || (payload.terminalReason === "api_error" && tokens === 0))) {
+      tokenGap(name, `The last run ended with an API error before any tokens (${String(payload.terminalReason ?? payload.apiErrorStatus)}).`);
+    }
+    void ledger
+      .append([row])
+      .then(() => checkBudget(bot))
+      .catch((error: unknown) => log(`bot ${name}: ledger or budget: ${error instanceof Error ? error.message : String(error)}`));
+  };
+
+  const findKpi = (request: JobRequest) => {
+    const input = request.automation.job?.input ?? {};
+    const bot = bots.get(String(input.bot ?? ""));
+    if (!bot) throw new Error(`No bot ${String(input.bot)} on this host.`);
+    return { bot, kpiId: typeof input.kpi === "string" ? input.kpi : undefined };
+  };
+
+  const jobs: Record<string, JobHandler> = {
+    /** DESIGN §8: call the KPI's capability, validate the measurement, write a kpi row; no model computes a KPI. */
+    [BOT_JOBS.kpi]: async (request) => {
+      const { bot, kpiId } = findKpi(request);
+      const kpi = bot.entry.kpis?.find((each) => each.id === kpiId);
+      if (!kpi) throw new Error(`Bot ${bot.entry.id} has no KPI ${String(kpiId)}.`);
+      const asOf = request.at.toISOString();
+      let measured: { value: number | null; sampleSize: number; error?: string };
+      let failure: string | undefined;
+      try {
+        const output = await host!.invoke(kpi.measure.capability, { ...(kpi.measure.input ?? {}), bot: bot.entry.id, kpi: kpi.id, window: kpi.window, asOf });
+        const parsed = parseKpiMeasurement(output);
+        measured = { value: parsed.value, sampleSize: parsed.sampleSize, ...(parsed.error ? { error: parsed.error } : {}) };
+      } catch (error) {
+        failure = error instanceof Error ? error.message : String(error);
+        measured = { value: null, sampleSize: 0, error: failure.slice(0, 500) };
+      }
+      const labels = { ...(request.automation.labels ?? {}) };
+      const previous = ((await ledger.query({ kinds: ["kpi"], label: { key: "bot", value: bot.entry.id }, since: previousMonthStart(request.at) })) as KpiRow[])
+        .filter((row) => row.kpi === kpi.id)
+        .at(-1);
+      await ledger.append([
+        { v: 1, kind: "kpi", id: `${bot.entry.id}:${kpi.id}:${asOf}`, at: now().toISOString(), host: hostId, automationId: request.automation.id, labels, bot: bot.entry.id, kpi: kpi.id, window: kpi.window, asOf, ...measured } as KpiRow,
+      ]);
+      if (measured.value === null && previous?.value === null) await gap(bot.entry.id, `KPI ${kpi.id} failed twice in a row: ${String(measured.error ?? "no value")}`);
+      if (failure) throw new Error(`KPI ${kpi.id}: ${failure}`);
+    },
+    [BOT_JOBS.reportCard]: async (request) => {
+      const { bot } = findKpi(request);
+      const card = await reportCardOf(bot, 14);
+      fs.writeFileSync(path.join(bot.outDir, "report-card.md"), card.markdown);
+      fs.writeFileSync(path.join(bot.outDir, "report-card.json"), JSON.stringify(card.data, null, 1));
+    },
+    [BOT_JOBS.budgetDaily]: async (request) => checkBudget(findKpi(request).bot),
+  };
+
+  const reportCardOf = async (bot: HostedBot, days: number): Promise<ReportCard> => {
+    const at = now();
+    const since = new Date(Math.min(Date.parse(previousMonthStart(at)), at.getTime() - (days + 1) * 86_400_000)).toISOString();
+    const budgetUsd = budgetOf(bot);
+    return buildReportCard({ bot: bot.entry, rows: await ledgerRows(bot.entry.id, since), now: at, days, ...(budgetUsd ? { budgetUsd } : {}) });
+  };
+
+  const requireBot = (name: string): HostedBot => {
+    const bot = bots.get(name);
+    if (!bot) throw new Error(`No bot ${name || "(none)"} on this host.`);
+    return bot;
+  };
+
+  const setPaused = async (name: string, value: boolean, by: string) => {
+    const bot = requireBot(name);
+    await ledger.append([{ v: 1, kind: "control", id: `${name}:${now().toISOString()}`, at: now().toISOString(), host: hostId, labels: { bot: name }, bot: name, action: value ? "pause" : "resume", by } as ControlRow]);
+    paused.set(name, value);
+    const changed = await setBotEnabled(host!.automations, bot.entry.id, !value);
+    log(`bot ${name} ${value ? "paused" : "resumed"} by ${by} (${changed} automations)`);
+    return { bot: name, paused: value };
+  };
+
+  const api: BotsApi = {
+    botOfSession: (id) => botNameOf(sessionOf(id)),
+    list: async () =>
+      Promise.all(
+        [...bots.values()].map(async (bot) => {
+          const mtd = await refreshSpend(bot);
+          const budgetUsd = budgetOf(bot);
+          const accountable = await accountableOf(bot);
+          const automations = host!.automations
+            .list()
+            .filter((automation) => automation.labels?.bot === bot.entry.id)
+            .map((automation) => ({ id: automation.id, source: automation.labels?.botSource, enabled: automation.enabled, trigger: automation.trigger.type }));
+          return {
+            id: bot.entry.id,
+            title: bot.entry.title,
+            owner: bot.entry.owner,
+            extension: bot.identity,
+            version: bot.version,
+            valid: true,
+            paused: paused.get(bot.entry.id) === true,
+            agents: bot.entry.agents,
+            routines: bot.entry.routines,
+            kpis: (bot.entry.kpis ?? []).map((kpi) => kpi.id),
+            monthToDateUsd: mtd.spentUsd,
+            costUnknownTurns: mtd.costUnknownTurns,
+            ...(budgetUsd ? { budgetUsd } : {}),
+            ...(accountable ? { accountableKpi: accountable } : {}),
+            automations,
+          };
+        }),
+      ),
+    self: async (name) => {
+      const bot = requireBot(name);
+      const mtd = await refreshSpend(bot);
+      const budgetUsd = budgetOf(bot);
+      const accountable = await accountableOf(bot);
+      return { bot: name, monthToDateUsd: mtd.spentUsd, costUnknownTurns: mtd.costUnknownTurns, ...(budgetUsd ? { budgetUsd } : {}), ...(accountable ? { accountableKpi: accountable } : {}) };
+    },
+    history: async (name, query) => {
+      requireBot(name);
+      const rows = await ledger.query({ label: { key: "bot", value: name }, ...(query.kinds ? { kinds: query.kinds } : {}), ...(query.since ? { since: query.since } : {}), ...(query.until ? { until: query.until } : {}) });
+      return rows.slice(-query.limit);
+    },
+    reportCard: async (name, days) => reportCardOf(requireBot(name), days),
+    pause: (name, by) => setPaused(name, true, by),
+    resume: (name, by) => setPaused(name, false, by),
+    runNow: async (name, routine) => {
+      requireBot(name);
+      if (paused.get(name)) throw new Error(`Bot ${name} is paused; resume it first.`);
+      const automation = host!.automations
+        .list()
+        .filter((each) => each.labels?.bot === name && each.labels?.botSource === `routine:${routine}`)
+        .sort((left, right) => Number(left.labels?.botTrigger ?? 0) - Number(right.labels?.botTrigger ?? 0))[0];
+      if (!automation) throw new Error(`Bot ${name} has no routine ${routine}.`);
+      return { sessionIds: [await host!.automations.runNow(automation.id)] };
+    },
+    state: {
+      get: (bot, key) => runState.get(bot, key),
+      put: (bot, key, value) => runState.put(bot, key, value),
+      delete: (bot, key) => runState.delete(bot, key),
+      list: (bot, prefix) => runState.list(bot, prefix),
+    },
+  };
+
+  const packages = new Map([...bots.values()].map((bot) => [bot.identity, bot.packageRoot]));
+  const timeoutMinutesOf = (session: SessionRecord) => {
+    const name = botNameOf(session);
+    const agent = session.labels?.agent;
+    return name && agent ? bots.get(name)!.timeouts.get(agent) : undefined;
+  };
+
+  const hostOptions: MarshalHostOptions = {
+    workspacePath: config.workspace.root,
+    workspaceName: config.workspace.name,
+    stateRoot: path.join(config.stateRoot, "host"),
+    runtimeRoot: path.join(config.stateRoot, "runtime"),
+    worktreeRoot: path.join(config.stateRoot, "worktrees"),
+    host: { id: hostId, kind: "bot-host" },
+    labels: {},
+    extensions: config.packages.map((packageRoot) => {
+      const bot = [...bots.values()].find((each) => each.packageRoot === fs.realpathSync(packageRoot));
+      return {
+        packageRoot,
+        configuration: bot
+          ? {
+              bot: bot.entry.id,
+              stateDir: bot.stateDir,
+              outDir: bot.outDir,
+              workspaceRoot: config.workspace.root,
+              ...(process.env.CLOUDSDK_CONFIG ? { cloudsdkConfig: process.env.CLOUDSDK_CONFIG } : {}),
+              ...(config.overrides?.fixtures?.[bot.entry.id] ? { fixtures: config.overrides.fixtures[bot.entry.id] } : {}),
+            }
+          : undefined,
+      };
+    }),
+    ...(options.kit === false
+      ? {}
+      : {
+          kit: {
+            parts: ["brain", "memory"],
+            brain: {
+              ...(config.brain?.credentialsFile ? { credentialsFile: config.brain.credentialsFile } : {}),
+              ...(config.brain?.packageRoot ? { packageRoot: config.brain.packageRoot } : {}),
+            },
+          },
+          memory: {
+            store: botMemoryStores((capability, input) => host!.invoke(capability, input), { workspace: config.workspace.name, botOf: botNameOf }),
+          },
+        }),
+    browser: false,
+    repoRules: false,
+    ...(options.query ? { query: options.query } : { provider: { id: "claude", engine: "agent-sdk" } }),
+    permissions: {
+      broker: botBroker(botOfSessionId, log),
+      canUseTool: botCanUseTool(botOfSessionId, config.workspace.root, log),
+    },
+    providerSources: [() => createBotsProvider(api)],
+    prompt: {
+      session: (session: SessionRecord) => {
+        const name = botNameOf(session);
+        if (!name) return undefined;
+        const bot = bots.get(name)!;
+        const budgetUsd = budgetOf(bot);
+        return botPromptLayer({
+          displayName: bot.entry.identity?.displayName ?? bot.entry.title,
+          owner: bot.entry.owner,
+          monthToDateUsd: spend.get(name)?.spentUsd ?? 0,
+          ...(budgetUsd ? { budgetUsd } : {}),
+        });
+      },
+    } as MarshalHostOptions["prompt"],
+    launchOptionsFor: claudeLaunchOptions({
+      tokenFile: config.claude.tokenFile,
+      configDir: config.claude.configDir,
+      timeoutMinutesOf,
+      botOf: infoOf,
+      cwd: config.workspace.root,
+      now,
+      log,
+      onTokenProblem: (reason, session) => {
+        const name = botNameOf(session);
+        log(`claude token: ${reason}`);
+        if (name) tokenGap(name, reason);
+      },
+    }),
+    automations: {
+      jobs,
+      extensions: { resolve: (identity: string) => (packages.has(identity) ? { packageRoot: packages.get(identity)! } : undefined) },
+      ledger,
+      outcomeAware: true,
+      timezone: "UTC",
+      ...(options.now ? { now: options.now } : {}),
+      start: options.startScheduler ?? config.overrides?.scheduler ?? true,
+      inputFor: async ({ automation }) => {
+        const name = automation.labels?.bot;
+        const bot = name ? bots.get(name) : undefined;
+        if (!bot) return undefined;
+        const mtd = spend.get(bot.entry.id) ?? (await refreshSpend(bot));
+        const budgetUsd = budgetOf(bot);
+        const accountable = await accountableOf(bot);
+        return {
+          bot: {
+            monthToDateUsd: Math.round(mtd.spentUsd * 100) / 100,
+            ...(budgetUsd ? { budgetUsd } : {}),
+            costUnknownTurns: mtd.costUnknownTurns,
+            ...(accountable ? { accountableKpi: { value: accountable.value, target: accountable.target ?? null, asOf: accountable.asOf ?? null } } : {}),
+          },
+        };
+      },
+    } as MarshalHostOptions["automations"],
+    onSessionEvent,
+    log,
+  };
+  if (config.link) {
+    hostOptions.link = {
+      token: fs.readFileSync(config.link.tokenFile, "utf8").trim(),
+      ...(config.link.bind ? { bind: config.link.bind } : {}),
+      ...(config.link.port !== undefined ? { port: config.link.port } : {}),
+      files: { output: config.outRoot },
+    };
+  }
+
+  host = await createMarshalHost(hostOptions);
+  const created = host;
+  // Routes are added once the host exists (Fable r2 m2): one per bot, each over a file desk in its output folder.
+  for (const bot of bots.values()) {
+    await created.decisions.addRoute(
+      new BotRoute(bot.entry.id, new FilePersonRoute(path.join(bot.outDir, "desk"), { id: `bot:${bot.entry.id}:file` }), (id) => botNameOf(sessionOf(id))),
+    );
+  }
+  for (const bot of bots.values()) await refreshSpend(bot);
+  const reconcile = async () => {
+    const result = await reconcileBots(created.automations, [...bots.values()], (name) => paused.get(name) === true, indexFile);
+    log(`reconcile: ${result.created.length} created, ${result.updated.length} updated, ${result.deleted.length} deleted, ${result.kept.length} kept`);
+    return result;
+  };
+  await reconcile();
+
+  const writeLiveness = () => {
+    try {
+      fs.writeFileSync(
+        path.join(config.outRoot, "host.json"),
+        JSON.stringify({ pid: process.pid, runId: created.runId, startedAt, at: now().toISOString(), bots: [...bots.keys()].map((id) => ({ id, valid: true, paused: paused.get(id) === true })) }, null, 1),
+      );
+    } catch (error) {
+      log(`liveness: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+  const startedAt = now().toISOString();
+  writeLiveness();
+  const liveness = setInterval(writeLiveness, LIVENESS_MS);
+  liveness.unref();
+
+  return {
+    host: created,
+    bots,
+    ledger,
+    runState,
+    api,
+    removedEnv,
+    reconcile,
+    async dispose() {
+      clearInterval(liveness);
+      await created.dispose();
+    },
+  };
+}
+
+export type { BotEntry, LedgerRow };
