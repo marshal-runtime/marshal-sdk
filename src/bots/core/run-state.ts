@@ -7,7 +7,11 @@ import { RUN_STATE_KEY, RUN_STATE_MAX_KEYS, RUN_STATE_MAX_VALUE_BYTES, type RunS
 
 const invalid = (message: string) => Object.assign(new Error(message), { code: "invalid-request" });
 
-/** `<stateRoot>/bots/<bot>/state/<key>.json`; puts are atomic (write a temp file, then rename). */
+/**
+ * `<stateRoot>/bots/<bot>/state/<key>.json`, holding exactly `JSON.stringify(value)`; puts are atomic (write a temp file,
+ * then rename). That file format is the contract: a bot's extension may write `ext/` keys directly in the same form,
+ * and `get` reads them.
+ */
 export class FileRunStateStore implements RunStateStore {
   private readonly puts = new Map<string, Promise<void>>();
 
@@ -26,7 +30,11 @@ export class FileRunStateStore implements RunStateStore {
 
   private fileOf(bot: string, key: string): string {
     this.checkKey(key);
-    return path.join(this.base(bot), ...`${key}.json`.split("/"));
+    const base = path.resolve(this.base(bot));
+    const file = path.resolve(base, ...`${key}.json`.split("/"));
+    // Defence in depth behind checkKey: whatever the key, the file stays under the bot's own state directory.
+    if (!file.startsWith(`${base}${path.sep}`)) throw invalid(`"${key}" leaves the bot's state directory.`);
+    return file;
   }
 
   async get(bot: string, key: string): Promise<unknown | undefined> {

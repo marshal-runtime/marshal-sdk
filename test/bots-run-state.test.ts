@@ -52,7 +52,7 @@ test("a put leaves no temporary file, and parallel puts to different keys all la
 
 test("keys: grammar, depth and traversal are refused", async () => {
   const store = new FileRunStateStore(tmp());
-  for (const key of ["", "Upper", "-lead", "a b", "../x", "a/../b", "a//b", "a/", "a/./b", "x".repeat(129)]) {
+  for (const key of ["", "Upper", "-lead", "a b", "../x", "a/../b", "a//b", "a/", "a/./b", "x/../../../host/automations/automations", "x".repeat(129)]) {
     await assert.rejects(() => store.put("databot", key, 1), (error) => (error as { code?: string }).code === "invalid-request", `put ${key}`);
     await assert.rejects(() => store.get("databot", key), (error) => (error as { code?: string }).code === "invalid-request", `get ${key}`);
   }
