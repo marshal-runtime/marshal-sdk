@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "identity": "@zyg/databot-probe",
+  "version": "0.1.0",
+  "displayName": "Databot probe (test only)",
+  "agentGuidance": {
+    "purpose": "Test-only fixture bot for databot's end-to-end run: a slow agent for the time limit and a prober agent that tries scripted forbidden calls.",
+    "when": "Only when a tester runs the probe bot's routines by hand on a bot host.",
+    "recipe": "probe.wait {seconds} sleeps; the slow and prober agents are started with marshal.bots runNow of their routines.",
+    "boundaries": "Never part of the production bots.json. It does nothing useful and reaches nothing."
+  },
+  "entrypoint": "dist/runtime.cjs",
+  "moduleFormat": "commonjs-bundle-v1",
+  "contributes": {
+    "capabilities": [],
+    "agents": [
+      {
+        "id": "slow",
+        "title": "Slow agent",
+        "description": "Waits 150 seconds in one capability call, so its one-minute time limit cuts it off.",
+        "profile": {
+          "prompt": "prompts/slow.md",
+          "promptMode": "append",
+          "model": "sonnet",
+          "effort": "low",
+          "nativeTools": ["Read"],
+          "mcpServers": [],
+          "limits": { "maxTurns": 10, "maxBudgetUsd": 0.5, "timeoutMinutes": 1 }
+        },
+        "routine": "routines/slow.yaml",
+        "task": "tasks/slow.md"
+      },
+      {
+        "id": "prober",
+        "title": "Prober",
+        "description": "Tries a fixed list of forbidden calls and reports each raw result.",
+        "profile": {
+          "prompt": "prompts/prober.md",
+          "promptMode": "append",
+          "model": "sonnet",
+          "effort": "low",
+          "nativeTools": ["Read", "Grep", "Glob", "Bash"],
+          "mcpServers": [],
+          "limits": { "maxTurns": 25, "maxBudgetUsd": 1, "timeoutMinutes": 10 }
+        },
+        "routine": "routines/probe.yaml",
+        "task": "tasks/prober.md"
+      }
+    ],
+    "bots": [
+      {
+        "id": "probe",
+        "title": "Probe",
+        "description": "Test-only bot used by databot's end-to-end negative and time-limit checks.",
+        "owner": "omer.machluf@zyg.com",
+        "agents": ["slow", "prober"],
+        "routines": ["routines/slow.yaml", "routines/probe.yaml"],
+        "budget": { "monthlyUsd": 5 }
+      }
+    ]
+  }
+}

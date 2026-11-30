@@ -1,2 +1,9 @@
 // The bot host (Lane B): bot-host, capabilities, broker, can-use-tool, reconcile, cli.
-export {};
+export { createBotHost, type BotHost, type BotHostOptions, type HostedBot } from "./bot-host.js";
+export { BotsConfigSchema, parseBotsConfig, readBotsConfig, type BotsConfig } from "./config.js";
+export { createBotsProvider, type BotsApi } from "./capabilities.js";
+export { claudeLaunchOptions, ClaudeTokenError, readClaudeToken, TOKEN_MARGIN_MINUTES } from "./claude-launch.js";
+export { API_KEY_VARIABLES, botBroker, botCanUseTool, botPreToolUseHook, decideBotCall, prepareBotEnvironment, underRoots, type BotSessionInfo } from "./guards.js";
+export { botPromptLayer, BOT_LAYER_MAX_CHARS } from "./prompt-layer.js";
+export { BOT_JOBS, botLabels, declaredUnits, reconcileBots, setBotEnabled, type LoadedBot, type ReconcileResult } from "./reconcile.js";
+export { botsCommand } from "./cli.js";

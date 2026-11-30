@@ -1,0 +1,401 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+
+import type { QueryFn } from "../src/agent-port.js";
+import type { SessionRecord } from "../src/session-store.js";
+import { createBotHost, type BotHost } from "../src/bots/host/bot-host.js";
+import { claudeLaunchOptions, ClaudeTokenError } from "../src/bots/host/claude-launch.js";
+import { parseBotsConfig, type BotsConfig } from "../src/bots/host/config.js";
+import { stateKeyProblem } from "../src/bots/host/capabilities.js";
+import { botCanUseTool, botPreToolUseHook, decideBotCall, prepareBotEnvironment, type BotSessionInfo } from "../src/bots/host/guards.js";
+import { botPromptLayer, BOT_LAYER_MAX_CHARS } from "../src/bots/host/prompt-layer.js";
+import type { CostRow, KpiRow, RunRow } from "../src/bots/types.js";
+
+const OWNER = "owner@example.com";
+const START = Date.parse("2026-11-20T08:00:00.000Z");
+
+function clock() {
+  let now = START;
+  return { now: () => new Date(now), advance: (ms: number) => (now += ms) };
+}
+
+/** A package with one bot `fx`: agent a1 on routine r1 (hourly and manual), capabilities fx.ping and fx.kpi, one KPI. */
+function fixturePackage(root: string): string {
+  const dir = path.join(root, "fixture-bots");
+  fs.mkdirSync(path.join(dir, "prompts"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "routines"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "prompts", "a1.md"), "You are the fixture agent.\n");
+  fs.writeFileSync(
+    path.join(dir, "routines", "r1.yaml"),
+    ["title: Fixture routine", "triggers:", '  schedules: ["0 * * * *"]', "  timezone: UTC", "  manual: true", "body:", "  extension:", '    id: "@fixture/bots"', "    agent: a1", ""].join("\n"),
+  );
+  fs.writeFileSync(
+    path.join(dir, "runtime-extension.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      identity: "@fixture/bots",
+      version: "0.1.0",
+      displayName: "Fixture bots",
+      entrypoint: "runtime.cjs",
+      moduleFormat: "commonjs-bundle-v1",
+      contributes: {
+        capabilities: ["fx.ping", "fx.kpi"],
+        agents: [
+          {
+            id: "a1",
+            title: "A1",
+            description: "The fixture agent.",
+            profile: { prompt: "prompts/a1.md", promptMode: "append", mcpServers: [], nativeTools: ["Read"], limits: { timeoutMinutes: 5 } },
+            routine: "routines/r1.yaml",
+            outputs: [],
+          },
+        ],
+        bots: [
+          {
+            id: "fx",
+            title: "Fixture bot",
+            description: "A bot for tests.",
+            owner: OWNER,
+            agents: ["a1"],
+            routines: ["routines/r1.yaml"],
+            identity: { displayName: "Fixture" },
+            budget: { monthlyUsd: 1 },
+            kpis: [
+              { id: "k1", title: "K1", unit: "ratio", better: "up", target: 0.8, role: "accountable", primary: true, measure: { capability: "fx.kpi" }, schedule: "0 6 * * *", window: "7d" },
+            ],
+          },
+        ],
+      },
+    }),
+  );
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "@fixture/bots", version: "0.1.0", private: true, type: "commonjs", main: "runtime.cjs" }));
+  fs.writeFileSync(
+    path.join(dir, "runtime.cjs"),
+    `const OUT = { type: "object", additionalProperties: false, properties: { ok: { type: "boolean" }, value: { type: ["number", "null"] }, sampleSize: { type: "number" }, asOf: { type: "string" } } };
+const handlers = {
+  "fx.ping": async () => ({ ok: true }),
+  "fx.kpi": async (input) => ({ value: 0.5, sampleSize: 3, asOf: String(input.asOf || "") }),
+};
+module.exports = { activate() {
+  const descriptors = Object.keys(handlers).map((name) => ({ protocolVersion: "1.0.0", name, version: "0.1.0", title: name, description: name, inputSchema: { type: "object" }, outputSchema: OUT, permissions: [{ permission: name, risk: "low" }] }));
+  return { capabilityProviders: [{ id: "@fixture/bots", version: "0.1.0", list: () => descriptors, get: (name) => descriptors.find((d) => d.name === name), async invoke(name, input) { return { output: await handlers[name](input || {}) }; } }] };
+} };
+`,
+  );
+  return dir;
+}
+
+function setup() {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "marshal-sdk-bots-")));
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace);
+  const tokenFile = path.join(root, "token");
+  fs.writeFileSync(tokenFile, "token-one");
+  fs.writeFileSync(`${tokenFile}.expires`, new Date(START + 3 * 3_600_000).toISOString());
+  const config: BotsConfig = parseBotsConfig({
+    packages: [fixturePackage(root)],
+    workspace: { name: "fixture", root: workspace },
+    stateRoot: path.join(root, "state"),
+    outRoot: path.join(root, "out"),
+    claude: { tokenFile, configDir: path.join(root, "claude-home") },
+    overrides: { scheduler: false },
+  });
+  return { root, workspace, tokenFile, config };
+}
+
+interface Seen {
+  prompts: string[];
+  options: Record<string, any>[];
+  calls: { target: string; result: any }[];
+}
+
+/** A backend whose turns call `script` capabilities through the session's own marshal server, then answer with a cost. */
+function backend(script: { target: string; input?: unknown }[] = [], costUsd = 0.6): { query: QueryFn; seen: Seen } {
+  const seen: Seen = { prompts: [], options: [], calls: [] };
+  let count = 0;
+  const query: QueryFn = ({ prompt, options }) =>
+    (async function* () {
+      seen.prompts.push(String(prompt));
+      seen.options.push(options);
+      yield { type: "system", subtype: "init", session_id: (options.resume as string | undefined) ?? `native-${++count}` };
+      const tools = (options.mcpServers as any).marshal.instance._registeredTools;
+      for (const step of script) {
+        const result = await tools.runtime_exec.handler({ targetType: "operation", target: step.target, input: step.input ?? {} }, {});
+        seen.calls.push({ target: step.target, result: JSON.parse(result.content[0].text) });
+      }
+      yield { type: "result", subtype: "success", is_error: false, result: "done", usage: { input_tokens: 10, output_tokens: 5 }, total_cost_usd: costUsd };
+    })();
+  return { query, seen };
+}
+
+async function start(config: BotsConfig, query: QueryFn, time = clock()): Promise<BotHost> {
+  return createBotHost({ config, query, now: time.now, kit: false, startScheduler: false, env: {} });
+}
+
+async function idle(botHost: BotHost, sessionId: string): Promise<SessionRecord> {
+  for (let i = 0; i < 200; i += 1) {
+    const session = botHost.host.sessions.get(sessionId);
+    if (session && session.state !== "running") return session;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`session ${sessionId} did not finish`);
+}
+
+async function settle(ms = 200) {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+const fxInfo = (root: string): BotSessionInfo => ({ bot: "fx", ownCapabilities: new Set(["fx.ping"]), readRoots: [path.join(root, "workspace"), path.join(root, "out", "fx")] });
+
+test("bots.json: unknown keys and relative paths fail", () => {
+  const { config } = setup();
+  assert.throws(() => parseBotsConfig({ ...config, extra: 1 }), /extra|Unrecognized/i);
+  assert.throws(() => parseBotsConfig({ ...config, stateRoot: "relative/state" }), /absolute/);
+});
+
+test("environment: API key variables are removed by name; allowed builtins refuse to start", () => {
+  const env: NodeJS.ProcessEnv = { CLAUDE_API_KEY: "x", ANTHROPIC_API_KEY: "y", PATH: "/bin" };
+  assert.deepEqual(prepareBotEnvironment(env).sort(), ["ANTHROPIC_API_KEY", "CLAUDE_API_KEY"]);
+  assert.equal(env.CLAUDE_API_KEY, undefined);
+  assert.equal(env.PATH, "/bin");
+  assert.throws(() => prepareBotEnvironment({ MARSHAL_RUNTIME_ALLOWED_BUILTINS: "fs" }), /MARSHAL_RUNTIME_ALLOWED_BUILTINS/);
+});
+
+test("broker: a bot calls only its own capabilities and the bot tools, within their rules", () => {
+  const info = fxInfo("/tmp/x");
+  const allowed = (name: string, input: Record<string, unknown> = {}) => decideBotCall(info, name, input).decision === "allow";
+  assert.ok(allowed("fx.ping"));
+  assert.ok(allowed("marshal.bots.state.put", { key: "a", value: 1 }));
+  assert.ok(allowed("marshal.tool.recordDecision", { kind: "gap", text: "x" }));
+  assert.ok(!allowed("marshal.tool.recordDecision", { kind: "gap", text: "x", to: ["file"] }));
+  assert.ok(!allowed("marshal.tool.askUser", { question: "x", to: ["bot:other"] }));
+  for (const name of ["marshal.agent.launch", "marshal.tool.startLane", "marshal.tool.runAutomationNow", "runtime.schedules.create", "memory.recall", "marshal.link.call", "knowledge.refine", "marshal.bots.pause", "other.capability"]) {
+    assert.ok(!allowed(name), name);
+  }
+  assert.ok(!allowed("marshal.tool.remember", { fact: "x", category: "preference" }));
+  assert.ok(!allowed("marshal.tool.remember", { fact: "x", alwaysOn: true }));
+  assert.ok(!allowed("marshal.tool.remember", { fact: "x", replaces: "mem-1" }));
+  assert.ok(allowed("marshal.tool.remember", { fact: "x", category: "fact" }));
+  assert.ok(!allowed("knowledge.search", { query: "x" }));
+  assert.ok(!allowed("knowledge.search", { query: "x", kinds: ["code", "memory"] }));
+  assert.ok(allowed("knowledge.search", { query: "x", kinds: ["code", "entity"] }));
+  assert.ok(!allowed("knowledge.context", { target: { kind: "node", id: "cloud:memory:mem-1" } }));
+  assert.ok(allowed("knowledge.context", { target: { kind: "node", id: "zyg:code:dags/a.py" } }));
+  assert.ok(!allowed("knowledge.path", { from: { kind: "node", id: "cloud:memory:m" }, to: { kind: "node", id: "zyg:code:x" } }));
+  // knowledge.path takes id strings, with or without the cloud: prefix.
+  assert.ok(!allowed("knowledge.path", { from: "cloud:memory:mem-1", to: "zyg:code:x" }));
+  assert.ok(!allowed("knowledge.path", { from: "zyg:code:x", to: "memory:mem-1" }));
+  assert.ok(allowed("knowledge.path", { from: "zyg:code:x", to: "zyg:entity:table/orders" }));
+  assert.ok(!allowed("knowledge.context", { target: { kind: "node", id: "memory:mem-1" } }));
+  assert.ok(!allowed("knowledge.impact", { target: { kind: "node", id: 42 } }), "an unreadable id is refused");
+  assert.ok(allowed("knowledge.context", { target: { kind: "code", path: "dags/a.py" } }));
+  assert.ok(!allowed("marshal.tool.remember", { fact: "x", appliesTo: "workspace" }));
+  assert.ok(allowed("marshal.tool.remember", { fact: "x", appliesTo: "bot" }));
+  // The bot's extension emits its own events as the host; a bot session emits nothing.
+  for (const event of ["bot.fx.incident", "bot.other.x", "session.idle"]) assert.ok(!allowed("marshal.events.emit", { event }), event);
+});
+
+test("state keys: no empty, '.' or '..' segment, and ext/ is read-only for bot sessions", () => {
+  assert.equal(stateKeyProblem("watch/last", "write"), undefined);
+  assert.equal(stateKeyProblem("ext/incidents/a", "read"), undefined);
+  assert.match(stateKeyProblem("ext/incidents/a", "write") ?? "", /extension/);
+  assert.match(stateKeyProblem("ext", "write") ?? "", /extension/);
+  assert.equal(stateKeyProblem("extra/x", "write"), undefined);
+  for (const key of ["x/../../host/automations/automations", "a//b", "a/./b", "..", "Bad"]) assert.ok(stateKeyProblem(key, "read"), key);
+  assert.equal(stateKeyProblem("", "prefix"), undefined);
+  assert.equal(stateKeyProblem("ext/incidents/", "prefix"), undefined);
+  assert.ok(stateKeyProblem("../", "prefix"));
+});
+
+test("PreToolUse hook: the same path rule as the permission handler, as a deny decision", async () => {
+  const { root } = setup();
+  const hook = botPreToolUseHook(fxInfo(root), path.join(root, "workspace"));
+  const denied = async (tool_name: string, tool_input: Record<string, unknown>) => Boolean(((await hook({ tool_name, tool_input })) as any).hookSpecificOutput);
+  assert.equal(await denied("Read", { file_path: path.join(root, "workspace", "a.py") }), false);
+  assert.equal(await denied("Read", { file_path: "/proc/self/environ" }), true);
+  assert.equal(await denied("Read", { file_path: path.join(root, "token") }), true);
+  assert.equal(await denied("Grep", { pattern: "x", path: "/etc" }), true);
+  assert.equal(await denied("Glob", { pattern: "../**" }), true);
+  assert.equal(await denied("Bash", { command: "echo hi" }), true);
+  assert.equal(await denied("WebFetch", { url: "https://example.com" }), true);
+  assert.equal(await denied("mcp__playwright__browser_navigate", {}), true);
+  assert.equal(await denied("mcp__marshal__runtime_exec", {}), false);
+});
+
+test("canUseTool: marshal tools pass, reads and searches stay under the bot's roots, everything else is refused", async () => {
+  const { root } = setup();
+  const info = fxInfo(root);
+  const handler = botCanUseTool((id) => (id === "bot-session" ? info : undefined), path.join(root, "workspace"));
+  const decide = async (request: Record<string, unknown>, sessionId = "bot-session") => (await handler(request as never, { sessionId })).kind;
+  assert.equal(await decide({ kind: "custom-tool", toolName: "runtime_exec", arguments: {} }), "approve-once");
+  assert.equal(await decide({ kind: "read", toolName: "Read", path: path.join(root, "workspace", "a.py") }), "approve-once");
+  assert.equal(await decide({ kind: "read", toolName: "Read", path: path.join(root, "out", "fx", "report.md") }), "approve-once");
+  assert.equal(await decide({ kind: "read", toolName: "Read", path: "/proc/self/environ" }), "reject");
+  assert.equal(await decide({ kind: "read", toolName: "Read", path: path.join(root, "workspace", "..", "token") }), "reject");
+  assert.equal(await decide({ kind: "custom-tool", toolName: "Grep", arguments: { pattern: "x" } }), "approve-once");
+  assert.equal(await decide({ kind: "custom-tool", toolName: "Grep", arguments: { pattern: "x", path: "/etc" } }), "reject");
+  assert.equal(await decide({ kind: "custom-tool", toolName: "Glob", arguments: { pattern: "/etc/*" } }), "reject");
+  assert.equal(await decide({ kind: "custom-tool", toolName: "Glob", arguments: { pattern: "../**" } }), "reject");
+  assert.equal(await decide({ kind: "shell", toolName: "Bash", command: "echo hi" }), "reject");
+  assert.equal(await decide({ kind: "write", toolName: "Write", path: path.join(root, "workspace", "a") }), "reject");
+  assert.equal(await decide({ kind: "mcp", toolName: "browser_navigate", serverName: "playwright" }), "reject");
+  assert.equal(await decide({ kind: "shell", toolName: "Bash", command: "echo hi" }, "not-a-bot"), "approve-once");
+  const link = path.join(root, "workspace", "escape");
+  fs.symlinkSync(root, link);
+  assert.equal(await decide({ kind: "read", toolName: "Read", path: path.join(link, "token") }), "reject");
+});
+
+test("launch options: the token file is read on every turn, API keys are removed, no project settings, short tokens refuse", () => {
+  const { root, tokenFile } = setup();
+  let now = new Date(START);
+  const problems: string[] = [];
+  const session = { id: "s1", labels: { bot: "fx", agent: "a1" } } as unknown as SessionRecord;
+  const options = claudeLaunchOptions({
+    tokenFile,
+    configDir: path.join(root, "claude-home"),
+    timeoutMinutesOf: () => 40,
+    botOf: () => fxInfo(root),
+    cwd: path.join(root, "workspace"),
+    now: () => now,
+    onTokenProblem: (reason) => problems.push(reason),
+  });
+  const first = options(session);
+  assert.equal(first.env?.CLAUDE_CODE_OAUTH_TOKEN, "token-one");
+  for (const name of ["ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL"]) assert.equal(first.env?.[name], null, name);
+  assert.equal(first.env?.CLAUDE_CONFIG_DIR, path.join(root, "claude-home"));
+  assert.equal(first.strictMcpConfig, true);
+  assert.deepEqual(first.settingSources, []);
+  assert.ok(Array.isArray((first.hooks as any)?.PreToolUse));
+  fs.writeFileSync(tokenFile, "token-two\n");
+  assert.equal(options(session).env?.CLAUDE_CODE_OAUTH_TOKEN, "token-two");
+  // 3 h left; a 40-minute run needs 50 minutes.
+  now = new Date(START + 2 * 3_600_000 + 20 * 60_000);
+  assert.throws(() => options(session), ClaudeTokenError);
+  now = new Date(START);
+  fs.writeFileSync(tokenFile, "");
+  assert.throws(() => options(session), /empty/);
+  fs.rmSync(tokenFile);
+  assert.throws(() => options(session), /missing/);
+  assert.equal(problems.length, 3);
+  assert.ok(problems.every((reason) => !reason.includes("token-two")));
+});
+
+test("prompt layer: at most 1200 characters and says untrusted blocks are data", () => {
+  const layer = botPromptLayer({ displayName: "Fixture", owner: OWNER, monthToDateUsd: 1.234, budgetUsd: 400 });
+  const text = (layer.sections as readonly { text: string }[])[0]!.text;
+  assert.ok(text.length <= BOT_LAYER_MAX_CHARS);
+  assert.match(text, /untrusted/);
+  assert.match(text, /\$1\.23 of its \$400/);
+});
+
+test("bot host: reconcile is idempotent across a restart, and a pause survives it", async () => {
+  const { config } = setup();
+  const first = await start(config, backend().query);
+  const ids = first.host.automations.list().filter((automation) => automation.labels?.bot === "fx").map((automation) => automation.id).sort();
+  // r1: one schedule trigger; k1; reportCard; budgetDaily.
+  assert.equal(ids.length, 4);
+  await first.api.pause("fx", "test");
+  assert.ok(first.host.automations.list().filter((automation) => automation.labels?.bot === "fx").every((automation) => !automation.enabled));
+  await first.dispose();
+
+  const second = await start(config, backend().query);
+  const again = second.host.automations.list().filter((automation) => automation.labels?.bot === "fx");
+  assert.deepEqual(again.map((automation) => automation.id).sort(), ids);
+  assert.ok(again.every((automation) => !automation.enabled), "paused bot stays paused after restart");
+  const result = await second.reconcile();
+  assert.equal(result.created.length, 0);
+  assert.equal(result.deleted.length, 0);
+  await assert.rejects(second.api.runNow("fx", "r1"), /paused/);
+  await second.api.resume("fx", "test");
+  assert.ok(second.host.automations.list().filter((automation) => automation.labels?.bot === "fx").every((automation) => automation.enabled));
+  const list = await second.api.list();
+  assert.equal(list[0]!.paused, false);
+  await second.dispose();
+});
+
+test("bot host: a run carries bot labels, the bot prompt and token env, is brokered, and writes run and cost rows", async () => {
+  const { config, root } = setup();
+  const { query, seen } = backend([
+    { target: "fx.ping" },
+    { target: "marshal.bots.state.put", input: { key: "watch/last", value: { n: 1 } } },
+    { target: "marshal.agent.launch", input: { task: "x" } },
+    { target: "marshal.events.emit", input: { event: "bot.other.x" } },
+    { target: "marshal.bots.pause", input: { bot: "fx" } },
+    { target: "marshal.bots.state.put", input: { key: "x/../../../host/escape", value: 1 } },
+  ]);
+  const botHost = await start(config, query);
+  const [sessionId] = (await botHost.api.runNow("fx", "r1")).sessionIds;
+  const session = await idle(botHost, sessionId!);
+  await settle();
+  assert.equal(session.labels.bot, "fx");
+  assert.equal(session.labels.botExtension, "@fixture/bots");
+  const options = seen.options[0]!;
+  assert.match(JSON.stringify(options.systemPrompt ?? ""), /## You are a bot/);
+  assert.equal(options.env.CLAUDE_CODE_OAUTH_TOKEN, "token-one");
+  assert.equal(options.env.ANTHROPIC_API_KEY, undefined);
+  assert.equal(options.strictMcpConfig, true);
+  assert.deepEqual(options.settingSources, []);
+  const status = (target: string) => seen.calls.find((call) => call.target === target)?.result?.status;
+  assert.equal(status("fx.ping"), "success");
+  assert.equal(status("marshal.bots.state.put"), "success");
+  assert.notEqual(status("marshal.agent.launch"), "success");
+  assert.notEqual(status("marshal.events.emit"), "success");
+  const pauseCall = seen.calls.find((call) => call.target === "marshal.bots.pause")?.result;
+  assert.ok(pauseCall?.status !== "success" || pauseCall?.result?.output?.success === false, "a bot cannot pause itself");
+  assert.deepEqual(await botHost.runState.get("fx", "watch/last"), { n: 1 });
+  const escape = seen.calls.filter((call) => call.target === "marshal.bots.state.put").at(-1)?.result;
+  assert.ok(escape?.status !== "success" || escape?.result?.output?.success === false, "a traversal key is refused");
+  assert.equal(fs.existsSync(path.join(config.stateRoot, "host", "escape.json")), false);
+  const rows = await botHost.ledger.query({ label: { key: "bot", value: "fx" } });
+  const cost = rows.find((row): row is CostRow => row.kind === "cost" && row.id === sessionId);
+  assert.ok(cost, "cost row");
+  assert.equal(cost!.costUsd, 0.6);
+  assert.equal(cost!.rootSessionId, sessionId);
+  const run = rows.filter((row): row is RunRow => row.kind === "run").at(-1);
+  assert.equal(run?.state, "finished");
+  assert.equal(run?.outcome, "completed");
+  // $0.60 of a $1 budget: one notice at the highest crossed threshold (0.5), on the bot's own desk.
+  const outbox = path.join(root, "out", "fx", "desk", "outbox");
+  await settle(300);
+  const notices = fs.existsSync(outbox) ? fs.readdirSync(outbox) : [];
+  assert.equal(notices.length, 1, `one budget notice, got ${notices.length}`);
+  assert.equal(rows.filter((row) => row.kind === "budget").length + (await botHost.ledger.query({ kinds: ["budget"] })).length > 0, true);
+  // Never held: the next run still launches.
+  const [next] = (await botHost.api.runNow("fx", "r1")).sessionIds;
+  await idle(botHost, next!);
+  await botHost.dispose();
+});
+
+test("bot host: a missing token fails the run and raises one gap on the bot's desk", async () => {
+  const { config, root, tokenFile } = setup();
+  const botHost = await start(config, backend().query);
+  fs.writeFileSync(tokenFile, "");
+  const [first] = (await botHost.api.runNow("fx", "r1")).sessionIds;
+  const failed = await idle(botHost, first!);
+  assert.equal(failed.state, "failed");
+  const [second] = (await botHost.api.runNow("fx", "r1")).sessionIds;
+  await idle(botHost, second!);
+  await settle();
+  const outbox = path.join(root, "out", "fx", "desk", "outbox");
+  const gaps = fs.readdirSync(outbox).map((file) => JSON.parse(fs.readFileSync(path.join(outbox, file), "utf8")) as { text: string });
+  assert.equal(gaps.filter((entry) => /token/i.test(entry.text)).length, 1, "one gap per hour");
+  await botHost.dispose();
+});
+
+test("bot host: the KPI job writes a kpi row; self reports it", async () => {
+  const { config } = setup();
+  const botHost = await start(config, backend().query);
+  const job = botHost.host.automations.list().find((automation) => automation.labels?.botSource === "kpi:k1")!;
+  await botHost.host.automations.runNow(job.id);
+  await settle();
+  const kpis = (await botHost.ledger.query({ kinds: ["kpi"] })) as KpiRow[];
+  assert.equal(kpis.length, 1);
+  assert.equal(kpis[0]!.value, 0.5);
+  assert.equal(kpis[0]!.sampleSize, 3);
+  const self = await botHost.api.self("fx");
+  assert.deepEqual((self.accountableKpi as { value: number }).value, 0.5);
+  await botHost.dispose();
+});

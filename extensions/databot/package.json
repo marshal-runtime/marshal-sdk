@@ -1,0 +1,9 @@
+{
+  "name": "@zyg/databot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Marshal runtime extension: Databot, the bot that owns the Zyg data pipelines.",
+  "scripts": {
+    "build": "node build.mjs"
+  }
+}

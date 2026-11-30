@@ -1,0 +1,61 @@
+import fs from "node:fs";
+import path from "node:path";
+
+import { z } from "zod";
+
+const absolute = z.string().min(1).refine((value) => path.isAbsolute(value), "must be an absolute path");
+
+/** `bots.json` (DESIGN C1). Unknown keys fail; the token itself is never in config, only the file that holds it. */
+export const BotsConfigSchema = z
+  .object({
+    packages: z.array(absolute).min(1).max(16),
+    workspace: z.object({ name: z.string().min(1).max(128), root: absolute }).strict(),
+    stateRoot: absolute,
+    outRoot: absolute,
+    brain: z
+      .object({
+        credentialsFile: absolute.optional(),
+        packageRoot: absolute.optional(),
+      })
+      .strict()
+      .optional(),
+    claude: z
+      .object({
+        tokenFile: absolute,
+        configDir: absolute,
+      })
+      .strict(),
+    link: z.object({ tokenFile: absolute, port: z.number().int().min(0).max(65535).optional(), bind: z.string().min(1).optional() }).strict().optional(),
+    /** Test-only knobs; the host logs a warning per key it applies. */
+    overrides: z
+      .object({
+        budgetUsd: z.record(z.string(), z.number().positive().max(100_000)).optional(),
+        fixtures: z.record(z.string(), z.object({ snapshot: absolute.optional() }).strict()).optional(),
+        /** Start the scheduler with the host (default true). */
+        scheduler: z.boolean().optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+
+export type BotsConfig = z.infer<typeof BotsConfigSchema>;
+
+export function readBotsConfig(file: string): BotsConfig {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+  } catch (error) {
+    throw new Error(`${file}: not readable JSON (${error instanceof Error ? error.message : String(error)})`);
+  }
+  return parseBotsConfig(raw, file);
+}
+
+export function parseBotsConfig(raw: unknown, where = "bots.json"): BotsConfig {
+  const parsed = BotsConfigSchema.safeParse(raw);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    throw new Error(`${where}: ${issue?.path.join(".") || "(root)"}: ${issue?.message ?? "invalid"}`);
+  }
+  return parsed.data;
+}
