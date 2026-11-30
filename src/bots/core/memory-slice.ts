@@ -26,10 +26,13 @@ function sliceRoute(inner: BrainMemoryRoute, slice: string): BrainMemoryRoute {
       if (input.scope !== slice) throw refuse();
       return inner.create(input);
     },
+    // A bot changes only memories of its slice: the scopes the Brain looks the memory up in are the slice alone.
     update: async (input) => {
       if (input.alwaysOn === true || input.category === "preference") throw refuse();
-      return inner.update(input);
+      return inner.update({ ...input, scopes: [slice] });
     },
+    link: async (input) => inner.link({ ...input, scopes: [slice] }),
+    delete: async (input) => inner.delete({ ...input, scopes: [slice] }),
   };
 }
 

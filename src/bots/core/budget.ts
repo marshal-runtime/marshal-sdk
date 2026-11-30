@@ -17,10 +17,15 @@ const monthRange = (month: string): { start: string; end: string } => {
   return { start: new Date(Date.UTC(year, number - 1, 1)).toISOString(), end: new Date(Date.UTC(year, number, 1)).toISOString() };
 };
 
+/** M1: cut-off turns reported no cost; each is bounded by its agent's own `maxBudgetUsd`. */
+export const unknownTurnsText = (turns: number): string =>
+  `${turns} cut-off turn${turns === 1 ? "" : "s"} of unknown cost, each at most its agent's maxBudgetUsd`;
+
 /**
  * Month-to-date spend of `bot` in `month` (UTC `YYYY-MM`) from cost and run rows: per session, its newest cumulative
  * `costUsd` in the month minus its newest cumulative before the month (0 when none); summed over the bot's sessions.
- * `rows` must include the month before (and, for a run count, the month's run rows).
+ * `rows` must be every row (`LedgerQuery.every`), not the newest per id, from before the month on (and, for a run
+ * count, the month's run rows): a session's cost rows share one id.
  */
 export function monthToDate(rows: readonly LedgerRow[], bot: string, month: string): MonthToDate {
   const { start, end } = monthRange(month);
@@ -74,13 +79,15 @@ export function evaluateBudget(input: { bot: BotEntry; budgetUsd: number; mtd: M
   const crossed = budgetThresholds(bot.budget?.alertAt, ratio);
   const threshold = crossed[crossed.length - 1];
   if (threshold === undefined) return undefined;
-  if (reported.some((row) => row.bot === bot.id && row.month === mtd.month && row.budgetUsd === budgetUsd && row.threshold === threshold)) return undefined;
+  // A notice at or above this threshold already covered it: a figure that later drops never sends a lower one.
+  if (reported.some((row) => row.bot === bot.id && row.month === mtd.month && row.budgetUsd === budgetUsd && row.threshold >= threshold)) return undefined;
   const agents = Object.entries(mtd.byAgent)
     .filter(([, spent]) => spent > 0)
     .sort((left, right) => right[1] - left[1])
     .map(([agent, spent]) => `${agent} $${spent.toFixed(2)}`);
-  const unknown = mtd.costUnknownTurns > 0 ? `${mtd.costUnknownTurns} cut-off turn${mtd.costUnknownTurns === 1 ? "" : "s"} of unknown cost (at least the figure above)` : undefined;
-  const detail = [`$${mtd.spentUsd.toFixed(2)} over ${mtd.runs} run${mtd.runs === 1 ? "" : "s"}`, ...agents, ...(unknown ? [unknown] : [])].join("; ");
+  const unknown = mtd.costUnknownTurns > 0 ? unknownTurnsText(mtd.costUnknownTurns) : undefined;
+  const spent = `${unknown ? "at least " : ""}$${mtd.spentUsd.toFixed(2)}`;
+  const detail = [`${spent} over ${mtd.runs} run${mtd.runs === 1 ? "" : "s"}`, ...agents, ...(unknown ? [unknown] : [])].join("; ");
   const name = bot.identity?.displayName ?? bot.title;
   return {
     threshold,

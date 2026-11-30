@@ -177,13 +177,28 @@ test("kpis: at most 8, unique, one accountable and primary, capabilities of the 
   refused(kpis({ ...accountable, better: "sideways" }), /better must be/);
 });
 
-test("identity and memory: name length, handle grammar, slice a boolean", () => {
+test("identity and memory: name length, handle grammar, slice only true", () => {
   refused({ bots: [bot({ identity: { displayName: "" } })] }, /displayName/);
   refused({ bots: [bot({ identity: { displayName: "x".repeat(65) } })] }, /displayName/);
   refused({ bots: [bot({ identity: { displayName: "Databot", handle: "Data Bot" } })] }, /identity\.handle/);
   refused({ bots: [bot({ memory: { slice: "yes" } })] }, /memory\.slice/);
-  const read = readExtensionBots(pkg({ bots: [bot({ memory: { slice: false } })] }));
-  assert.deepEqual(read.bots[0]!.memory, { slice: false });
+  refused({ bots: [bot({ memory: { slice: false } })] }, /memory\.slice can only be true/);
+  const read = readExtensionBots(pkg({ bots: [bot({ memory: { slice: true } })] }));
+  assert.deepEqual(read.bots[0]!.memory, { slice: true });
+});
+
+test("no other agent's default routine may start a bot agent", () => {
+  refused(
+    {
+      agents: [agent("watcher", {}, { routine: "routines/watch.yaml" }), agent("investigator"), agent("helper", {}, { routine: "routines/helper.yaml" })],
+      files: { "routines/helper.yaml": routine("investigator") },
+    },
+    /agent "helper" has the default routine "routines\/helper.yaml", which starts agent "investigator" of bot "databot"/,
+  );
+  const read = readExtensionBots(
+    pkg({ agents: [agent("watcher", {}, { routine: "routines/watch.yaml" }), agent("investigator"), agent("helper", {}, { routine: "routines/helper.yaml" })], files: { "routines/helper.yaml": routine("helper") } }),
+  );
+  assert.equal(read.bots.length, 1, "a non-bot agent starting itself is fine");
 });
 
 test("a refusal names the bot", () => {

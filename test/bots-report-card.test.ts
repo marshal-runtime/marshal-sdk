@@ -93,10 +93,10 @@ test("the markdown names the bot, says at least and the cut-off turns, and has o
   const lines = markdown.split("\n");
   assert.equal(lines[0], "# Databot report card");
   assert.ok(lines.includes("Generated 2026-12-03T12:00:00.000Z. Cost is API-equivalent, reported by the backend."));
-  assert.ok(lines.includes("Month to date (2026-12): at least $13.00 of $100 (13%) over 4 runs; 1 cut-off turn of unknown cost."));
+  assert.ok(lines.includes("Month to date (2026-12): at least $13.00 of $100 (13%) over 4 runs; 1 cut-off turn of unknown cost, each at most its agent's maxBudgetUsd."));
   assert.ok(lines.some((line) => line.startsWith("Accountable KPI, Coverage: 0.7 (target 0.8), as of 2026-12-03T06:00:00.000Z; change over 3 days: +0.2.")));
   const header = lines.find((line) => line.startsWith("| Day |"))!;
-  assert.match(header, /^\| Day \| coverage \| success \| Finished \| Failed \| Cancelled \| Error \| Cost \| Cost per run \| Unknown turns \|$/);
+  assert.match(header, /^\| Day \| coverage \| success \| Finished \| Failed \| Cancelled \| Error \| Cost \| Cost ÷ finished runs \| Unknown turns \|$/);
   const separator = lines[lines.indexOf(header) + 1]!;
   assert.equal(separator.split("|").length, header.split("|").length);
   assert.equal(lines.filter((line) => /^\| 2026-12-0\d /.test(line)).length, 3);
@@ -107,7 +107,7 @@ test("an empty ledger gives a card with zeros and no accountable KPI line", () =
   const { markdown, data } = buildReportCard({ bot, rows: [], now: NOW, days: 2 });
   assert.equal(data.monthToDate.spentUsd, 0);
   assert.equal(data.accountable, undefined);
-  assert.match(markdown, /Month to date \(2026-12\): at least \$0\.00 of \$100 \(0%\) over 0 runs\./);
+  assert.match(markdown, /Month to date \(2026-12\): \$0\.00 of \$100 \(0%\) over 0 runs\./);
   assert.match(markdown, /Accountable KPI: no measurement yet\./);
 });
 
@@ -115,7 +115,7 @@ test("a bot with no budget or KPIs has a plain month line", () => {
   const plain: BotEntry = { ...bot, budget: undefined, kpis: undefined };
   const { markdown, data } = buildReportCard({ bot: plain, rows, now: NOW, days: 2 });
   assert.equal(data.budgetUsd, undefined);
-  assert.match(markdown, /Month to date \(2026-12\): at least \$13\.00 over 4 runs; 1 cut-off turn of unknown cost\./);
+  assert.match(markdown, /Month to date \(2026-12\): at least \$13\.00 over 4 runs; 1 cut-off turn of unknown cost, each at most its agent's maxBudgetUsd\./);
   assert.match(markdown, /\| Day \| KPI \| Finished/);
 });
 

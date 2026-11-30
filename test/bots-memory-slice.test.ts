@@ -69,6 +69,23 @@ test("an update may not make a memory always-on or a preference, but may change 
   assert.equal(calls[0]!.capability, "memory.update");
 });
 
+test("update, link and delete look the memory up in the slice only, never the team scope", async () => {
+  const { call, calls } = rig();
+  const store = botMemoryStore(call, { workspace: "zyg", bot: "databot" });
+  const wide = ["workspace:zyg", "workspace:zyg/bot=databot"];
+  await store.route.update({ id: "m1", scopes: wide, content: "better" });
+  await store.route.link({ id: "m1", scopes: wide, links: [] });
+  await store.route.delete({ id: "m1", scopes: wide });
+  assert.deepEqual(
+    calls.map((each) => [each.capability, each.input.scopes]),
+    [
+      ["memory.update", ["workspace:zyg/bot=databot"]],
+      ["memory.link", ["workspace:zyg/bot=databot"]],
+      ["memory.delete", ["workspace:zyg/bot=databot"]],
+    ],
+  );
+});
+
 const session = (labels: Record<string, string> | undefined) => ({ id: "s", labels }) as unknown as SessionRecord;
 
 test("a bot-labelled session gets only its slice store; any other session gets the workspace home only", () => {

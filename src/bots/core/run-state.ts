@@ -9,6 +9,8 @@ const invalid = (message: string) => Object.assign(new Error(message), { code: "
 
 /** `<stateRoot>/bots/<bot>/state/<key>.json`; puts are atomic (write a temp file, then rename). */
 export class FileRunStateStore implements RunStateStore {
+  private readonly puts = new Map<string, Promise<void>>();
+
   constructor(readonly stateRoot: string) {}
 
   private base(bot: string): string {
@@ -37,7 +39,19 @@ export class FileRunStateStore implements RunStateStore {
     }
   }
 
-  async put(bot: string, key: string, value: unknown): Promise<void> {
+  /** One put per bot at a time, so two new keys at the cap cannot both pass the key-count check. */
+  put(bot: string, key: string, value: unknown): Promise<void> {
+    const previous = this.puts.get(bot) ?? Promise.resolve();
+    const next = previous.then(() => this.write(bot, key, value));
+    const settled = next.catch(() => undefined);
+    this.puts.set(bot, settled);
+    void settled.then(() => {
+      if (this.puts.get(bot) === settled) this.puts.delete(bot);
+    });
+    return next;
+  }
+
+  private async write(bot: string, key: string, value: unknown): Promise<void> {
     const file = this.fileOf(bot, key);
     const text = JSON.stringify(value);
     if (text === undefined) throw invalid("The value is not JSON.");
@@ -50,7 +64,14 @@ export class FileRunStateStore implements RunStateStore {
     await fs.promises.mkdir(path.dirname(file), { recursive: true });
     const temporary = `${file}.tmp-${randomBytes(6).toString("hex")}`;
     try {
-      await fs.promises.writeFile(temporary, text, "utf8");
+      // Flushed before the rename: a crash leaves the old value or the new one, never an empty file under the key.
+      const handle = await fs.promises.open(temporary, "w");
+      try {
+        await handle.writeFile(text, "utf8");
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
       await fs.promises.rename(temporary, file);
     } catch (error) {
       await fs.promises.rm(temporary, { force: true });

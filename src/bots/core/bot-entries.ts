@@ -72,6 +72,18 @@ function read(packageRoot: string): ExtensionBots {
     ids.add(bot.id);
     return bot;
   });
+  // A bot agent runs only as its bot (with the bot's labels, hence the broker's limits): no other agent's default
+  // routine may start it.
+  for (const entry of declared.agents) {
+    if (agentOwner.has(entry.id) || entry.routine === undefined) continue;
+    const file = ROUTINE_FILE.exec(entry.routine.split("/").at(-1)!);
+    if (!file || !ROUTINE_ID_PATTERN.test(file[1]!)) continue;
+    const parsed = parseRoutineFile(file[1]!, readPackageFile(root, entry.routine, `${identity}: agent "${entry.id}" routine`));
+    if (!parsed.ok || !("extension" in parsed.routine.body)) continue;
+    const started = parsed.routine.body.extension;
+    const owner = started.id === identity ? agentOwner.get(started.agent) : undefined;
+    if (owner !== undefined) fail(`${identity}: agent "${entry.id}" has the default routine "${entry.routine}", which starts agent "${started.agent}" of bot "${owner}"; only the bot's own routines may start it.`);
+  }
   return { identity, version, packageRoot: root, bots };
 }
 
@@ -138,7 +150,7 @@ function parseBot(value: unknown, context: Context): BotEntry {
   if (value.memory !== undefined) {
     if (!isObject(value.memory)) return fail(`${where}: memory must be an object.`);
     known(value.memory, MEMORY_KEYS, `${where}: memory`);
-    if (value.memory.slice !== undefined && typeof value.memory.slice !== "boolean") fail(`${where}: memory.slice must be true or false.`);
+    if (value.memory.slice !== undefined && value.memory.slice !== true) fail(`${where}: memory.slice can only be true in this version; a bot's memories always live in its slice.`);
     bot.memory = value.memory.slice === undefined ? {} : { slice: value.memory.slice as boolean };
   }
   if (value.budget !== undefined) bot.budget = parseBudget(value.budget, where);

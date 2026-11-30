@@ -1,5 +1,5 @@
 import { BOT_LABEL, type BotEntry, type CostRow, type KpiRow, type LedgerRow, type ReportCard, type ReportCardDay, type RunRow } from "../types.js";
-import { monthToDate } from "./budget.js";
+import { monthToDate, unknownTurnsText } from "./budget.js";
 
 const DAY_MS = 86_400_000;
 const COST_BASIS = "API-equivalent, reported by the backend";
@@ -16,7 +16,11 @@ function cumulativeBefore(rows: readonly CostRow[], before: string): CostRow | u
   return found;
 }
 
-/** The bot's report card from the ledger only (DESIGN §8): per day over `days` (default 14), month-to-date, accountable KPI vs cost. */
+/**
+ * The bot's report card from the ledger only (DESIGN §8): per day over `days` (default 14), month-to-date, accountable
+ * KPI vs cost. `rows` must be every row (`LedgerQuery.every`) from the month before the window on: a session's cost
+ * rows restate its running total under one id, and its cost is split across days from all of them.
+ */
 export function buildReportCard(input: { bot: BotEntry; rows: readonly LedgerRow[]; now: Date; days?: number; budgetUsd?: number }): ReportCard {
   const { bot, now } = input;
   const dayCount = Math.max(1, Math.min(60, Math.floor(input.days ?? 14)));
@@ -105,8 +109,8 @@ export function buildReportCard(input: { bot: BotEntry; rows: readonly LedgerRow
     "",
     `Generated ${now.toISOString()}. Cost is ${COST_BASIS}.`,
     "",
-    `Month to date (${month}): at least ${money(mtd.spentUsd)}${budget !== undefined ? ` of $${budget} (${Math.round((mtd.spentUsd / budget) * 100)}%)` : ""} over ${mtd.runs} run${mtd.runs === 1 ? "" : "s"}${
-      mtd.costUnknownTurns > 0 ? `; ${mtd.costUnknownTurns} cut-off turn${mtd.costUnknownTurns === 1 ? "" : "s"} of unknown cost` : ""
+    `Month to date (${month}): ${mtd.costUnknownTurns > 0 ? "at least " : ""}${money(mtd.spentUsd)}${budget !== undefined ? ` of $${budget} (${Math.round((mtd.spentUsd / budget) * 100)}%)` : ""} over ${mtd.runs} run${mtd.runs === 1 ? "" : "s"}${
+      mtd.costUnknownTurns > 0 ? `; ${unknownTurnsText(mtd.costUnknownTurns)}` : ""
     }.`,
     accountable
       ? `Accountable KPI, ${accountable.title}: ${number(accountable.value)}${accountable.target !== undefined ? ` (target ${accountable.target})` : ""}, as of ${accountable.asOf}; change over ${dayCount} days: ${
@@ -114,7 +118,7 @@ export function buildReportCard(input: { bot: BotEntry; rows: readonly LedgerRow
         }.`
       : "Accountable KPI: no measurement yet.",
     "",
-    `| Day | ${accountableKpi?.id ?? "KPI"} | ${contextKpis.map((kpi) => kpi.id).join(" | ")}${contextKpis.length ? " | " : ""}Finished | Failed | Cancelled | Error | Cost | Cost per run | Unknown turns |`,
+    `| Day | ${accountableKpi?.id ?? "KPI"} | ${contextKpis.map((kpi) => kpi.id).join(" | ")}${contextKpis.length ? " | " : ""}Finished | Failed | Cancelled | Error | Cost | Cost ÷ finished runs | Unknown turns |`,
     `|${"---|".repeat(9 + contextKpis.length)}`,
     ...cardDays.map(
       (day) =>
@@ -123,7 +127,7 @@ export function buildReportCard(input: { bot: BotEntry; rows: readonly LedgerRow
         } | ${day.costUnknownTurns} |`,
     ),
     "",
-    "Failed counts every run that ended failed; Cancelled and Error are the part of it that was cut off or ended in an error.",
+    "Failed counts every run that ended failed; Cancelled and Error are the part of it that was cut off or ended in an error. Cost ÷ finished runs divides the day's whole cost (failed runs, owner answers and forks included) by the runs that finished.",
   ];
 
   return {

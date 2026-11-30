@@ -176,11 +176,16 @@ export interface LedgerQuery {
   /** ISO time, exclusive. */
   until?: string;
   limit?: number;
+  /**
+   * Every matching row, not only the newest per `(kind, id)`. Cost rows restate a session's running total under one id,
+   * so `monthToDate` and `buildReportCard` need every one of them to split a session's cost across days and months.
+   */
+  every?: boolean;
 }
 
 export interface LedgerStore {
   append(rows: readonly LedgerRow[]): Promise<void>;
-  /** The newest row per `(kind, id)` over every month file in range, oldest first. */
+  /** The newest row per `(kind, id)` (every row with `every`) over every month file in range, oldest first. */
   query(q: LedgerQuery): Promise<LedgerRow[]>;
 }
 

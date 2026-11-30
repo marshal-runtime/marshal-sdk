@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 
 import { budgetThresholds, evaluateBudget, monthToDate } from "../src/bots/core/budget.js";
+import { FileLedgerStore } from "../src/bots/core/ledger.js";
 import type { BotEntry, BudgetRow, CostRow, LedgerRow, MonthToDate, RunRow } from "../src/bots/types.js";
 
 const bot: BotEntry = { id: "databot", title: "Databot", description: "", owner: "o@e.com", agents: ["watcher", "investigator"], routines: [], budget: { monthlyUsd: 100 } };
@@ -81,8 +85,8 @@ test("a crossed threshold gives one notice with a row keyed on bot, month, budge
 
 test("the text says at least, with the cut-off turns, when some cost is unknown", () => {
   const one = evaluateBudget({ bot, budgetUsd: 100, mtd: mtd({ spentUsd: 60, costUnknownTurns: 1, runs: 1 }), reported: [] })!;
-  assert.match(one.text, /1 cut-off turn of unknown cost \(at least the figure above\)/);
-  assert.match(one.text, /\$60\.00 over 1 run;/);
+  assert.match(one.text, /1 cut-off turn of unknown cost, each at most its agent's maxBudgetUsd/);
+  assert.match(one.text, /: at least \$60\.00 over 1 run;/);
   const many = evaluateBudget({ bot, budgetUsd: 100, mtd: mtd({ spentUsd: 60, costUnknownTurns: 3, runs: 2 }), reported: [] })!;
   assert.match(many.text, /3 cut-off turns of unknown cost/);
 });
@@ -111,6 +115,19 @@ test("nothing is reported twice, and a lower unreported threshold is subsumed by
   assert.equal(evaluateBudget({ bot, budgetUsd: 100, mtd: spent, reported: [reportedRow(0.5)] })?.threshold, 0.8);
   assert.equal(evaluateBudget({ bot, budgetUsd: 100, mtd: mtd({ spentUsd: 130 }), reported: [reportedRow(1)] }), undefined);
   assert.equal(evaluateBudget({ bot, budgetUsd: 100, mtd: mtd({ spentUsd: 160 }), reported: [reportedRow(1)] })?.threshold, 1.5);
+  assert.equal(evaluateBudget({ bot, budgetUsd: 100, mtd: mtd({ spentUsd: 120 }), reported: [reportedRow(1.5)] }), undefined, "a figure that drops sends no lower notice");
+});
+
+test("month to date through the ledger: a session's cost rows share one id, and every row splits it across the month", async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "marshal-sdk-budget-")));
+  const store = new FileLedgerStore(root);
+  // The host restates the session's running total under the session id on each idle (Lane B's cost rows).
+  const restated = (at: string, costUsd: number): CostRow => ({ ...cost("inv-1", at, costUsd), id: "inv-1" });
+  await store.append([restated("2026-11-30T23:50:00.000Z", 5), run("inv-1", "2026-11-30T23:40:00.000Z", "investigator")]);
+  await store.append([restated("2026-12-01T00:20:00.000Z", 6)]);
+  const rows = await store.query({ every: true, since: "2026-11-01T00:00:00.000Z" });
+  assert.equal(monthToDate(rows, "databot", "2026-12").spentUsd, 1);
+  assert.equal(monthToDate(rows, "databot", "2026-11").spentUsd, 5);
 });
 
 test("a different budget amount or month restarts the key", () => {

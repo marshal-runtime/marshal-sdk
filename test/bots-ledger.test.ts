@@ -98,3 +98,36 @@ test("a torn or malformed line is skipped", async () => {
   await store.append([cost("s2", "2026-12-01T02:00:00.000Z", 2)]);
   assert.deepEqual((await store.query({})).map((row) => row.id), ["s1", "s2"]);
 });
+
+test("a torn last line (no newline) does not swallow the next row", async () => {
+  const root = tmp();
+  const store = new FileLedgerStore(root);
+  await store.append([cost("s1", "2026-12-01T01:00:00.000Z", 1)]);
+  fs.appendFileSync(path.join(root, "ledger", "2026-12.jsonl"), '{"kind":"cost","id":"torn"');
+  await store.append([cost("s2", "2026-12-01T02:00:00.000Z", 2)]);
+  assert.deepEqual((await store.query({})).map((row) => row.id), ["s1", "s2"]);
+});
+
+test("every: all matching rows, not only the newest per id, oldest first", async () => {
+  const store = new FileLedgerStore(tmp());
+  await store.append([cost("s1", "2026-11-30T23:50:00.000Z", 5), cost("s2", "2026-12-01T00:05:00.000Z", 1)]);
+  await store.append([cost("s1", "2026-12-01T00:20:00.000Z", 6)]);
+  const rows = await store.query({ every: true, since: "2026-11-01T00:00:00.000Z" });
+  assert.deepEqual(
+    rows.map((row) => [row.id, (row as { costUsd: number }).costUsd]),
+    [
+      ["s1", 5],
+      ["s2", 1],
+      ["s1", 6],
+    ],
+  );
+  assert.deepEqual((await store.query({ every: true, limit: 1 })).map((row) => row.id), ["s1"]);
+});
+
+test("since and until compare times, not text; an unreadable time is an invalid request", async () => {
+  const store = new FileLedgerStore(tmp());
+  await store.append([cost("a", "2026-12-01T02:00:00.000Z", 1)]);
+  assert.deepEqual((await store.query({ since: "2026-12-01T02:00:00Z" })).map((row) => row.id), ["a"], "a row exactly at since is kept");
+  assert.deepEqual((await store.query({ until: "2026-12-01T04:00:00+02:00" })).map((row) => row.id), [], "02:00Z is not before 02:00Z");
+  await assert.rejects(() => store.query({ since: "yesterday" }), (error: unknown) => (error as { code?: string }).code === "invalid-request");
+});
