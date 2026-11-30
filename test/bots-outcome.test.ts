@@ -18,7 +18,7 @@ import { createMarshalHost, type MarshalHost } from "../src/host.js";
 const START = Date.parse("2026-11-16T08:00:00.000Z");
 const IDENTITY = "@zyg/probe";
 
-type Script = "ok" | "max-turns" | "max-budget" | "api-error" | "hang" | "throw" | "no-result";
+type Script = "ok" | "max-turns" | "max-budget" | "api-error" | "hang" | "throw" | "throw-early" | "no-result";
 
 const usage = (input: number, output: number) => ({ input_tokens: input, output_tokens: output, cache_read_input_tokens: 100, cache_creation_input_tokens: 10 });
 
@@ -74,6 +74,7 @@ async function rig(options: { outcomeAware?: boolean; ledger?: boolean } = {}): 
     const mode = script.current;
     const abort = sdk.abortController as AbortController;
     return (async function* () {
+      if (mode === "throw-early") throw new Error("the backend did not start");
       yield { type: "system", subtype: "init", session_id: `native-${Math.random()}` };
       // One message streams as two events with the same id and usage: it counts once.
       yield { type: "assistant", message: { id: "m1", content: [{ type: "text", text: "looking" }], usage: usage(1000, 50) } };
@@ -253,6 +254,48 @@ test("a backend that throws: the session fails, the run is failed with outcome e
   }
 });
 
+test("a backend that fails before any event: the run is failed, and the turn cost nothing (not unknown)", async () => {
+  const r = await rig();
+  try {
+    const { automation, sessionId } = await runOnce(r, "throw-early");
+    const out = await finished(r, automation.id, sessionId);
+    assert.equal(out.run.outcome, "failed");
+    assert.equal(out.runRows.at(-1)!.subtype, "exception");
+    assert.equal(out.runRows.at(-1)!.costKnown, true);
+    assert.equal(out.usage.costUnknownTurns ?? 0, 0);
+  } finally {
+    await r.host.dispose();
+  }
+});
+
+test("a turn cut short by an interrupting message is superseded: the run finishes, the cut turn's cost is unknown", async () => {
+  const r = await rig();
+  try {
+    const { automation, sessionId } = await runOnce(r, "hang");
+    for (let spins = 0; !r.script.hanging && spins < 10_000; spins += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(r.script.hanging, true);
+    r.script.current = "ok";
+    const delivered = await r.host.agents.deliver({
+      messageId: "fork-report-1",
+      from: { kind: "host", name: "a fork" },
+      to: { sessionId },
+      body: "the fork's report",
+      deliveryMode: "interrupt",
+      sentAt: new Date(START).toISOString(),
+    });
+    assert.equal(delivered.accepted, true);
+    const out = await finished(r, automation.id, sessionId);
+    assert.equal(out.run.outcome, "finished");
+    assert.equal(out.run.turnOutcome, "completed");
+    const end = out.runRows.at(-1)!;
+    assert.equal(end.outcome, "completed");
+    assert.equal(end.costKnown, false, "the superseded turn reported no cost");
+    assert.equal(out.usage.costUnknownTurns, 1);
+  } finally {
+    await r.host.dispose();
+  }
+});
+
 test("a stream that ends without a result is an error, not a success", async () => {
   const r = await rig();
   try {
@@ -368,25 +411,44 @@ test("a fire policy host writes a fire row only when the decision changes", asyn
     await host.automations.tick();
     policy.decide = "go";
     await host.automations.tick();
+    // The next two slots both go: each slot gets its own row.
+    now += 3_600_000;
+    await host.automations.tick();
+    now += 3_600_000;
+    await host.automations.tick();
     await host.automations.ledgerFlushed();
-    const fires = ledger.rows.filter((row) => row.kind === "fire" && row.automationId === watch.id).map((row) => (row as { decision: string }).decision);
-    assert.deepEqual(fires, ["hold", "go"]);
+    const fires = ledger.rows.filter((row) => row.kind === "fire" && row.automationId === watch.id);
+    assert.deepEqual(fires.map((row) => (row as { decision: string }).decision), ["hold", "go", "go", "go"]);
+    assert.equal(new Set(fires.map((row) => row.id)).size, 3, "one slot held then went, then two new slots");
   } finally {
     await host.dispose();
   }
 });
 
-test("marshal.events.emit from a session cannot set labels, sessionId or parentId; the host still can", async () => {
+test("marshal.events.emit cannot set labels, sessionId or parentId, cannot emit host events, and keeps the caller's tenant; the host still can", async () => {
   const r = await rig();
   try {
     const target = await r.host.automations.create({ name: "on probe", prompt: "react", triggerType: "event", event: "probe.x", eventMatch: { sessionId: "victim" } });
     const provider = createAutomationsProvider(r.host.automations);
-    const fromSession = (await provider.invoke("marshal.events.emit", { event: "probe.x", payload: { sessionId: "victim", labels: { automation: target.id } } }, { sessionId: "attacker" } as never)) as {
-      output: { started: unknown[] };
-    };
+    type Emitted = { output: { success: boolean; started?: unknown[]; error?: string } };
+    const fromSession = (await provider.invoke("marshal.events.emit", { event: "probe.x", payload: { sessionId: "victim", labels: { automation: target.id } } }, { sessionId: "attacker" } as never)) as Emitted;
     assert.deepEqual(fromSession.output.started, [], "the spoofed sessionId was dropped, so the match fails");
-    const fromHost = (await provider.invoke("marshal.events.emit", { event: "probe.x", payload: { sessionId: "victim" } }, {} as never)) as { output: { started: unknown[] } };
-    assert.equal(fromHost.output.started.length, 1);
+    const noCaller = (await provider.invoke("marshal.events.emit", { event: "probe.x", payload: { sessionId: "victim" } }, {} as never)) as Emitted;
+    assert.deepEqual(noCaller.output.started, [], "stripped even when no caller session is known");
+    const reserved = (await provider.invoke("marshal.events.emit", { event: "session.idle", payload: {} }, { sessionId: "attacker" } as never)) as Emitted;
+    assert.equal(reserved.output.success, false);
+    assert.match(reserved.output.error ?? "", /only the host emits/);
+    const fromHost = await r.host.automations.emit("probe.x", { sessionId: "victim" });
+    assert.equal(fromHost.length, 1);
+
+    const tenanted = await r.host.automations.create({ name: "acme probe", prompt: "react", triggerType: "event", event: "probe.t", tenant: "acme" });
+    r.script.current = "ok";
+    const caller = r.host.agents.launch({ task: "emit", idempotencyKey: "acme-caller", labels: { tenant: "acme" } }).id;
+    await r.host.agents.wait(caller, 5_000);
+    const acme = (await provider.invoke("marshal.events.emit", { event: "probe.t", payload: {} }, { sessionId: caller } as never)) as Emitted;
+    assert.deepEqual((acme.output.started as { automationId: string }[]).map((item) => item.automationId), [tenanted.id], "the caller session's tenant label is the event's tenant");
+    const untenanted = (await provider.invoke("marshal.events.emit", { event: "probe.t", payload: {} }, { sessionId: "attacker" } as never)) as Emitted;
+    assert.deepEqual(untenanted.output.started, []);
   } finally {
     await r.host.dispose();
   }

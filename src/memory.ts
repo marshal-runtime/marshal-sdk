@@ -118,7 +118,10 @@ export interface MemoryStore {
   scopes: readonly MemoryScope[];
   /** Required when a session has several stores (one per home); a single store may leave it out. */
   home?: MemoryHome;
-  /** The scope id a non-preference `remember` without `appliesTo` writes to. Default: the broadest scope (`scopes[0]`). */
+  /**
+   * The scope id a non-preference `remember` without `appliesTo` writes to; one that names no scope fails the write.
+   * Default: the broadest scope (`scopes[0]`).
+   */
   writeScope?: string;
 }
 
@@ -973,10 +976,13 @@ export class HostMemory {
       const wanted: MemoryHome = category === "preference" ? "personal" : "workspace";
       store = input.home || !homed ? candidates[0]! : (candidates.find((each) => each.home === wanted) ?? candidates[0]!);
       // Within a store: a preference goes to the narrowest scope (the person), anything else to the broadest.
-      scope =
-        category === "preference"
-          ? store.scopes.at(-1)
-          : ((store.writeScope !== undefined ? store.scopes.find((entry) => entry.id === store.writeScope) : undefined) ?? store.scopes[0]);
+      if (category === "preference") scope = store.scopes.at(-1);
+      else if (store.writeScope === undefined) scope = store.scopes[0];
+      else {
+        // A writeScope that names no scope is a host mistake: refuse rather than write into the broad scope.
+        scope = store.scopes.find((entry) => entry.id === store.writeScope);
+        if (!scope) throw new Error(`Memory store writeScope "${store.writeScope}" names none of its scopes (${store.scopes.map((entry) => entry.id).join(", ")}).`);
+      }
     }
     await this.requireViewer(store);
     const record = await store.route.create({

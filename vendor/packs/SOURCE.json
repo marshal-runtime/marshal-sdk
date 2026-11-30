@@ -51,7 +51,7 @@
       "runtimeSource": {
         "commit": "1785c55e694516631fe7242b7d9009c68ee69107",
         "repository": "marshal-runtime/marshal-agent-runtime-history",
-        "note": "bots envelope (contributes.bots) on top of the -96 build; built on Coder from this commit with pnpm pack"
+        "note": "the runtime of bots/integration (f318cd4) plus the contributes.bots envelope (PR #74, merged as a merge commit so this commit stays on the branch); built on Coder from this commit with pnpm pack. Not from the desktop: check:packs --desktop reports drift on this pack by design, and vendor-packs.mjs --from <desktop> would put back -96 and drop contributes.bots."
       }
     },
     {

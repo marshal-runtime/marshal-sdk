@@ -30,6 +30,8 @@ const DEFAULT_TICK_MS = 5_000;
 const CONDITION_INTERVALS = [5, 15, 30, 60];
 const PRINCIPAL = { id: "marshal-sdk:automations", kind: "agent" } as const;
 const MAX_REASON_CHARS = 1_000;
+/** Event types only the host emits: a caller must not be able to forge a finished run (the `after` chain) or a host event. */
+export const RESERVED_EVENT_PREFIXES: readonly string[] = ["session.", "marshal.", "automation.", "host."];
 /** The capability a condition-check session calls with its verdict. */
 export const REPORT_CONDITION = "marshal.automation.reportCondition";
 /** First line of every condition-check prompt. */
@@ -282,8 +284,9 @@ export interface HostAutomationsOptions {
   tenantLabel?: string;
   /**
    * A durable record of fires and runs (bots/types.ts LedgerRow): a `fire` row per fire (under a fire policy, only when
-   * the decision changes), a `run` row when a run starts and when it ends, with the automation's labels on every row.
-   * A ledger failure is logged and never fails a run. Default: none.
+   * the decision for that slot changes), a `run` row when a run starts and when it ends, with the automation's labels
+   * on every row. A run that wakes an existing session (`targetSessionId`) writes no run rows: that session's end
+   * belongs to whoever started it. A ledger failure is logged and never fails a run. Default: none.
    */
   ledger?: LedgerStore;
   /** The `host` field of ledger rows. Default: the port's host id. */
@@ -577,6 +580,21 @@ export class HostAutomations {
   }
 
   /**
+   * An event a session emitted (`marshal.events.emit`). emit() trusts `labels`, `sessionId` and `parentId` (they end
+   * runs and pick the tenant), so they are dropped; the tenant is the calling session's own, and the host's own event
+   * types are refused.
+   */
+  async emitFromSession(type: string, payload: unknown, callerSessionId: string | undefined): Promise<{ automationId: string; sessionId: string }[]> {
+    if (RESERVED_EVENT_PREFIXES.some((prefix) => type.startsWith(prefix))) throw invalid(`${type} is an event only the host emits.`);
+    const data = payload && typeof payload === "object" && !Array.isArray(payload) ? { ...(payload as Record<string, unknown>) } : {};
+    delete data.labels;
+    delete data.sessionId;
+    delete data.parentId;
+    const tenant = callerSessionId ? this.options.sessions.get(callerSessionId)?.labels?.[this.tenantLabel] : undefined;
+    return this.emit(type, data, tenant);
+  }
+
+  /**
    * An automation's run finished: its root session went idle the first time, or failed. Records it on the run and,
    * when it finished well, owes a fire to every `after` automation of the same tenant that follows it (due at its
    * notBefore time, or now). Hosts whose runs end elsewhere call this themselves.
@@ -585,7 +603,10 @@ export class HostAutomations {
     const upstream = this.definitions.get(automationId);
     if (!upstream) return;
     const index = upstream.runs.findIndex((run) => run.sessionId === sessionId);
-    if (index < 0 || upstream.runs[index]!.finishedAt) return;
+    if (index < 0 || upstream.runs[index]!.finishedAt) {
+      this.timedOut.delete(sessionId);
+      return;
+    }
     const finishedAt = this.now();
     const aware = this.options.outcomeAware === true && detail !== undefined;
     const runs = upstream.runs.map((run, at) =>
@@ -646,7 +667,7 @@ export class HostAutomations {
       const due = trigger.notBefore ? Math.max(latest.finishedAt.getTime(), localTimeOn(latest.finishedAt, trigger.notBefore, zone)) : latest.finishedAt.getTime();
       if (trigger.within && trigger.mode !== "all" && due - latest.finishedAt.getTime() > parseDuration(trigger.within)) {
         this.decide(downstream, "skip", "after");
-        this.recordFire(downstream, "after", "skip", {});
+        this.recordFire(downstream, "after", "skip", fireId);
         this.options.log?.(`automation ${downstream.id}: ${upstream.id} finished outside its window (${trigger.notBefore} within ${trigger.within}); skipped`);
         continue;
       }
@@ -732,18 +753,20 @@ export class HostAutomations {
   }
 
   /**
-   * One `fire` row per fire. Under a fire policy a held fire is asked again on every tick, so a policy host writes a row
-   * only when the automation's decision changes; a manual run (no policy is asked) always writes `go`.
+   * One `fire` row per fire slot. Under a fire policy a held fire is asked again on every tick, so a policy host writes a
+   * row for a slot only when its decision changes; a manual run (no policy is asked) always writes `go`.
    */
-  private recordFire(automation: Automation, trigger: AutomationRunTrigger, decision: FireDecision, extra: { scheduledFor?: string; owed?: OwedFire }): void {
+  private recordFire(automation: Automation, trigger: AutomationRunTrigger, decision: FireDecision, slot: string): void {
     if (!this.options.ledger) return;
+    const id = `${automation.id}:${slot}`;
     if (this.options.firePolicy && trigger !== "manual") {
-      if (this.ledgerDecisions.get(automation.id) === decision) return;
-      this.ledgerDecisions.set(automation.id, decision);
+      if (this.ledgerDecisions.get(id) === decision) return;
+      // Only a held slot is asked again; a slot that went or was skipped is done.
+      if (decision === "hold") this.ledgerDecisions.set(id, decision);
+      else this.ledgerDecisions.delete(id);
     }
     const now = this.now();
-    const slot = extra.scheduledFor ?? extra.owed?.scheduledFor ?? now.toISOString();
-    this.record([{ ...this.rowBase(automation, "fire", `${automation.id}:${slot}`, now), kind: "fire", trigger, decision }]);
+    this.record([{ ...this.rowBase(automation, "fire", id, now), kind: "fire", trigger, decision }]);
   }
 
   private setAwaiting(id: string, awaiting: Automation["awaiting"] | undefined): void {
@@ -851,17 +874,22 @@ export class HostAutomations {
       trigger !== "manual" && this.options.firePolicy
         ? await this.options.firePolicy({ automation, trigger, ...(automation.tenant ? { tenant: automation.tenant } : {}), at: this.now() })
         : "go";
-    this.recordFire(automation, trigger, decision, extra);
+    // The fire's slot: the same for a held fire asked again from `owed` as when it first fired.
+    const firedAt = this.now().toISOString();
+    const slot = extra.scheduledFor ?? extra.owed?.scheduledFor ?? extra.fireId ?? extra.owed?.fireId ?? extra.owed?.dueAt ?? firedAt;
+    // A `go` is recorded once the run is past its own checks, next to its start row.
+    const recordGo = () => this.recordFire(automation, trigger, "go", slot);
+    if (decision !== "go") this.recordFire(automation, trigger, decision, slot);
     if (trigger !== "manual" && this.options.firePolicy) {
       if (decision !== "go") {
         this.decide(automation, decision, trigger);
         if (decision === "hold") {
           const held: OwedFire = extra.owed
-            ? { ...extra.owed, heldAt: extra.owed.heldAt ?? this.now().toISOString() }
+            ? { ...extra.owed, heldAt: extra.owed.heldAt ?? firedAt }
             : {
                 trigger,
-                dueAt: this.now().toISOString(),
-                heldAt: this.now().toISOString(),
+                dueAt: firedAt,
+                heldAt: firedAt,
                 ...(extra.scheduledFor ? { scheduledFor: extra.scheduledFor } : {}),
                 ...(extra.fireId ? { fireId: extra.fireId } : {}),
                 ...(extra.event ? { event: extra.event } : {}),
@@ -897,6 +925,7 @@ export class HostAutomations {
         ...(state !== "started" ? { finishedAt: at.toISOString() } : {}),
         ...(error !== undefined ? { error } : {}),
       });
+      recordGo();
       this.record([jobRow("started", this.now())]);
       try {
         await handler({
@@ -979,21 +1008,25 @@ export class HostAutomations {
         labels: { ...hostLabels, automation: automation.id, trigger },
       }).id;
     }
-    if (!automation.job) {
-      // A woken session is not this run's own: its row id carries the time, so each wake is its own run.
-      const runId = automation.targetSessionId ? `${sessionId}:${this.now().toISOString()}` : sessionId;
-      this.record([
-        {
-          ...this.rowBase(automation, "run", runId),
-          kind: "run",
-          trigger,
-          state: "started",
-          sessionId,
-          ...(started.agent ? { agent: started.agent } : {}),
-        },
-      ]);
-    }
     const current = this.require(automation.id);
+    if (!automation.job) {
+      recordGo();
+      // A woken session's end belongs to whoever started it, and a replayed fire (same idempotency key) is a run
+      // already recorded: neither writes a start row.
+      const replayed = current.runs.some((run) => run.sessionId === sessionId);
+      if (!automation.targetSessionId && !replayed) {
+        this.record([
+          {
+            ...this.rowBase(automation, "run", sessionId),
+            kind: "run",
+            trigger,
+            state: "started",
+            sessionId,
+            ...(started.agent ? { agent: started.agent } : {}),
+          },
+        ]);
+      }
+    }
     const runs = [
       ...current.runs,
       {
@@ -1523,16 +1556,8 @@ export function createAutomationsProvider(automations: HostAutomations): Capabil
             return { output: { success: true, sessionId: await automations.runNow(String(input.id)) } };
           case REPORT_CONDITION:
             return { output: { success: true, ...automations.reportCondition(caller, { met: input.met, reason: input.reason }) } };
-          case "marshal.events.emit": {
-            const payload = { ...((input.payload ?? {}) as Record<string, unknown>) };
-            // emit() trusts labels, sessionId and parentId (they end runs and pick the tenant); a session may not set them.
-            if (caller) {
-              delete payload.labels;
-              delete payload.sessionId;
-              delete payload.parentId;
-            }
-            return { output: { success: true, started: await automations.emit(String(input.event), payload) } };
-          }
+          case "marshal.events.emit":
+            return { output: { success: true, started: await automations.emitFromSession(String(input.event), input.payload, caller) } };
           default:
             throw Object.assign(new Error(`Unknown capability ${name}.`), { code: "not-found" });
         }

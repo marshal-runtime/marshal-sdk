@@ -1,7 +1,7 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 
-import type { Automation, HostAutomations } from "./automations.js";
+import { RESERVED_EVENT_PREFIXES, type Automation, type HostAutomations } from "./automations.js";
 
 /**
  * The host API code outside the SDK uses to put schedules and events INTO its automations: a brand VM's zs.schedule.*
@@ -48,8 +48,6 @@ export interface ApiResponse {
 
 const EXTERNAL = "external:";
 const EVENT_TYPE = /^[a-z][a-z0-9._-]{0,63}$/;
-/** Events the host itself emits: a caller must not be able to forge a finished run (the `after` chain) or a host event. */
-const RESERVED_EVENT_PREFIXES = ["session.", "marshal.", "automation.", "host."];
 const MAX_PAYLOAD_BYTES = 16 * 1024;
 const SCHEDULE_FIELDS = new Set(["name", "description", "prompt", "schedule", "timezone", "runAt", "runInMinutes", "oneShot", "enabled", "targetSessionId", "model", "reasoningEffort"]);
 const SCOPES: readonly ExternalScope[] = ["schedule:read", "schedule:write", "event:emit"];
