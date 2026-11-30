@@ -17,8 +17,10 @@ export class BotRoute implements PersonRoute {
   }
 
   async deliver(entry: DecisionEntry): Promise<{ delivered: boolean; ref?: string; error?: string }> {
-    void entry; void this.inner; void this.botOfSession;
-    throw new Error("not implemented yet (Lane A core)");
+    const addressed = entry.to?.includes(this.id) === true;
+    const ownSession = entry.sessionId !== undefined && this.botOfSession(entry.sessionId) === this.bot;
+    if (!addressed && !ownSession) return { delivered: false, ref: "other bot" };
+    return this.inner.deliver(entry);
   }
 
   start(sink: (answer: InboundAnswer) => Promise<AnswerResult>): void | Promise<void> {
