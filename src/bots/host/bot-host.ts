@@ -158,7 +158,8 @@ export async function createBotHost(options: BotHostOptions): Promise<BotHost> {
     void gap(bot, `Claude token missing or expired; ${bots.get(bot)?.entry.identity?.displayName ?? bot} runs fail until it is refreshed. ${reason}`);
   };
 
-  const ledgerRows = async (bot: string, since: string) => ledger.query({ label: { key: "bot", value: bot }, since });
+  // Every row, not the newest per id: a cost row restates its session's running total, and month-to-date splits it by month.
+  const ledgerRows = async (bot: string, since: string) => ledger.query({ label: { key: "bot", value: bot }, since, every: true });
   const refreshSpend = async (bot: HostedBot): Promise<MonthToDate> => {
     const at = now();
     const rows = await ledgerRows(bot.entry.id, previousMonthStart(at));
