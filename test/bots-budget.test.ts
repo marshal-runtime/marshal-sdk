@@ -123,5 +123,5 @@ test("a different budget amount or month restarts the key", () => {
 test("custom alertAt thresholds are used", () => {
   const custom: BotEntry = { ...bot, budget: { monthlyUsd: 100, alertAt: [0.25] } };
   assert.equal(evaluateBudget({ bot: custom, budgetUsd: 100, mtd: mtd({ spentUsd: 30 }), reported: [] })?.threshold, 0.25);
-  assert.equal(evaluateBudget({ bot: custom, budgetUsd: 100, mtd: mtd({ spentUsd: 60 }), reported: [] })?.threshold, 0.75);
+  assert.equal(evaluateBudget({ bot: custom, budgetUsd: 100, mtd: mtd({ spentUsd: 80 }), reported: [] })?.threshold, 0.75);
 });

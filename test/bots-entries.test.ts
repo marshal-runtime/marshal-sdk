@@ -108,7 +108,7 @@ test("bots must be a list of 1 to 8 with unique ids", () => {
   refused({ bots: [] }, /1 to 8 bots/);
   refused({ bots: Array.from({ length: 9 }, (_, index) => bot({ id: `bot${index}` })) }, /1 to 8 bots/);
   refused({ bots: [bot({ id: "Bad Id" })] }, /bot id/);
-  refused({ bots: [bot(), bot({ agents: ["watcher"] })] }, /repeats/);
+  refused({ bots: [bot({ agents: ["watcher"], routines: ["routines/watch.yaml"] }), bot({ agents: ["investigator"], routines: ["routines/investigate.yaml"] })] }, /bot "databot" repeats/);
 });
 
 test("only known keys are allowed on a bot, a KPI, the budget, the identity and the memory", () => {
