@@ -46,8 +46,13 @@
     },
     {
       "name": "@marshal/agent-runtime-extensions",
-      "archive": "marshal-agent-runtime-extensions-0.1.0-marshal-host-96.tgz",
-      "sha256": "2efd0de873edb2421d3c5d8e59aec39b2e39c35ecb0ceff48a28136864307176"
+      "archive": "marshal-agent-runtime-extensions-0.1.0-bots.1.tgz",
+      "sha256": "4d1f82f630cc134e7e08b38c39c06e78f2176d26b8197813e0d37b78f69c29e4",
+      "runtimeSource": {
+        "commit": "1785c55e694516631fe7242b7d9009c68ee69107",
+        "repository": "marshal-runtime/marshal-agent-runtime-history",
+        "note": "bots envelope (contributes.bots) on top of the -96 build; built on Coder from this commit with pnpm pack"
+      }
     },
     {
       "name": "@marshal/agent-runtime-host",
