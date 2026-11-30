@@ -71,6 +71,7 @@ function fixturePackage(root: string): string {
       },
     }),
   );
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "@fixture/bots", version: "0.1.0", private: true, type: "commonjs", main: "runtime.cjs" }));
   fs.writeFileSync(
     path.join(dir, "runtime.cjs"),
     `const OUT = { type: "object", additionalProperties: false, properties: { ok: { type: "boolean" }, value: { type: ["number", "null"] }, sampleSize: { type: "number" }, asOf: { type: "string" } } };
@@ -123,7 +124,7 @@ function backend(script: { target: string; input?: unknown }[] = [], costUsd = 0
       const tools = (options.mcpServers as any).marshal.instance._registeredTools;
       for (const step of script) {
         const result = await tools.runtime_exec.handler({ targetType: "operation", target: step.target, input: step.input ?? {} }, {});
-        seen.calls.push({ target: step.target, result: result.structuredContent ?? result });
+        seen.calls.push({ target: step.target, result: JSON.parse(result.content[0].text) });
       }
       yield { type: "result", subtype: "success", is_error: false, result: "done", usage: { input_tokens: 10, output_tokens: 5 }, total_cost_usd: costUsd };
     })();
@@ -332,7 +333,7 @@ test("bot host: a run carries bot labels, the bot prompt and token env, is broke
   assert.equal(session.labels.bot, "fx");
   assert.equal(session.labels.botExtension, "@fixture/bots");
   const options = seen.options[0]!;
-  assert.match(String(options.systemPrompt ?? ""), /## You are a bot/);
+  assert.match(JSON.stringify(options.systemPrompt ?? ""), /## You are a bot/);
   assert.equal(options.env.CLAUDE_CODE_OAUTH_TOKEN, "token-one");
   assert.equal(options.env.ANTHROPIC_API_KEY, undefined);
   assert.equal(options.strictMcpConfig, true);
