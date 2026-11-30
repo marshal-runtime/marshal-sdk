@@ -61,14 +61,14 @@ class MemoryLedger implements LedgerStore {
 interface Rig {
   host: MarshalHost;
   ledger: MemoryLedger;
-  script: { current: Script };
+  script: { current: Script; hanging?: boolean };
 }
 
 async function rig(options: { outcomeAware?: boolean; ledger?: boolean } = {}): Promise<Rig> {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "marshal-sdk-bots-outcome-")));
   fs.mkdirSync(path.join(root, "workspace"));
   const packageRoot = probePackage(root);
-  const script = { current: "ok" as Script };
+  const script: Rig["script"] = { current: "ok" };
   const ledger = new MemoryLedger();
   const query: QueryFn = ({ options: sdk }) => {
     const mode = script.current;
@@ -80,7 +80,8 @@ async function rig(options: { outcomeAware?: boolean; ledger?: boolean } = {}): 
       yield { type: "assistant", message: { id: "m1", content: [{ type: "text", text: "looking" }], usage: usage(1000, 50) } };
       yield { type: "assistant", message: { id: "m2", content: [{ type: "text", text: "still looking" }], usage: usage(2000, 70) } };
       if (mode === "hang") {
-        await new Promise<void>((resolve) => abort.signal.addEventListener("abort", () => resolve()));
+        script.hanging = true;
+        if (!abort.signal.aborted) await new Promise<void>((resolve) => abort.signal.addEventListener("abort", () => resolve()));
         throw Object.assign(new Error("aborted"), { name: "AbortError" });
       }
       if (mode === "throw") throw new Error("the backend crashed");
@@ -210,6 +211,9 @@ test("time limit reached: the run is failed as cancelled (time limit), with its 
     let sessionId: string;
     try {
       sessionId = await r.host.automations.runNow(automation.id);
+      // The backend must be mid-turn (its abort listener set) before the clock reaches the limit.
+      for (let spins = 0; !r.script.hanging && spins < 10_000; spins += 1) await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(r.script.hanging, true);
       mock.timers.tick(61_000);
     } finally {
       mock.timers.reset();
