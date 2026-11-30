@@ -457,6 +457,7 @@ export async function createBotHost(options: BotHostOptions): Promise<BotHost> {
       jobs,
       extensions: { resolve: (identity: string) => (packages.has(identity) ? { packageRoot: packages.get(identity)! } : undefined) },
       ledger,
+      ledgerHost: hostId,
       outcomeAware: true,
       timezone: "UTC",
       ...(options.now ? { now: options.now } : {}),
@@ -477,7 +478,7 @@ export async function createBotHost(options: BotHostOptions): Promise<BotHost> {
           },
         };
       },
-    } as MarshalHostOptions["automations"],
+    },
     onSessionEvent,
     log,
   };
