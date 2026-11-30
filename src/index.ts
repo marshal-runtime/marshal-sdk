@@ -28,6 +28,8 @@ export {
   type AgentSummary,
   type AgentTranscript,
   type QueryFn,
+  type TurnOutcome,
+  type TurnOutcomeKind,
 } from "./agent-port.js";
 export { callerSessionId, createAgentProvider, createSessionToolsProvider } from "./agent-provider.js";
 export {
@@ -379,3 +381,4 @@ export {
 } from "./memory.js";
 export { typedGraphMemoryRoute, type TypedGraphExecute, type TypedGraphHit, type TypedGraphMemoryRouteOptions } from "./memory-typed-graph.js";
 export { isRuntimeConnection, REMOTE_HOST_TOOLS, remoteEmbedderToolSet, remoteHostToolSet, type RemoteRuntime, type RemoteRuntimeCommand, type RemoteRuntimeConnection, type RemoteToolResult } from "./remote-tools.js";
+export * from "./bots/index.js";

@@ -36,6 +36,11 @@ export interface MemoryScope {
    * it (`workspace:<workspace name>`), byte for byte the desktop's `workspaceScope` and the Brain extension's default.
    */
   name?: string;
+  /**
+   * A scope this one nests in: the scope string is `<under's string>/<key parts or name>`, e.g. a bot's slice
+   * `workspace:zyg/bot=databot` under the workspace home. Without it the string is unchanged.
+   */
+  under?: MemoryScope;
 }
 
 /** One edge from a memory: exactly one target (a graph node, a code path with an optional symbol, a session, a person). */
@@ -113,6 +118,8 @@ export interface MemoryStore {
   scopes: readonly MemoryScope[];
   /** Required when a session has several stores (one per home); a single store may leave it out. */
   home?: MemoryHome;
+  /** The scope id a non-preference `remember` without `appliesTo` writes to. Default: the broadest scope (`scopes[0]`). */
+  writeScope?: string;
 }
 
 export interface MemoryOptions {
@@ -286,11 +293,13 @@ const KEY_PART = /[^A-Za-z0-9._@-]+/g;
 
 /** `<id>:<k>=<v>/...`: the scope as the Brain stores it, an opaque equality key. */
 export function scopeString(scope: MemoryScope): string {
-  if (scope.name !== undefined) return `${scope.id}:${scope.name}`;
-  const parts = Object.entries(scope.key)
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([key, value]) => `${key.replace(KEY_PART, "-")}=${String(value).replace(KEY_PART, "-")}`);
-  return `${scope.id}:${parts.join("/")}`;
+  const parts =
+    scope.name ??
+    Object.entries(scope.key)
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, value]) => `${key.replace(KEY_PART, "-")}=${String(value).replace(KEY_PART, "-")}`)
+      .join("/");
+  return scope.under ? `${scopeString(scope.under)}/${parts}` : `${scope.id}:${parts}`;
 }
 
 /** Runs one Brain capability (the host's runtime, as the host). */
@@ -964,7 +973,10 @@ export class HostMemory {
       const wanted: MemoryHome = category === "preference" ? "personal" : "workspace";
       store = input.home || !homed ? candidates[0]! : (candidates.find((each) => each.home === wanted) ?? candidates[0]!);
       // Within a store: a preference goes to the narrowest scope (the person), anything else to the broadest.
-      scope = category === "preference" ? store.scopes.at(-1) : store.scopes[0];
+      scope =
+        category === "preference"
+          ? store.scopes.at(-1)
+          : ((store.writeScope !== undefined ? store.scopes.find((entry) => entry.id === store.writeScope) : undefined) ?? store.scopes[0]);
     }
     await this.requireViewer(store);
     const record = await store.route.create({
