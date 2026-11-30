@@ -1,4 +1,4 @@
-import { brainCapabilityRoute, companyBrainStores, type BrainCall, type BrainMemoryRoute, type MemoryOptions, type MemoryScope, type MemoryStore } from "../../memory.js";
+import { brainCapabilityRoute, companyBrainStores, scopeString, type BrainCall, type BrainMemoryRoute, type MemoryOptions, type MemoryScope, type MemoryStore } from "../../memory.js";
 import type { SessionRecord } from "../../session-store.js";
 import { BOT_LABEL } from "../types.js";
 
@@ -14,12 +14,16 @@ export function botSliceScope(workspace: string, bot: string): MemoryScope {
   return { id: "bot", key: { bot }, under: workspaceScope(workspace) };
 }
 
-/** A route that refuses what would turn a bot's fact into a person's: preferences, always-on memories, `supersedes`. */
-function sliceRoute(inner: BrainMemoryRoute): BrainMemoryRoute {
+/**
+ * A route that refuses what would turn a bot's fact into a person's (preferences, always-on memories, `supersedes`) and
+ * any write outside the bot's slice (`remember {appliesTo: "workspace"}` would otherwise reach the team scope).
+ */
+function sliceRoute(inner: BrainMemoryRoute, slice: string): BrainMemoryRoute {
   return {
     ...inner,
     create: async (input) => {
       if (input.category === "preference" || input.alwaysOn === true || input.supersedes) throw refuse();
+      if (input.scope !== slice) throw refuse();
       return inner.create(input);
     },
     update: async (input) => {
@@ -31,12 +35,13 @@ function sliceRoute(inner: BrainMemoryRoute): BrainMemoryRoute {
 
 /**
  * A bot session's only memory store: the workspace home with scopes [workspace, bot slice], `writeScope: "bot"`, and a
- * route that refuses `category: "preference"`, `alwaysOn: true` and `supersedes` with BOT_SLICE_REFUSAL.
+ * route that refuses `category: "preference"`, `alwaysOn: true`, `supersedes` and any scope but the slice with
+ * BOT_SLICE_REFUSAL. The bot reads the workspace and its slice, and writes only its slice.
  */
 export function botMemoryStore(call: BrainCall, input: { workspace: string; bot: string }): MemoryStore {
   return {
     home: "workspace",
-    route: sliceRoute(brainCapabilityRoute("brain:workspace", call, { home: "workspace" })),
+    route: sliceRoute(brainCapabilityRoute("brain:workspace", call, { home: "workspace" }), scopeString(botSliceScope(input.workspace, input.bot))),
     scopes: [workspaceScope(input.workspace), botSliceScope(input.workspace, input.bot)],
     writeScope: "bot",
   };

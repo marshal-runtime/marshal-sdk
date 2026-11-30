@@ -47,12 +47,14 @@ test("a fact goes through to the Brain, tagged with the workspace home", async (
   assert.equal(calls[0]!.input.scope, "workspace:zyg/bot=databot");
 });
 
-test("a preference, an always-on memory and a `supersedes` are refused before any Brain call", async () => {
+test("a preference, an always-on memory, a `supersedes` and a write outside the slice are refused before any Brain call", async () => {
   const { call, calls } = rig();
   const store = botMemoryStore(call, { workspace: "zyg", bot: "databot" });
   await assert.rejects(() => store.route.create(create({ category: "preference" })), refusal);
   await assert.rejects(() => store.route.create(create({ alwaysOn: true })), refusal);
   await assert.rejects(() => store.route.create(create({ supersedes: "old" })), refusal);
+  await assert.rejects(() => store.route.create(create({ scope: "workspace:zyg" })), refusal);
+  await assert.rejects(() => store.route.create(create({ scope: "workspace:zyg/bot=otherbot" })), refusal);
   assert.equal(calls.length, 0);
 });
 
