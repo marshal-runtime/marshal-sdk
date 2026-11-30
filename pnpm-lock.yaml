@@ -12,7 +12,7 @@ overrides:
   '@marshal/agent-runtime-core': file:vendor/packs/marshal-agent-runtime-core-0.1.0-marshal-host-96.tgz
   '@marshal/agent-runtime-delegation': file:vendor/packs/marshal-agent-runtime-delegation-0.1.0-marshal-host-96.tgz
   '@marshal/agent-runtime-effects': file:vendor/packs/marshal-agent-runtime-effects-0.1.0-marshal-host-96.tgz
-  '@marshal/agent-runtime-extensions': file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-marshal-host-96.tgz
+  '@marshal/agent-runtime-extensions': file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-bots.1.tgz
   '@marshal/agent-runtime-host': file:vendor/packs/marshal-agent-runtime-host-0.1.0-marshal-host-96.tgz
   '@marshal/agent-runtime-manifest': file:vendor/packs/marshal-agent-runtime-manifest-0.1.0-marshal-host-96.tgz
   '@marshal/agent-runtime-org': file:vendor/packs/marshal-agent-runtime-org-0.1.0-marshal-host-96.tgz
@@ -417,8 +417,8 @@ packages:
     version: 0.1.0
     engines: {node: '>=22.13.0'}
 
-  '@marshal/agent-runtime-extensions@file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-marshal-host-96.tgz':
-    resolution: {integrity: sha512-EWEusXhLiZ+a8fYjOlSKdd/Sl5qx9vU+Q+Ell6gthH1O5ephWWlQATBKTVyh8l0CrusSmWZoltL0z8D2o83Q7A==, tarball: file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-marshal-host-96.tgz}
+  '@marshal/agent-runtime-extensions@file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-bots.1.tgz':
+    resolution: {integrity: sha512-PEzfh+CbMM5qhJ2DR42sEig/b1iTqStAgyacpu1qRny7R0NW276Tw1uWNAiawdlZnk1xXtdPUk+AFALUm0BrSQ==, tarball: file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-bots.1.tgz}
     version: 0.1.0
     engines: {node: '>=22.13.0'}
 
@@ -1397,7 +1397,7 @@ snapshots:
     dependencies:
       '@marshal/agent-runtime-composer': file:vendor/packs/marshal-agent-runtime-composer-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-core': file:vendor/packs/marshal-agent-runtime-core-0.1.0-marshal-host-96.tgz
-      '@marshal/agent-runtime-extensions': file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-marshal-host-96.tgz
+      '@marshal/agent-runtime-extensions': file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-bots.1.tgz
       '@marshal/agent-runtime-provider-kit': file:vendor/packs/marshal-agent-runtime-provider-kit-0.1.0-marshal-host-96.tgz
 
   '@marshal/agent-runtime-composer@file:vendor/packs/marshal-agent-runtime-composer-0.1.0-marshal-host-96.tgz':
@@ -1423,7 +1423,7 @@ snapshots:
       '@marshal/agent-runtime-core': file:vendor/packs/marshal-agent-runtime-core-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-delegation': file:vendor/packs/marshal-agent-runtime-delegation-0.1.0-marshal-host-96.tgz
 
-  '@marshal/agent-runtime-extensions@file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-marshal-host-96.tgz':
+  '@marshal/agent-runtime-extensions@file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-bots.1.tgz':
     dependencies:
       '@marshal/agent-runtime-composer': file:vendor/packs/marshal-agent-runtime-composer-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-core': file:vendor/packs/marshal-agent-runtime-core-0.1.0-marshal-host-96.tgz
@@ -1435,7 +1435,7 @@ snapshots:
       '@marshal/agent-runtime-composer': file:vendor/packs/marshal-agent-runtime-composer-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-core': file:vendor/packs/marshal-agent-runtime-core-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-effects': file:vendor/packs/marshal-agent-runtime-effects-0.1.0-marshal-host-96.tgz
-      '@marshal/agent-runtime-extensions': file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-marshal-host-96.tgz
+      '@marshal/agent-runtime-extensions': file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-bots.1.tgz
       '@marshal/agent-runtime-manifest': file:vendor/packs/marshal-agent-runtime-manifest-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-permissions': file:vendor/packs/marshal-agent-runtime-permissions-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-provider-artifacts': file:vendor/packs/marshal-agent-runtime-provider-artifacts-0.1.0-marshal-host-96.tgz
@@ -1468,7 +1468,7 @@ snapshots:
     dependencies:
       '@marshal/agent-runtime-composer': file:vendor/packs/marshal-agent-runtime-composer-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-core': file:vendor/packs/marshal-agent-runtime-core-0.1.0-marshal-host-96.tgz
-      '@marshal/agent-runtime-extensions': file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-marshal-host-96.tgz
+      '@marshal/agent-runtime-extensions': file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-bots.1.tgz
       esbuild: 0.27.7
       typescript: 5.9.3
 
@@ -1508,7 +1508,7 @@ snapshots:
       '@marshal/agent-runtime-core': file:vendor/packs/marshal-agent-runtime-core-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-delegation': file:vendor/packs/marshal-agent-runtime-delegation-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-effects': file:vendor/packs/marshal-agent-runtime-effects-0.1.0-marshal-host-96.tgz
-      '@marshal/agent-runtime-extensions': file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-marshal-host-96.tgz
+      '@marshal/agent-runtime-extensions': file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-bots.1.tgz
       '@marshal/agent-runtime-host': file:vendor/packs/marshal-agent-runtime-host-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-manifest': file:vendor/packs/marshal-agent-runtime-manifest-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-typescript': file:vendor/packs/marshal-agent-runtime-typescript-0.1.0-marshal-host-96.tgz

@@ -441,6 +441,8 @@ interface LiveAgent {
   structuredOutput?: unknown;
   /** The outcome of the last turn that ran (set by the turn itself). */
   lastOutcome?: TurnOutcome;
+  /** The running turn was aborted for an interrupting message: superseded, not cancelled. */
+  interrupted?: boolean;
 }
 
 const IMAGE_TYPES: Record<string, string> = {
@@ -639,6 +641,7 @@ export class ClaudeAgentPort {
     }
     if (deliveryMode === "interrupt") {
       agent.queue.unshift(item);
+      if (agent.abort && !agent.abort.signal.aborted) agent.interrupted = true;
       agent.abort?.abort();
       return "started";
     }
@@ -663,6 +666,7 @@ export class ClaudeAgentPort {
   cancel(agentId: string): AgentSummary {
     const agent = this.agent(agentId);
     dropQueue(agent);
+    agent.interrupted = false;
     agent.abort?.abort();
     const live = this.processes.get(agentId);
     if (live) this.closeProcess(live, "cancelled");
@@ -747,9 +751,13 @@ export class ClaudeAgentPort {
       while (item !== undefined) {
         let reply: string | undefined;
         agent.lastOutcome = undefined;
+        agent.interrupted = false;
         try {
           reply = await this.turn(agent, item.text, item.attachments, item.from, item.id);
-          merge(agent.lastOutcome ?? { outcome: "completed" });
+          // A turn an interrupting message cut short is superseded by the turn that follows: it does not make the
+          // session's outcome cancelled (its cost still counts as unknown).
+          const { interrupted, lastOutcome } = agent as LiveAgent;
+          if (!(interrupted && lastOutcome?.outcome === "cancelled")) merge(lastOutcome ?? { outcome: "completed" });
         } catch (error) {
           // A turn that failed before it reached the backend (preparation, launch options) set no outcome of its own.
           merge(agent.lastOutcome ?? { outcome: "error", subtype: "exception" });
@@ -768,7 +776,7 @@ export class ClaudeAgentPort {
       dropQueue(agent);
       agent.running = false;
       const failed = this.options.store.update(agent.id, { state: "failed", lastError: errorText(error) });
-      this.announce("session.failed", failed, { ...drained, outcome: "error" });
+      this.announce("session.failed", failed, drained?.outcome === "error" ? drained : { outcome: "error", subtype: "exception" });
       this.settle(agent.id, { state: "failed", error: errorText(error) });
       throw error;
     } finally {
@@ -955,6 +963,7 @@ export class ClaudeAgentPort {
         this.options.log?.(`agent ${agent.id}: onEvent failed: ${errorText(error)}`);
       }
     }
+    acc.seen = true;
     // A streamed delta of a message still being written: proof the backend is working, not a record of the turn.
     if (event.type === "stream_event") {
       store.touch(agent.id);
@@ -996,10 +1005,12 @@ export class ClaudeAgentPort {
 
   /**
    * A turn that ended without its result (cancelled, the backend threw, or the stream closed): the backend reported no
-   * usage or cost for it, so the tokens its streamed messages carried are added, and the turn counts as cost unknown.
+   * usage or cost for it, so the tokens its streamed messages carried are added (at least what it used), and the turn
+   * counts as cost unknown. A turn the backend never answered at all cost nothing.
    */
   private cutOff(agent: LiveAgent, acc: TurnAccumulator, outcome: TurnOutcomeKind, subtype?: string): void {
     agent.lastOutcome = { outcome, ...(subtype ? { subtype } : {}) };
+    if (!acc.seen) return;
     const tokens = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
     for (const usage of acc.partial?.values() ?? []) {
       tokens.inputTokens += num(usage.input_tokens);
@@ -1266,8 +1277,13 @@ interface TurnAccumulator {
   subtype?: string;
   terminalReason?: string;
   apiErrorStatus?: number;
-  /** The latest usage of each streamed assistant message, by message id: what a turn cut off before its result used. */
+  /**
+   * The latest usage of each streamed assistant message, by message id: what a turn cut off before its result used.
+   * A lower bound: an assistant event carries the usage at its message's start, not the final output count.
+   */
   partial?: Map<string, Record<string, unknown>>;
+  /** The backend sent at least one event: a turn cut off after this may have cost something nobody reported. */
+  seen?: boolean;
 }
 
 type HookMatchers = Readonly<Record<string, unknown>>;
