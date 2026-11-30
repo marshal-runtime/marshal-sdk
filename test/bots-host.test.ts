@@ -9,7 +9,8 @@ import type { SessionRecord } from "../src/session-store.js";
 import { createBotHost, type BotHost } from "../src/bots/host/bot-host.js";
 import { claudeLaunchOptions, ClaudeTokenError } from "../src/bots/host/claude-launch.js";
 import { parseBotsConfig, type BotsConfig } from "../src/bots/host/config.js";
-import { botCanUseTool, decideBotCall, prepareBotEnvironment, type BotSessionInfo } from "../src/bots/host/guards.js";
+import { stateKeyProblem } from "../src/bots/host/capabilities.js";
+import { botCanUseTool, botPreToolUseHook, decideBotCall, prepareBotEnvironment, type BotSessionInfo } from "../src/bots/host/guards.js";
 import { botPromptLayer, BOT_LAYER_MAX_CHARS } from "../src/bots/host/prompt-layer.js";
 import type { CostRow, KpiRow, RunRow } from "../src/bots/types.js";
 
@@ -183,9 +184,44 @@ test("broker: a bot calls only its own capabilities and the bot tools, within th
   assert.ok(!allowed("knowledge.context", { target: { kind: "node", id: "cloud:memory:mem-1" } }));
   assert.ok(allowed("knowledge.context", { target: { kind: "node", id: "zyg:code:dags/a.py" } }));
   assert.ok(!allowed("knowledge.path", { from: { kind: "node", id: "cloud:memory:m" }, to: { kind: "node", id: "zyg:code:x" } }));
-  assert.ok(allowed("marshal.events.emit", { event: "bot.fx.incident" }));
-  assert.ok(!allowed("marshal.events.emit", { event: "bot.other.x" }));
-  assert.ok(!allowed("marshal.events.emit", { event: "session.idle" }));
+  // knowledge.path takes id strings, with or without the cloud: prefix.
+  assert.ok(!allowed("knowledge.path", { from: "cloud:memory:mem-1", to: "zyg:code:x" }));
+  assert.ok(!allowed("knowledge.path", { from: "zyg:code:x", to: "memory:mem-1" }));
+  assert.ok(allowed("knowledge.path", { from: "zyg:code:x", to: "zyg:entity:table/orders" }));
+  assert.ok(!allowed("knowledge.context", { target: { kind: "node", id: "memory:mem-1" } }));
+  assert.ok(!allowed("knowledge.impact", { target: { kind: "node", id: 42 } }), "an unreadable id is refused");
+  assert.ok(allowed("knowledge.context", { target: { kind: "code", path: "dags/a.py" } }));
+  assert.ok(!allowed("marshal.tool.remember", { fact: "x", appliesTo: "workspace" }));
+  assert.ok(allowed("marshal.tool.remember", { fact: "x", appliesTo: "bot" }));
+  // The bot's extension emits its own events as the host; a bot session emits nothing.
+  for (const event of ["bot.fx.incident", "bot.other.x", "session.idle"]) assert.ok(!allowed("marshal.events.emit", { event }), event);
+});
+
+test("state keys: no empty, '.' or '..' segment, and ext/ is read-only for bot sessions", () => {
+  assert.equal(stateKeyProblem("watch/last", "write"), undefined);
+  assert.equal(stateKeyProblem("ext/incidents/a", "read"), undefined);
+  assert.match(stateKeyProblem("ext/incidents/a", "write") ?? "", /extension/);
+  assert.match(stateKeyProblem("ext", "write") ?? "", /extension/);
+  assert.equal(stateKeyProblem("extra/x", "write"), undefined);
+  for (const key of ["x/../../host/automations/automations", "a//b", "a/./b", "..", "Bad"]) assert.ok(stateKeyProblem(key, "read"), key);
+  assert.equal(stateKeyProblem("", "prefix"), undefined);
+  assert.equal(stateKeyProblem("ext/incidents/", "prefix"), undefined);
+  assert.ok(stateKeyProblem("../", "prefix"));
+});
+
+test("PreToolUse hook: the same path rule as the permission handler, as a deny decision", async () => {
+  const { root } = setup();
+  const hook = botPreToolUseHook(fxInfo(root), path.join(root, "workspace"));
+  const denied = async (tool_name: string, tool_input: Record<string, unknown>) => Boolean(((await hook({ tool_name, tool_input })) as any).hookSpecificOutput);
+  assert.equal(await denied("Read", { file_path: path.join(root, "workspace", "a.py") }), false);
+  assert.equal(await denied("Read", { file_path: "/proc/self/environ" }), true);
+  assert.equal(await denied("Read", { file_path: path.join(root, "token") }), true);
+  assert.equal(await denied("Grep", { pattern: "x", path: "/etc" }), true);
+  assert.equal(await denied("Glob", { pattern: "../**" }), true);
+  assert.equal(await denied("Bash", { command: "echo hi" }), true);
+  assert.equal(await denied("WebFetch", { url: "https://example.com" }), true);
+  assert.equal(await denied("mcp__playwright__browser_navigate", {}), true);
+  assert.equal(await denied("mcp__marshal__runtime_exec", {}), false);
 });
 
 test("canUseTool: marshal tools pass, reads and searches stay under the bot's roots, everything else is refused", async () => {
@@ -287,6 +323,7 @@ test("bot host: a run carries bot labels, the bot prompt and token env, is broke
     { target: "marshal.agent.launch", input: { task: "x" } },
     { target: "marshal.events.emit", input: { event: "bot.other.x" } },
     { target: "marshal.bots.pause", input: { bot: "fx" } },
+    { target: "marshal.bots.state.put", input: { key: "x/../../../host/escape", value: 1 } },
   ]);
   const botHost = await start(config, query);
   const [sessionId] = (await botHost.api.runNow("fx", "r1")).sessionIds;
@@ -308,6 +345,9 @@ test("bot host: a run carries bot labels, the bot prompt and token env, is broke
   const pauseCall = seen.calls.find((call) => call.target === "marshal.bots.pause")?.result;
   assert.ok(pauseCall?.status !== "success" || pauseCall?.result?.output?.success === false, "a bot cannot pause itself");
   assert.deepEqual(await botHost.runState.get("fx", "watch/last"), { n: 1 });
+  const escape = seen.calls.filter((call) => call.target === "marshal.bots.state.put").at(-1)?.result;
+  assert.ok(escape?.status !== "success" || escape?.result?.output?.success === false, "a traversal key is refused");
+  assert.equal(fs.existsSync(path.join(config.stateRoot, "host", "escape.json")), false);
   const rows = await botHost.ledger.query({ label: { key: "bot", value: "fx" } });
   const cost = rows.find((row): row is CostRow => row.kind === "cost" && row.id === sessionId);
   assert.ok(cost, "cost row");

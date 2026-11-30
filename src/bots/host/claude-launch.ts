@@ -28,7 +28,7 @@ export interface ClaudeLaunchConfig {
 }
 
 /** Reads the token and its expiry fresh on every call; never cached, never logged. */
-export function readClaudeToken(tokenFile: string, needMinutes: number, now: Date): string {
+export function readClaudeToken(tokenFile: string, needMinutes: number, now: Date, onNoExpiry?: () => void): string {
   let token: string;
   try {
     token = fs.readFileSync(tokenFile, "utf8").trim();
@@ -42,6 +42,7 @@ export function readClaudeToken(tokenFile: string, needMinutes: number, now: Dat
   } catch {
     expires = undefined;
   }
+  if (!expires) onNoExpiry?.();
   if (expires) {
     const at = Date.parse(expires);
     if (!Number.isFinite(at)) throw new ClaudeTokenError(`${tokenFile}.expires does not hold a time.`);
@@ -59,12 +60,18 @@ export function readClaudeToken(tokenFile: string, needMinutes: number, now: Dat
  * host's MCP servers, no project settings, and for bot sessions the path-rule hook.
  */
 export function claudeLaunchOptions(config: ClaudeLaunchConfig): (session: SessionRecord) => AgentLaunchOptions {
+  let warnedNoExpiry = false;
+  const noExpiry = () => {
+    if (warnedNoExpiry) return;
+    warnedNoExpiry = true;
+    config.log?.(`claude token: ${config.tokenFile}.expires is missing, so runs are not checked against the token's expiry`);
+  };
   return (session) => {
     const now = config.now?.() ?? new Date();
     const need = (config.timeoutMinutesOf(session) ?? DEFAULT_RUN_MINUTES) + TOKEN_MARGIN_MINUTES;
     let token: string;
     try {
-      token = readClaudeToken(config.tokenFile, need, now);
+      token = readClaudeToken(config.tokenFile, need, now, noExpiry);
     } catch (error) {
       config.onTokenProblem?.(error instanceof Error ? error.message : String(error), session);
       throw error;

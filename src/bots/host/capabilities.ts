@@ -5,6 +5,21 @@ import type { LedgerRow } from "../types.js";
 
 const VERSION = "1.0.0";
 const STATE_KEY = "^[a-z0-9][a-z0-9._/-]{0,127}$";
+/** Keys under this prefix belong to the bot's extension (written through its configuration's stateDir); bot sessions only read them. */
+export const EXTENSION_STATE_PREFIX = "ext/";
+
+/**
+ * Why a state key (or a list prefix) is refused, or undefined. Every segment must be a plain name: an empty, `.` or
+ * `..` segment could leave the bot's state folder for the host's own state (automations, sessions).
+ */
+export function stateKeyProblem(key: string, use: "read" | "write" | "prefix"): string | undefined {
+  const trimmed = use === "prefix" ? key.replace(/\/+$/, "") : key;
+  if (use === "prefix" && trimmed === "") return undefined;
+  if (!new RegExp(STATE_KEY).test(trimmed)) return `state key "${key}" must match ${STATE_KEY}`;
+  if (trimmed.split("/").some((segment) => segment === "" || segment === "." || segment === "..")) return `state key "${key}" has an empty, "." or ".." segment`;
+  if (use === "write" && `${trimmed}/`.startsWith(EXTENSION_STATE_PREFIX)) return `keys under ${EXTENSION_STATE_PREFIX} are written by the bot's extension; a bot session only reads them`;
+  return undefined;
+}
 
 /** What the capabilities need from the bot host; kept narrow so the provider is testable alone. */
 export interface BotsApi {
@@ -133,7 +148,7 @@ const OPERATIONS: Record<string, { title: string; description: string; caller: C
     description: "Lists this bot's state keys, optionally under a prefix.",
     caller: "bot",
     risk: "low",
-    input: input({ prefix: { type: "string", maxLength: 128 } }),
+    input: input({ prefix: { type: "string", maxLength: 129 } }),
     output: result({ keys: { type: "array", items: { type: "string" } } }),
   },
 };
@@ -206,6 +221,9 @@ async function owner(api: BotsApi, name: string, given: Json, by: string): Promi
 
 async function own(api: BotsApi, name: string, given: Json, bot: string): Promise<Json> {
   const key = String(given.key ?? "");
+  const use = name === "marshal.bots.state.list" ? "prefix" : name === "marshal.bots.state.get" ? "read" : name === "marshal.bots.self" ? undefined : "write";
+  const problem = use ? stateKeyProblem(use === "prefix" ? String(given.prefix ?? "") : key, use) : undefined;
+  if (problem) throw new Error(problem);
   switch (name) {
     case "marshal.bots.self":
       return await api.self(bot);

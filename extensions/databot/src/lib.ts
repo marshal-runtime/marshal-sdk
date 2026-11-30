@@ -12,6 +12,14 @@ export const MAX_BYTES = 2 * 1024 * 1024 * 1024;
 export const MAX_ROWS = 200;
 export const LOG_CAP_BYTES = 64 * 1024;
 export const MAX_OPEN_INVESTIGATIONS = 2;
+/**
+ * How long an open incident holds an investigation slot: the investigator's 40-minute time limit plus a margin. An
+ * investigator that ends without closing (time limit, turn or budget limit, token failure, an event fired while the bot
+ * was paused) would otherwise hold its slot forever.
+ */
+export const INCIDENT_LEASE_MS = 60 * 60_000;
+/** BigQuery documents that a dry run's referencedTables is incomplete past 50 tables, so the allow-list can't be checked. */
+export const MAX_REFERENCED_TABLES = 50;
 export const PROD_SUFFIX = "_scheduled_prod";
 export const E2E_DAG = "pipeline_e2e";
 export const ALLOWED_INFORMATION_SCHEMA = ["TABLES", "COLUMNS", "PARTITIONS", "TABLE_STORAGE", "SCHEMATA"] as const;
@@ -91,6 +99,9 @@ export function gateDryRun(job: unknown): GateResult {
   if (Array.isArray(query.referencedTables) === false || query.referencedTables.length === 0) {
     return { ok: false, refused: "the statement references no tables" };
   }
+  if (query.referencedTables.length >= MAX_REFERENCED_TABLES) {
+    return { ok: false, refused: `the statement references ${query.referencedTables.length} tables; at ${MAX_REFERENCED_TABLES} or more BigQuery's list is incomplete` };
+  }
   for (const ref of query.referencedTables as TableRef[]) {
     const problem = tableAllowed(ref);
     if (problem) return { ok: false, refused: problem };
@@ -160,7 +171,7 @@ export class BotState {
 
 // ---- incidents ----------------------------------------------------------------------------------------------
 
-export type IncidentState = "pending" | "open" | "queued" | "closed";
+export type IncidentState = "pending" | "open" | "queued" | "closed" | "stale";
 
 export interface Diagnosis {
   summary: string;
@@ -180,15 +191,22 @@ export interface Incident {
   since?: string;
   createdAt: string;
   queuedAt?: string;
+  openedAt?: string;
+  staleAt?: string;
   closedAt?: string;
   diagnosis?: Diagnosis;
 }
 
-export const incidentKey = (id: string) => `incidents/${id}`;
+/**
+ * Incidents live under the host's extension-owned prefix `ext/`: bot sessions read them through marshal.bots.state.get
+ * but only this extension writes them, so a bot cannot fake, close or take the slot of an incident by hand.
+ */
+export const INCIDENT_PREFIX = "ext/incidents";
+export const incidentKey = (id: string) => `${INCIDENT_PREFIX}/${id}`;
 
 export function incidentsIn(state: BotState): Incident[] {
   return state
-    .list("incidents")
+    .list(INCIDENT_PREFIX)
     .map((key) => state.get<Incident>(key))
     .filter((incident): incident is Incident => Boolean(incident));
 }
@@ -211,14 +229,46 @@ export interface OpenInput {
 
 export type OpenResult = { ok: true; incidentId: string; state: IncidentState; queued?: boolean; pending?: boolean; note?: string } | { ok: false; error: string };
 
+/** Starts the oldest queued incident while a slot is free. Returns the id it started, if any. */
+async function startNextQueued(state: BotState, emit: Emit, now: () => Date): Promise<string | undefined> {
+  const all = incidentsIn(state);
+  const next = all.filter((candidate) => candidate.state === "queued").sort((a, b) => String(a.queuedAt).localeCompare(String(b.queuedAt)))[0];
+  if (!next || activeCount(all) >= MAX_OPEN_INVESTIGATIONS) return undefined;
+  const pending: Incident = { ...next, state: "pending" };
+  delete pending.queuedAt;
+  state.put(incidentKey(next.id), pending);
+  await emitAndMark(state, pending, emit, now);
+  return next.id;
+}
+
+/**
+ * Frees the slots of open incidents past their lease (state `stale`, no diagnosis) and starts queued ones in their
+ * place. Called by every incidents capability, so a stuck slot is freed at the next watcher run at the latest.
+ */
+export async function expireStale(state: BotState, emit: Emit, now: () => Date): Promise<string[]> {
+  const at = now();
+  const expired: string[] = [];
+  for (const incident of incidentsIn(state)) {
+    if (incident.state !== "open") continue;
+    const since = Date.parse(incident.openedAt ?? incident.createdAt);
+    if (Number.isFinite(since) && at.getTime() - since > INCIDENT_LEASE_MS) {
+      state.put(incidentKey(incident.id), { ...incident, state: "stale", staleAt: at.toISOString() } satisfies Incident);
+      expired.push(incident.id);
+    }
+  }
+  if (expired.length) while (await startNextQueued(state, emit, now));
+  return expired;
+}
+
 /** Writes the incident, then emits the event; an emit that fails leaves it `pending` for the next watcher run. */
 export async function openIncident(state: BotState, input: OpenInput, emit: Emit, now: () => Date): Promise<OpenResult> {
   if (!INCIDENT_ID.test(input.incidentId)) return { ok: false, error: "incidentId must be lowercase letters, digits, '.', '_' or '-' (at most 64)" };
+  await expireStale(state, emit, now);
   const existing = state.get<Incident>(incidentKey(input.incidentId));
   if (input.reemit) {
     if (!existing) return { ok: false, error: `no incident ${input.incidentId}` };
     if (existing.state !== "pending") return { ok: false, error: `incident ${input.incidentId} is ${existing.state}, not pending` };
-    return emitAndMark(state, existing, emit);
+    return emitAndMark(state, existing, emit, now);
   }
   if (existing) return { ok: false, error: `incident ${input.incidentId} already exists (${existing.state})` };
   const incident: Incident = {
@@ -235,16 +285,16 @@ export async function openIncident(state: BotState, input: OpenInput, emit: Emit
     return { ok: true, incidentId: incident.id, state: "queued", queued: true };
   }
   state.put(incidentKey(incident.id), incident);
-  return emitAndMark(state, incident, emit);
+  return emitAndMark(state, incident, emit, now);
 }
 
-async function emitAndMark(state: BotState, incident: Incident, emit: Emit): Promise<OpenResult> {
+async function emitAndMark(state: BotState, incident: Incident, emit: Emit, now: () => Date): Promise<OpenResult> {
   try {
     await emit(INCIDENT_EVENT, { incidentId: incident.id });
   } catch (error) {
     return { ok: true, incidentId: incident.id, state: "pending", pending: true, note: `the event was not emitted (${(error as Error).message.slice(0, 200)}); the next watcher run re-emits it` };
   }
-  state.put(incidentKey(incident.id), { ...incident, state: "open" } satisfies Incident);
+  state.put(incidentKey(incident.id), { ...incident, state: "open", openedAt: now().toISOString() } satisfies Incident);
   return { ok: true, incidentId: incident.id, state: "open" };
 }
 
@@ -305,7 +355,7 @@ export function readFindings(outDir: string): FindingLine[] {
 }
 
 export function reportOf(incidents: readonly Incident[], now: Date): string {
-  const open = incidents.filter((incident) => incident.state === "open" || incident.state === "pending" || incident.state === "queued");
+  const open = incidents.filter((incident) => incident.state !== "closed");
   const closed = incidents.filter((incident) => incident.state === "closed").sort((a, b) => String(b.closedAt).localeCompare(String(a.closedAt)));
   return [
     `# Databot report`,
@@ -364,17 +414,10 @@ export async function closeIncident(
     evidence: diagnosis.evidence,
   };
   fs.appendFileSync(path.join(outDir, "findings.jsonl"), `${JSON.stringify(line)}\n`);
-  const all = incidentsIn(state);
-  fs.writeFileSync(path.join(outDir, "report.md"), reportOf(all, now()));
-  const next = all.filter((candidate) => candidate.state === "queued").sort((a, b) => String(a.queuedAt).localeCompare(String(b.queuedAt)))[0];
-  if (next && activeCount(all) < MAX_OPEN_INVESTIGATIONS) {
-    const pending: Incident = { ...next, state: "pending" };
-    delete pending.queuedAt;
-    state.put(incidentKey(next.id), pending);
-    await emitAndMark(state, pending, emit);
-    return { ok: true, incidentId, started: next.id };
-  }
-  return { ok: true, incidentId };
+  await expireStale(state, emit, now);
+  const started = await startNextQueued(state, emit, now);
+  fs.writeFileSync(path.join(outDir, "report.md"), reportOf(incidentsIn(state), now()));
+  return started ? { ok: true, incidentId, started } : { ok: true, incidentId };
 }
 
 // ---- KPI arithmetic -----------------------------------------------------------------------------------------

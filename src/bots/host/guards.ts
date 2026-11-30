@@ -28,7 +28,8 @@ export function prepareBotEnvironment(env: NodeJS.ProcessEnv = process.env): str
     throw new Error("MARSHAL_RUNTIME_ALLOWED_BUILTINS is set; a bot host never runs TypeScript with Node built-ins. Unset it and start again.");
   }
   const removed: string[] = [];
-  for (const name of API_KEY_VARIABLES) {
+  // An inherited OAuth token (the Coder template exports one) is dropped too: each turn gets the token file's, nothing else.
+  for (const name of [...API_KEY_VARIABLES, "CLAUDE_CODE_OAUTH_TOKEN"]) {
     if (name in env) {
       delete env[name];
       removed.push(name);
@@ -53,17 +54,24 @@ const BOT_TOOLS = new Set([
   "knowledge.impact",
   "knowledge.path",
   "knowledge.schema",
-  "marshal.events.emit",
 ]);
 
 type Decision = { decision: "allow" } | { decision: "deny"; reason: string; code: string };
 
 const deny = (reason: string, code = "bot_not_allowed"): Decision => ({ decision: "deny", reason, code });
 
-/** A Brain node id names its kind in its second segment (`cloud:memory:mem-…`). */
+/**
+ * A Brain node id names its kind after an optional graph prefix (`cloud:memory:mem-…`, `memory:mem-…`). Targets come
+ * as id strings (knowledge.path's from and to) or as `{kind, id}` objects; anything that is not a readable id is
+ * treated as a memory, so an unknown shape is refused rather than let through.
+ */
 function isMemoryNode(target: unknown): boolean {
-  const id = (target as { id?: unknown } | undefined)?.id;
-  return typeof id === "string" && id.split(":")[1] === "memory";
+  if (target === undefined) return false;
+  const id = typeof target === "string" ? target : (target as { id?: unknown } | null)?.id;
+  if ((target as { kind?: unknown } | null)?.kind === "code") return false;
+  if (typeof id !== "string") return true;
+  const segments = id.split(":");
+  return segments[0] === "memory" || segments[1] === "memory";
 }
 
 /** The decision for one capability call from a bot session; `undefined` input fields are treated as absent. */
@@ -82,6 +90,7 @@ export function decideBotCall(info: BotSessionInfo, name: string, input: Record<
         return deny("Bots keep facts in their slice; preferences belong to people.", "bot_preference");
       }
       if (input.replaces !== undefined) return deny("A bot may not supersede a memory; write a new one in its slice.", "bot_replaces");
+      if (input.appliesTo !== undefined && input.appliesTo !== "bot") return deny("A bot writes memories only to its own slice (appliesTo \"bot\").", "bot_scope");
       return { decision: "allow" };
     case "knowledge.search": {
       const kinds = input.kinds;
@@ -98,11 +107,6 @@ export function decideBotCall(info: BotSessionInfo, name: string, input: Record<
     case "knowledge.path":
       if (isMemoryNode(input.from) || isMemoryNode(input.to)) return deny("Bots read memories only through marshal.tool.recall.", "bot_memory_node");
       return { decision: "allow" };
-    case "marshal.events.emit": {
-      const event = typeof input.event === "string" ? input.event : "";
-      if (!event.startsWith(`bot.${info.bot}.`)) return deny(`A bot emits only its own events (bot.${info.bot}.*); ${event || "(none)"} is not one.`, "bot_event");
-      return { decision: "allow" };
-    }
     default:
       return { decision: "allow" };
   }

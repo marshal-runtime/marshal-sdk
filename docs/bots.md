@@ -96,11 +96,12 @@ A bot session is any session labelled `bot`. The host enforces read-only behavio
 - capabilities contributed by its own package;
 - `marshal.bots.state.get | put | delete | list` and `marshal.bots.self`;
 - `marshal.tool.recordDecision` and `marshal.tool.askUser`, without `to` (they go to the bot's owner route);
-- `marshal.tool.remember` (not `preference`, `alwaysOn` or `replaces`) and `marshal.tool.recall`, both through the bot's memory slice;
-- `knowledge.search` with an explicit `kinds` list that leaves out `memory`, and `knowledge.context`, `knowledge.impact`, `knowledge.path` and `knowledge.schema` on non-memory nodes;
-- `marshal.events.emit` of `bot.<own id>.*` events.
+- `marshal.tool.remember` (not `preference`, `alwaysOn` or `replaces`, and `appliesTo` only `"bot"`) and `marshal.tool.recall`, both through the bot's memory slice;
+- `knowledge.search` with an explicit `kinds` list that leaves out `memory`, and `knowledge.context`, `knowledge.impact`, `knowledge.path` and `knowledge.schema` on non-memory nodes (ids as strings or `{kind, id}`, with or without the `cloud:` prefix; an unreadable id is refused).
 
-Everything else is refused with "Bot sessions may call only their own capabilities and the bot tools; <name> is not one." That includes launching agents, lanes or automations, the schedule and session tools, the link, raw `memory.*`, and the owner's bot controls.
+Everything else is refused with "Bot sessions may call only their own capabilities and the bot tools; <name> is not one." That includes launching agents, lanes or automations, emitting events, the schedule and session tools, the link, raw `memory.*`, and the owner's bot controls. A bot's own extension emits its events (databot's `bot.databot.incident`) with the host as caller, so it keeps its own limits; a bot session cannot go around them.
+
+**Run state.** Keys match `^[a-z0-9][a-z0-9._/-]{0,127}$` with no empty, `.` or `..` segment. Keys under `ext/` belong to the bot's extension, which writes them directly through the `stateDir` in its configuration; bot sessions may read them but not write or delete them. Databot keeps its incidents there.
 
 **Native tools (the path rule).** `Read`, `Grep` and `Glob` work only when the resolved real path is under the workspace root or the bot's own output folder; symlinks are resolved first, and `Glob` refuses absolute patterns and `..`. Every other native tool (`Bash`, `Write`, `Edit`, web and browser tools) is refused. The rule is applied twice: in the permission handler and in a `PreToolUse` hook on the Claude process.
 

@@ -19,6 +19,7 @@ import {
   dbtTestPass,
   diagnosisCoverage,
   e2eSuccess,
+  expireStale,
   fingerprintOf,
   gateDryRun,
   incidentsIn,
@@ -264,7 +265,7 @@ export function createDatabot(context: Context, deps: Deps = realDeps) {
       for (const run of failed) {
         if (String(run.dag_id).endsWith(PROD_SUFFIX)) signals.push({ id: `${run.dag_id}/${run.dag_run_id}`, kind: "dag_run", dagId: run.dag_id, runId: run.dag_run_id, endDate: run.end_date });
       }
-      const retries = await pageAll("/api/v1/dags/~/dagRuns/~/taskInstances/list", { state: ["up_for_retry"] }, "task_instances").catch(() => [] as Row[]);
+      const retries = await pageAll("/api/v1/dags/~/dagRuns/~/taskInstances/list", { state: ["up_for_retry"], start_date_gte: since }, "task_instances").catch(() => [] as Row[]);
       for (const task of retries) {
         if (String(task.dag_id).endsWith(PROD_SUFFIX)) signals.push({ id: `${task.dag_id}/${task.dag_run_id}/${task.task_id}`, kind: "retry", dagId: task.dag_id, runId: task.dag_run_id, taskId: task.task_id });
       }
@@ -388,11 +389,13 @@ export function createDatabot(context: Context, deps: Deps = realDeps) {
     {
       name: "databot.incidents.list",
       title: "List incidents",
-      description: "Incidents with their state (pending, open, queued, closed). A pending one has not had its event emitted yet.",
-      input: obj({ state: { type: "string", enum: ["pending", "open", "queued", "closed"] } }),
-      output: out({ incidents: { type: "array", items: OPEN } }),
+      description:
+        "Incidents with their state (pending, open, queued, closed, stale). A pending one has not had its event emitted yet; a stale one was open past its one-hour lease without a diagnosis, and its slot went to the next queued incident.",
+      input: obj({ state: { type: "string", enum: ["pending", "open", "queued", "closed", "stale"] } }),
+      output: out({ incidents: { type: "array", items: OPEN }, expired: { type: "array", items: { type: "string" } } }),
       handler: async (input) => ({
         ok: true,
+        expired: await expireStale(state, emit, deps.now),
         incidents: incidentsIn(state)
           .filter((incident) => !input.state || incident.state === input.state)
           .map((incident) => ({ id: incident.id, state: incident.state, dagIds: incident.dagIds, runIds: incident.runIds, tests: incident.tests, createdAt: incident.createdAt })),

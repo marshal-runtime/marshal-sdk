@@ -35,6 +35,8 @@ export interface HostedBot extends LoadedBot {
   timeouts: ReadonlyMap<string, number | undefined>;
   outDir: string;
   stateDir: string;
+  /** The package root as bots.json names it (extension configuration is keyed by it). */
+  configRoot: string;
 }
 
 export interface BotHostOptions {
@@ -84,6 +86,7 @@ function loadBots(config: BotsConfig, log: (line: string) => void): Map<string, 
         packageRoot: declared.packageRoot,
         capabilities: new Set(manifest.capabilities),
         timeouts,
+        configRoot: packageRoot,
         outDir: path.join(config.outRoot, entry.id),
         stateDir: path.join(config.stateRoot, "bots", entry.id, "state"),
       });
@@ -118,7 +121,8 @@ export async function createBotHost(options: BotHostOptions): Promise<BotHost> {
 
   // Paused state and month-to-date, rebuilt from the ledger at start (DESIGN §6, §7).
   const paused = new Map<string, boolean>();
-  for (const row of (await ledger.query({ kinds: ["control"] })) as ControlRow[]) paused.set(row.bot, row.action === "pause");
+  // Every month file: a pause from an earlier month must survive a restart in a later one.
+  for (const row of (await ledger.query({ kinds: ["control"], since: "1970-01-01T00:00:00.000Z" })) as ControlRow[]) paused.set(row.bot, row.action === "pause");
   const spend = new Map<string, MonthToDate>();
   const budgetOf = (bot: HostedBot) => config.overrides?.budgetUsd?.[bot.entry.id] ?? bot.entry.budget?.monthlyUsd;
 
@@ -170,8 +174,15 @@ export async function createBotHost(options: BotHostOptions): Promise<BotHost> {
     return { kpi: kpi.id, value: last?.value ?? null, ...(kpi.target !== undefined ? { target: kpi.target } : {}), ...(last ? { asOf: last.asOf } : {}) };
   };
 
+  /** One budget check at a time per bot, so two sessions going idle together cannot both send the same notice. */
+  const budgetChain = new Map<string, Promise<void>>();
+  const checkBudget = (bot: HostedBot): Promise<void> => {
+    const next = (budgetChain.get(bot.entry.id) ?? Promise.resolve()).then(() => checkBudgetNow(bot));
+    budgetChain.set(bot.entry.id, next.catch(() => undefined));
+    return next;
+  };
   /** DESIGN §6: report the highest newly crossed threshold; the desk entry first, then the row (at-least-once). */
-  const checkBudget = async (bot: HostedBot) => {
+  const checkBudgetNow = async (bot: HostedBot) => {
     const budgetUsd = budgetOf(bot);
     const mtd = await refreshSpend(bot);
     if (!budgetUsd) return;
@@ -286,11 +297,13 @@ export async function createBotHost(options: BotHostOptions): Promise<BotHost> {
     return bot;
   };
 
+  let reconcileRef: (() => Promise<ReconcileResult>) | undefined;
   const setPaused = async (name: string, value: boolean, by: string) => {
     const bot = requireBot(name);
     await ledger.append([{ v: 1, kind: "control", id: `${name}:${now().toISOString()}`, at: now().toISOString(), host: hostId, labels: { bot: name }, bot: name, action: value ? "pause" : "resume", by } as ControlRow]);
     paused.set(name, value);
-    const changed = await setBotEnabled(host!.automations, bot.entry.id, !value);
+    // A resume goes through reconcile, so a routine whose file says `enabled: false` stays off.
+    const changed = value ? await setBotEnabled(host!.automations, bot.entry.id, false) : ((await reconcileRef?.())?.updated.length ?? 0);
     log(`bot ${name} ${value ? "paused" : "resumed"} by ${by} (${changed} automations)`);
     return { bot: name, paused: value };
   };
@@ -375,7 +388,7 @@ export async function createBotHost(options: BotHostOptions): Promise<BotHost> {
     host: { id: hostId, kind: "bot-host" },
     labels: {},
     extensions: config.packages.map((packageRoot) => {
-      const bot = [...bots.values()].find((each) => each.packageRoot === fs.realpathSync(packageRoot));
+      const bot = [...bots.values()].find((each) => each.configRoot === packageRoot);
       return {
         packageRoot,
         configuration: bot
@@ -491,6 +504,7 @@ export async function createBotHost(options: BotHostOptions): Promise<BotHost> {
     log(`reconcile: ${result.created.length} created, ${result.updated.length} updated, ${result.deleted.length} deleted, ${result.kept.length} kept`);
     return result;
   };
+  reconcileRef = reconcile;
   await reconcile();
 
   const writeLiveness = () => {

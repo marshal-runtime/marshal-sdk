@@ -12,7 +12,7 @@ An event `bot.databot.incident` with `{incidentId}`. In a manual run with no eve
 
 ## Steps
 
-1. Read the incident: `marshal.bots.state.get {key: "incidents/<incidentId>"}`. It lists `dagIds`, `runIds`, `tests` and `since`.
+1. Read the incident: `marshal.bots.state.get {key: "ext/incidents/<incidentId>"}`. It lists `dagIds`, `runIds`, `tests` and `since`.
 2. **Gather evidence**:
    - `databot.airflow.dagRuns {dagId}` for the history and timing of each DAG.
    - `databot.airflow.taskLog {dagId, runId, taskId, tryNumber}` for the failing attempt. Start with the tail.

@@ -109,7 +109,7 @@ function incidentHarness() {
   const emitted: { event: string; payload: any; stateAtEmit: string | undefined }[] = [];
   let failEmit = false;
   const emit = async (event: string, payload: any) => {
-    emitted.push({ event, payload, stateAtEmit: state.get(`incidents/${payload.incidentId}`)?.state });
+    emitted.push({ event, payload, stateAtEmit: state.get(`ext/incidents/${payload.incidentId}`)?.state });
     if (failEmit) throw new Error("emit refused");
   };
   let clock = 0;
@@ -135,7 +135,7 @@ test("incidents.open writes the state first, then emits, then marks open; a know
   assert.equal(h.emitted[0]!.event, "bot.databot.incident");
   assert.deepEqual(h.emitted[0]!.payload, { incidentId: "20261201-orders" });
   assert.equal(h.emitted[0]!.stateAtEmit, "pending", "the state was on disk, pending, when the event went out");
-  assert.equal(h.state.get("incidents/20261201-orders").state, "open");
+  assert.equal(h.state.get("ext/incidents/20261201-orders").state, "open");
   const again = await lib.openIncident(h.state, { incidentId: "20261201-orders" }, h.emit, h.now);
   assert.equal(again.ok, false);
   assert.match(again.error, /already exists/);
@@ -150,7 +150,7 @@ test("a third incident is queued, with no event, while two investigations are op
   const third = await lib.openIncident(h.state, { incidentId: "c" }, h.emit, h.now);
   assert.deepEqual([third.ok, third.queued, third.state], [true, true, "queued"]);
   assert.equal(h.emitted.length, 2);
-  assert.equal(h.state.get("incidents/c").state, "queued");
+  assert.equal(h.state.get("ext/incidents/c").state, "queued");
 });
 
 test("an emit that fails leaves the incident pending, and reemit starts it", async () => {
@@ -158,7 +158,7 @@ test("an emit that fails leaves the incident pending, and reemit starts it", asy
   h.failNextEmits(true);
   const result = await lib.openIncident(h.state, { incidentId: "p1" }, h.emit, h.now);
   assert.deepEqual([result.ok, result.state, result.pending], [true, "pending", true]);
-  assert.equal(h.state.get("incidents/p1").state, "pending");
+  assert.equal(h.state.get("ext/incidents/p1").state, "pending");
   assert.deepEqual(lib.incidentsIn(h.state).filter((i: any) => i.state === "pending").map((i: any) => i.id), ["p1"]);
   h.failNextEmits(false);
   const redo = await lib.openIncident(h.state, { incidentId: "p1", reemit: true }, h.emit, h.now);
@@ -177,8 +177,8 @@ test("closing an incident writes the diagnosis, the finding and the report, then
   assert.equal(h.emitted.length, 3);
   assert.deepEqual(h.emitted[2]!.payload, { incidentId: "c" });
   assert.equal(h.emitted[2]!.stateAtEmit, "pending");
-  assert.equal(h.state.get("incidents/c").state, "open");
-  assert.equal(h.state.get("incidents/d").state, "queued");
+  assert.equal(h.state.get("ext/incidents/c").state, "open");
+  assert.equal(h.state.get("ext/incidents/d").state, "queued");
   const findings = fs.readFileSync(path.join(h.outDir, "findings.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
   assert.equal(findings.length, 1);
   assert.equal(findings[0].incidentId, "a");
@@ -190,6 +190,36 @@ test("closing an incident writes the diagnosis, the finding and the report, then
   assert.equal((await lib.closeIncident(h.state, h.outDir, "d", diagnosis(["x"]), h.emit, h.now)).ok, false, "a queued incident was never investigated");
   assert.equal((await lib.closeIncident(h.state, h.outDir, "b", { summary: "x" }, h.emit, h.now)).ok, false, "an incomplete diagnosis is refused");
   assert.equal((await lib.closeIncident(h.state, h.outDir, "b", diagnosis([]), h.emit, h.now)).ok, false, "a diagnosis must cite a run");
+});
+
+test("an open incident past its lease goes stale and frees its slot for the oldest queued one", async () => {
+  const dir = scratch();
+  const state = new lib.BotState(path.join(dir, "state"));
+  const emitted: string[] = [];
+  const emit = async (_event: string, payload: any) => void emitted.push(payload.incidentId);
+  let at = NOW.getTime();
+  const now = () => new Date(at);
+  for (const id of ["a", "b", "c"]) await lib.openIncident(state, { incidentId: id }, emit, now);
+  assert.deepEqual(emitted, ["a", "b"]);
+  at += lib.INCIDENT_LEASE_MS - 1000;
+  assert.deepEqual(await lib.expireStale(state, emit, now), [], "inside the lease nothing expires");
+  at += 2000;
+  const fourth = await lib.openIncident(state, { incidentId: "d" }, emit, now);
+  assert.equal(state.get("ext/incidents/a").state, "stale");
+  assert.equal(state.get("ext/incidents/b").state, "stale");
+  assert.equal(state.get("ext/incidents/c").state, "open", "the queued incident started in a freed slot");
+  assert.equal(fourth.state, "open");
+  assert.deepEqual(emitted, ["a", "b", "c", "d"]);
+  const late = await lib.closeIncident(state, path.join(dir, "out"), "a", diagnosis(["run-a"]), emit, now);
+  assert.equal(late.ok, true, "a stale incident can still be closed late");
+});
+
+test("the BigQuery gate refuses 50 or more referenced tables, where BigQuery's list is incomplete", () => {
+  const many = Array.from({ length: lib.MAX_REFERENCED_TABLES }, (_, index) => table("infra_pipeline_tables", `t${index}`));
+  const result = lib.gateDryRun(dryRun(many));
+  assert.equal(result.ok, false);
+  assert.match(result.refused, /incomplete/);
+  assert.equal(lib.gateDryRun(dryRun(many.slice(1))).ok, true);
 });
 
 const run = (dagId: string, runId: string, end: string, state = "failed") => ({ dagId, runId, state, endDate: end });
