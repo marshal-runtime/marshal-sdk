@@ -278,6 +278,12 @@ export interface MarshalHostAutomationOptions {
   inputFor?: HostAutomationsOptions["inputFor"];
   /** The session label naming an automation's tenant (default "tenant"; Marley uses "brand"). */
   tenantLabel?: string;
+  /** A durable record of fires and runs (fire and run rows with the automation's labels). Default: none. */
+  ledger?: HostAutomationsOptions["ledger"];
+  /** The `host` field of ledger rows. Default: the host id. */
+  ledgerHost?: string;
+  /** Read sessions' structured outcomes: a cut-off or error run is failed (HostAutomationsOptions.outcomeAware). Default false. */
+  outcomeAware?: boolean;
 }
 
 export interface MarshalHostLinkOptions {
@@ -492,6 +498,9 @@ export async function createMarshalHost(options: MarshalHostOptions): Promise<Ma
     ...(options.automations?.timezoneFor ? { timezoneFor: options.automations.timezoneFor } : {}),
     ...(options.automations?.inputFor ? { inputFor: options.automations.inputFor } : {}),
     ...(options.automations?.tenantLabel ? { tenantLabel: options.automations.tenantLabel } : {}),
+    ...(options.automations?.ledger ? { ledger: options.automations.ledger } : {}),
+    ...(options.automations?.ledgerHost ? { ledgerHost: options.automations.ledgerHost } : {}),
+    ...(options.automations?.outcomeAware ? { outcomeAware: true } : {}),
     log,
   });
   const hostAutomations = automations;
