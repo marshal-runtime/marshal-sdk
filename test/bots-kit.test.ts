@@ -88,7 +88,7 @@ function brain(options: BrainOptions = {}) {
         if (options.endless) return { memories: [], nextOffset: Number(input.offset ?? 0) + 1 };
         const prefix = typeof input.scopePrefix === "string" ? input.scopePrefix : undefined;
         const scope = typeof input.scope === "string" ? input.scope : undefined;
-        const live = [...records.values()].filter((each) => !each.retiredAt && (prefix ? each.scope === prefix || each.scope.startsWith(`${prefix}/`) : scope ? each.scope === scope : true));
+        const live = [...records.values()].filter((each) => !each.retiredAt && (input.alwaysOn === undefined || each.alwaysOn === input.alwaysOn) && (prefix ? each.scope === prefix || each.scope.startsWith(`${prefix}/`) : scope ? each.scope === scope : true));
         const offset = Number(input.offset ?? 0);
         const limit = Number(input.limit ?? 200);
         const memories = live.slice(offset, offset + limit);
