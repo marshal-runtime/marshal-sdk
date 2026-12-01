@@ -393,7 +393,7 @@ test("the built package passes readExtensionBots with chat as databot's Slack ag
   const { readExtensionBots } = await import("../src/bots/core/bot-entries.js");
   const [bot] = readExtensionBots(path.join(root, "extensions", "databot", "out", "package")).bots;
   assert.equal(bot!.id, "databot");
-  assert.deepEqual(bot!.identity.slack, { appId: "A0CNE9ZPBNW", agent: "chat" });
+  assert.deepEqual(bot!.identity?.slack, { appId: "A0CNE9ZPBNW", agent: "chat" });
   // readExtensionBots refuses a Slack agent that a routine also names, so passing it is that check.
   assert.ok(bot!.agents.includes("chat"));
   assert.equal(bot!.routines.length, 2);
