@@ -141,12 +141,24 @@ export function decideBotCall(info: BotSessionInfo, name: string, input: Record<
   }
 }
 
+const MEMORY_WRITE_TOOLS = new Set(["marshal.tool.remember", "marshal.tool.forget"]);
+
 /** The allow-list broker for bot sessions; calls from the host, the CLI or a link client (no bot label) pass. */
-export function botBroker(botOf: BotOfSession, log?: (line: string) => void, rules: Readonly<Record<string, BotToolRule>> = {}): PermissionBroker {
+export function botBroker(
+  botOf: BotOfSession,
+  log?: (line: string) => void,
+  rules: Readonly<Record<string, BotToolRule>> = {},
+  /** A bot whose memory writes are off (r4 N9.2: the Brain caller is not its owner). */
+  blocked?: (bot: string) => boolean,
+): PermissionBroker {
   return {
     decide(check) {
       const info = botOf(callerSessionId(check.context as never));
       if (!info) return { decision: "allow" };
+      if (MEMORY_WRITE_TOOLS.has(check.capability.name) && blocked?.(info.bot)) {
+        log?.(`bot ${info.bot}: denied ${check.capability.name} (bot_owner_mismatch)`);
+        return { decision: "deny", reason: "This bot's memory writes are off: the Brain's signed-in person is not the bot's owner.", code: "bot_owner_mismatch" };
+      }
       const input = (check.request as { input?: unknown }).input;
       const decision = decideBotCall(info, check.capability.name, input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {}, rules);
       if (decision.decision === "deny") log?.(`bot ${info.bot}: denied ${check.capability.name} (${decision.code})`);
