@@ -62,10 +62,12 @@ export function buildReportCard(input: { bot: BotEntry; rows: readonly LedgerRow
       costUsd += Math.max(0, end.costUsd - (begin?.costUsd ?? 0));
       costUnknownTurns += Math.max(0, (end.costUnknownTurns ?? 0) - (begin?.costUnknownTurns ?? 0));
     }
-    const counts = { finished: 0, failed: 0, cancelled: 0, error: 0 };
+    const counts = { finished: 0, skipped: 0, failed: 0, cancelled: 0, error: 0 };
     for (const run of newestRun.values()) {
       if (run.state === "started" || dayOf(run.finishedAt ?? run.at) !== day) continue;
-      if (run.state === "finished") counts.finished += 1;
+      // A skipped run ended before any model turn because nothing changed: it did no work, so it is not a finished one.
+      if (run.outcome === "skipped") counts.skipped += 1;
+      else if (run.state === "finished") counts.finished += 1;
       else {
         counts.failed += 1;
         if (run.outcome === "cancelled") counts.cancelled += 1;
@@ -118,16 +120,16 @@ export function buildReportCard(input: { bot: BotEntry; rows: readonly LedgerRow
         }.`
       : "Accountable KPI: no measurement yet.",
     "",
-    `| Day | ${accountableKpi?.id ?? "KPI"} | ${contextKpis.map((kpi) => kpi.id).join(" | ")}${contextKpis.length ? " | " : ""}Finished | Failed | Cancelled | Error | Cost | Cost ÷ finished runs | Unknown turns |`,
-    `|${"---|".repeat(9 + contextKpis.length)}`,
+    `| Day | ${accountableKpi?.id ?? "KPI"} | ${contextKpis.map((kpi) => kpi.id).join(" | ")}${contextKpis.length ? " | " : ""}Finished | Skipped | Failed | Cancelled | Error | Cost | Cost ÷ finished runs | Unknown turns |`,
+    `|${"---|".repeat(10 + contextKpis.length)}`,
     ...cardDays.map(
       (day) =>
-        `| ${day.day} | ${number(day.accountable?.value)} | ${contextKpis.map((kpi) => number(day.context[kpi.id])).join(" | ")}${contextKpis.length ? " | " : ""}${day.runs.finished} | ${day.runs.failed} | ${day.runs.cancelled} | ${day.runs.error} | ${money(day.costUsd)} | ${
+        `| ${day.day} | ${number(day.accountable?.value)} | ${contextKpis.map((kpi) => number(day.context[kpi.id])).join(" | ")}${contextKpis.length ? " | " : ""}${day.runs.finished} | ${day.runs.skipped} | ${day.runs.failed} | ${day.runs.cancelled} | ${day.runs.error} | ${money(day.costUsd)} | ${
           day.costPerCompletedRunUsd === null ? "–" : money(day.costPerCompletedRunUsd)
         } | ${day.costUnknownTurns} |`,
     ),
     "",
-    "Failed counts every run that ended failed; Cancelled and Error are the part of it that was cut off or ended in an error. Cost ÷ finished runs divides the day's whole cost (failed runs, owner answers and forks included) by the runs that finished.",
+    "Skipped counts runs that ended before any model turn because nothing had changed (the nightly memory consolidation); they are not finished runs. Failed counts every run that ended failed; Cancelled and Error are the part of it that was cut off or ended in an error. Cost ÷ finished runs divides the day's whole cost (failed runs, owner answers and forks included) by the runs that finished.",
   ];
 
   return {

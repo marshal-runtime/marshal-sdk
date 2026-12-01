@@ -27,6 +27,11 @@ export interface BotHostPlugin {
    * add a capability: one naming a base bot tool or a bot's own capability stops the host at start.
    */
   toolRules?: Record<string, BotToolRule>;
+  /**
+   * Agent extension packages this plugin brings (no bot lists them in `bots.json`): the host loads each package and resolves
+   * its identity for automations, so a plugin unit can start one of its agents. The bot kit's consolidator is one.
+   */
+  agentExtensions?: readonly { identity: string; packageRoot: string }[];
   /** Run-state key prefixes no bot session may read, write or list (`host/`, `slack/`). */
   reservedStatePrefixes?: readonly string[];
   /** The bot's own capabilities a session of `role` may call (the work role always has all of them). Default none. */

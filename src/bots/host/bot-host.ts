@@ -32,6 +32,7 @@ import { acquireHostLock } from "./host-lock.js";
 import { botPromptLayer } from "./prompt-layer.js";
 import { hostCommandPorts } from "./slack/ports.js";
 import { slackFrontPlugin, type SlackFrontOptions, type SlackFrontPlugin } from "./slack/front.js";
+import { botKitPlugin } from "../kit/plugin.js";
 import { mergePluginMaps, pluginMemoryWriters, pluginToolRules, type BotHostContext, type BotHostPlugin } from "./plugins.js";
 import { BOT_JOBS, reconcileBots, setBotEnabled, type LoadedBot, type ReconcileResult } from "./reconcile.js";
 
@@ -49,6 +50,8 @@ export const DEFAULT_BOT_HOST_PLUGINS: readonly ((options: BotHostOptions) => Bo
   // memories only as team rows or its own slice (recall, the memory block and top-level knowledge.* answers), and nested
   // knowledge.* calls are refused, so a colleague on `slack.<bot>.allow` never sees the owner's private rows (r4 N5).
   (options) => (options.config.slack ? slackFrontPlugin(defaultSlackFrontOptions(options.config)) : undefined),
+  // The memory kit (lane M): nightly consolidation, the playbook page, team promotion.
+  (options) => botKitPlugin({ schedule: options.config.consolidate?.schedule }),
 ];
 
 /** One bot as this host runs it. */
@@ -482,7 +485,9 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     },
   };
 
-  const packages = new Map([...bots.values()].map((bot) => [bot.identity, bot.packageRoot]));
+  // Agent extensions the plugins bring (the kit's consolidator): loaded and resolvable for automations, though no bot lists them.
+  const pluginExtensions = plugins.flatMap((plugin) => plugin.agentExtensions ?? []);
+  const packages = new Map([...[...bots.values()].map((bot) => [bot.identity, bot.packageRoot] as const), ...pluginExtensions.map((extension) => [extension.identity, extension.packageRoot] as const)]);
   const timeoutMinutesOf = (session: SessionRecord) => {
     const name = botNameOf(session);
     const agent = session.labels?.agent;
@@ -496,6 +501,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
   };
 
   let memoryStores: ReturnType<typeof botMemoryStores> | undefined;
+  const openingTold = new Set<string>();
   const hostOptions: MarshalHostOptions = {
     workspacePath: config.workspace.root,
     workspaceName: config.workspace.name,
@@ -504,7 +510,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     worktreeRoot: path.join(config.stateRoot, "worktrees"),
     host: { id: hostId, kind: "bot-host" },
     labels: {},
-    extensions: config.packages.map((packageRoot) => {
+    extensions: [...config.packages, ...pluginExtensions.map((extension) => extension.packageRoot)].map((packageRoot) => {
       const bot = [...bots.values()].find((each) => each.configRoot === packageRoot);
       return {
         packageRoot,
@@ -536,6 +542,13 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
               botOf: botNameOf,
               ownerOf: (name) => bots.get(name)!.entry.owner,
               describe: describeCapability,
+              onOpeningProblem: (name, reason) => {
+                log(`bot ${name}: playbook page not used (${reason})`);
+                // The work and chat stores each notice a bad page: the desk hears it once per bot and host start.
+                if (openingTold.has(name)) return;
+                openingTold.add(name);
+                void gap(name, `${bots.get(name)?.entry.title ?? name}'s playbook page is not shown to its sessions: ${reason}. The owner should check the page row in the bot's slice.`);
+              },
             })),
           },
         }),

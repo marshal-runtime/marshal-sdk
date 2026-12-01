@@ -132,11 +132,11 @@ const finishedCalls = async (seen: Seen, count: number) => {
   for (let index = 0; index < 100 && seen.calls.length < count; index += 1) await settle(5);
 };
 
-test("the default plugin list brings the Slack front only for a config with a slack entry", () => {
+test("the default plugin list brings the Slack front only for a config with a slack entry, and the memory kit always", () => {
   const { config } = setup();
   const make = (cfg: BotsConfig) => DEFAULT_BOT_HOST_PLUGINS.map((factory) => factory({ config: cfg })).filter(Boolean);
-  assert.deepEqual(make(config).map((plugin) => plugin!.id), ["slack-front"]);
-  assert.deepEqual(make({ ...config, slack: undefined }), []);
+  assert.deepEqual(make(config).map((plugin) => plugin!.id), ["slack-front", "bot-kit"]);
+  assert.deepEqual(make({ ...config, slack: undefined }).map((plugin) => plugin!.id), ["bot-kit"]);
   // r4 N5: this host filters every bot session's memory reads, so the default front honours slack.<bot>.allow.
   assert.equal(defaultSlackFrontOptions(config).memoryFilter, true);
 });

@@ -48,7 +48,7 @@ export function monthToDate(rows: readonly LedgerRow[], bot: string, month: stri
       agentOfRoot.set(row.id, row.agent);
     }
     // Job runs (KPI measures, the report card) are the host's clock, not the bot's work.
-    if (row.at >= start && row.at < end && !row.id.startsWith("job:")) runKeys.add(row.sessionId ?? row.id);
+    if (row.at >= start && row.at < end && !row.id.startsWith("job:") && row.outcome !== "skipped") runKeys.add(row.sessionId ?? row.id);
   }
   let spentUsd = 0;
   let costUnknownTurns = 0;

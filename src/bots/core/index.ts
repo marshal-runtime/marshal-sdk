@@ -13,6 +13,8 @@ export {
   BOT_SLICE_REFUSAL,
   BOT_WRITE_REFUSED,
   isBotScope,
+  PATTERN_CHANGED,
+  promotionToken,
   normalizeNodeId,
   ownerOnlyAccess,
   type BotAuthorStep,
@@ -23,3 +25,4 @@ export { budgetThresholds, evaluateBudget, monthToDate } from "./budget.js";
 export { kpiWindowMs, parseKpiMeasurement } from "./kpi.js";
 export { buildReportCard } from "./report-card.js";
 export { BotRoute } from "./bot-route.js";
+export * from "./playbook/index.js";

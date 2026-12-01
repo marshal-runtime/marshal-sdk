@@ -50,20 +50,20 @@ test("per day: runs by outcome, cost as the day's change in each session's cumul
     ["2026-12-01", "2026-12-02", "2026-12-03"],
   );
   const [first, second, third] = data.days;
-  assert.deepEqual(first!.runs, { finished: 1, failed: 0, cancelled: 0, error: 0 });
+  assert.deepEqual(first!.runs, { finished: 1, skipped: 0, failed: 0, cancelled: 0, error: 0 });
   assert.equal(first!.costUsd, 4);
   assert.equal(first!.costPerCompletedRunUsd, 4);
   assert.deepEqual(first!.accountable, { value: 0.5, target: 0.8 });
   assert.deepEqual(first!.context, { success: null });
 
-  assert.deepEqual(second!.runs, { finished: 0, failed: 1, cancelled: 1, error: 0 });
+  assert.deepEqual(second!.runs, { finished: 0, skipped: 0, failed: 1, cancelled: 1, error: 0 });
   assert.equal(second!.costUsd, 8, "s1 grew 4 to 10, s2 started at 2");
   assert.equal(second!.costUnknownTurns, 1);
   assert.equal(second!.costPerCompletedRunUsd, null);
   assert.equal(second!.accountable, undefined);
   assert.deepEqual(second!.context, { success: 0.9 });
 
-  assert.deepEqual(third!.runs, { finished: 0, failed: 1, cancelled: 0, error: 1 }, "a started run and a job run are not counted");
+  assert.deepEqual(third!.runs, { finished: 0, skipped: 0, failed: 1, cancelled: 0, error: 1 }, "a started run and a job run are not counted");
   assert.equal(third!.costUsd, 1);
   assert.deepEqual(third!.accountable, { value: 0.7, target: 0.8 });
 });
@@ -96,11 +96,11 @@ test("the markdown names the bot, says at least and the cut-off turns, and has o
   assert.ok(lines.includes("Month to date (2026-12): at least $13.00 of $100 (13%) over 4 runs; 1 cut-off turn of unknown cost, each at most its agent's maxBudgetUsd."));
   assert.ok(lines.some((line) => line.startsWith("Accountable KPI, Coverage: 0.7 (target 0.8), as of 2026-12-03T06:00:00.000Z; change over 3 days: +0.2.")));
   const header = lines.find((line) => line.startsWith("| Day |"))!;
-  assert.match(header, /^\| Day \| coverage \| success \| Finished \| Failed \| Cancelled \| Error \| Cost \| Cost ÷ finished runs \| Unknown turns \|$/);
+  assert.match(header, /^\| Day \| coverage \| success \| Finished \| Skipped \| Failed \| Cancelled \| Error \| Cost \| Cost ÷ finished runs \| Unknown turns \|$/);
   const separator = lines[lines.indexOf(header) + 1]!;
   assert.equal(separator.split("|").length, header.split("|").length);
   assert.equal(lines.filter((line) => /^\| 2026-12-0\d /.test(line)).length, 3);
-  assert.ok(lines.includes("| 2026-12-02 | – | 0.9 | 0 | 1 | 1 | 0 | $8.00 | – | 1 |"));
+  assert.ok(lines.includes("| 2026-12-02 | – | 0.9 | 0 | 0 | 1 | 1 | 0 | $8.00 | – | 1 |"));
 });
 
 test("an empty ledger gives a card with zeros and no accountable KPI line", () => {
@@ -123,4 +123,17 @@ test("an explicit budget overrides the bot's", () => {
   const { data, markdown } = buildReportCard({ bot, rows, now: NOW, days: 2, budgetUsd: 50 });
   assert.equal(data.budgetUsd, 50);
   assert.match(markdown, /of \$50 \(26%\)/);
+});
+
+test("a skipped consolidation run is counted apart from finished, in no cost-per-run divisor and not in the month's runs", () => {
+  const skipped: RunRow = { ...run("consolidate:databot:1", "2026-12-03T02:30:00.000Z", "finished", "skipped", "consolidate:databot:2026-12-03T02:30:00.000Z"), sessionId: undefined, agent: undefined };
+  delete (skipped as { sessionId?: string }).sessionId;
+  delete (skipped as { agent?: string }).agent;
+  const withSkip = [...rows, skipped, { ...skipped, id: "consolidate:databot:2026-12-02T02:30:00.000Z", at: "2026-12-02T02:30:00.000Z", finishedAt: "2026-12-02T02:30:00.000Z" } as RunRow];
+  const { data, markdown } = buildReportCard({ bot, rows: withSkip, now: NOW, days: 3 });
+  assert.deepEqual(data.days[2]!.runs, { finished: 0, skipped: 1, failed: 1, cancelled: 0, error: 1 });
+  assert.deepEqual(data.days[1]!.runs, { finished: 0, skipped: 1, failed: 1, cancelled: 1, error: 0 });
+  assert.equal(data.days[2]!.costPerCompletedRunUsd, null, "a skipped run does not make a finished one");
+  assert.equal(data.monthToDate.runs, 4, "a skipped run is no run of the bot's work");
+  assert.match(markdown, /Skipped counts runs that ended before any model turn/);
 });
