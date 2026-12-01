@@ -179,7 +179,8 @@ test("broker: a bot calls only its own capabilities and the bot tools, within th
   }
   assert.ok(!allowed("marshal.tool.remember", { fact: "x", category: "preference" }));
   assert.ok(!allowed("marshal.tool.remember", { fact: "x", alwaysOn: true }));
-  assert.ok(!allowed("marshal.tool.remember", { fact: "x", replaces: "mem-1" }));
+  assert.ok(allowed("marshal.tool.remember", { fact: "x", replaces: "mem-1" }), "replaces passes to the slice route, whose fence decides");
+  assert.ok(!allowed("marshal.tool.forget", { id: "mem-1" }));
   assert.ok(allowed("marshal.tool.remember", { fact: "x", category: "fact" }));
   assert.ok(!allowed("knowledge.search", { query: "x" }));
   assert.ok(!allowed("knowledge.search", { query: "x", kinds: ["code", "memory"] }));

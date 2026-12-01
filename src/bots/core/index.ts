@@ -1,7 +1,24 @@
 export { readExtensionBots } from "./bot-entries.js";
 export { FileLedgerStore, ledgerMonth } from "./ledger.js";
 export { FileRunStateStore } from "./run-state.js";
-export { botMemoryStore, botMemoryStores, botSliceScope, BOT_SLICE_REFUSAL } from "./memory-slice.js";
+export {
+  botMemoryStore,
+  botMemoryStores,
+  botPageScope,
+  botSliceScope,
+  botTierScope,
+  BOT_FENCE_REFUSAL,
+  BOT_LINK_REFUSAL,
+  BOT_ROLE_REFUSAL,
+  BOT_SLICE_REFUSAL,
+  BOT_WRITE_REFUSED,
+  isBotScope,
+  normalizeNodeId,
+  ownerOnlyAccess,
+  type BotAuthorStep,
+  type BotMemoryStore,
+} from "./memory-slice.js";
+export { filterKnowledgeAnswer, filterKnowledgeResult, type FilterableResult, type KnowledgeFilterRules } from "./knowledge-filter.js";
 export { budgetThresholds, evaluateBudget, monthToDate } from "./budget.js";
 export { kpiWindowMs, parseKpiMeasurement } from "./kpi.js";
 export { buildReportCard } from "./report-card.js";

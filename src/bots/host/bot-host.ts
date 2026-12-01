@@ -6,6 +6,7 @@ import type { JobHandler, JobRequest } from "../../automations.js";
 import { readExtensionAgents } from "../../agent-entries.js";
 import { FilePersonRoute } from "../../decisions.js";
 import { createMarshalHost, type MarshalHost, type MarshalHostOptions } from "../../host.js";
+import type { BrainDescribe } from "../../memory.js";
 import { readPackageManifest } from "../../onboarding.js";
 import type { SessionRecord } from "../../session-store.js";
 import {
@@ -13,6 +14,7 @@ import {
   botMemoryStores,
   buildReportCard,
   evaluateBudget,
+  filterKnowledgeResult,
   FileLedgerStore,
   FileRunStateStore,
   ledgerMonth,
@@ -466,6 +468,12 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     return name && agent ? bots.get(name)!.timeouts.get(agent) : undefined;
   };
 
+  /** A capability's full descriptor, for the Brain extension's `memory.create` fields (which authorship step it offers). */
+  const describeCapability: BrainDescribe = async (name) => {
+    const found = (await host!.search(name, 5, undefined, { name, detail: "full" })) as { matches?: { capability?: { name?: string; inputSchema?: { properties?: Record<string, unknown> } } }[] } | undefined;
+    return found?.matches?.find((match) => match.capability?.name === name)?.capability;
+  };
+
   const hostOptions: MarshalHostOptions = {
     workspacePath: config.workspace.root,
     workspaceName: config.workspace.name,
@@ -501,12 +509,26 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
             },
           },
           memory: {
-            store: botMemoryStores((capability, input) => host!.invoke(capability, input), { workspace: config.workspace.name, botOf: botNameOf }),
+            store: botMemoryStores((capability, input) => host!.invoke(capability, input), {
+              workspace: config.workspace.name,
+              botOf: botNameOf,
+              roleOf,
+              ownerOf: (name) => bots.get(name)!.entry.owner,
+              describe: describeCapability,
+            }),
           },
         }),
     browser: false,
     repoRules: false,
     ...(options.query ? { query: options.query } : { provider: { id: "claude", engine: "agent-sdk" } }),
+    // A bot session's runtime answers lose the memories it may not see (a `knowledge.*` answer carries every memory the owner's credential reads).
+    toolCall: async (session, call, next) => {
+      const result = await next();
+      const name = botNameOf(session);
+      if (!name || call.tool !== "runtime_exec") return result;
+      const workspaceScope = `workspace:${config.workspace.name}`;
+      return filterKnowledgeResult(result, { workspaceScope, slice: `${workspaceScope}/bot=${name}`, owner: bots.get(name)!.entry.owner });
+    },
     permissions: {
       broker: botBroker(botOfSessionId, log, toolRules),
       canUseTool: botCanUseTool(botOfSessionId, config.workspace.root, log),

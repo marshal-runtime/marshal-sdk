@@ -318,7 +318,7 @@ export interface MarshalHost {
   /** Call one runtime capability the way an agent would, and return its output. */
   invoke<T = unknown>(capability: string, input?: unknown, timeoutMs?: number): Promise<T>;
   /** Search the runtime's capabilities and skills, as a session sees them (its agent profile's extension scope applies) when `sessionId` is given. */
-  search(query: string, limit?: number, sessionId?: string): Promise<unknown>;
+  search(query: string, limit?: number, sessionId?: string, options?: { name?: string; detail?: "summary" | "full" }): Promise<unknown>;
   /** Read a runtime resource (an extension skill `skill://<identity>/<name>`, its references, extension docs). */
   readResource(uri: string, sessionId?: string): Promise<{ uri: string; mimeType?: string; text?: string }>;
   /** Skills the installed extensions declare (`skill:` catalog contributions). */
@@ -772,8 +772,8 @@ export async function createMarshalHost(options: MarshalHostOptions): Promise<Ma
   brainInvoke = (capability, input) => invoke(capability, input);
   if (kit?.publishes) publisher = new SessionPublisher((sessionId) => invoke("sessions.share", { sessionId }), log);
   if (kit?.parts.has("brain")) void brainReady(invoke, log);
-  const search = async (query: string, limit = 10, sessionId?: string): Promise<unknown> => {
-    const result = (await (sessionId ? adapterFor(sessionId) : hostAdapter).callTool("runtime_search", { query, limit }, undefined as never)) as {
+  const search = async (query: string, limit = 10, sessionId?: string, searchOptions?: { name?: string; detail?: "summary" | "full" }): Promise<unknown> => {
+    const result = (await (sessionId ? adapterFor(sessionId) : hostAdapter).callTool("runtime_search", { query, limit, ...searchOptions }, undefined as never)) as {
       structuredContent?: unknown;
     };
     return result.structuredContent;

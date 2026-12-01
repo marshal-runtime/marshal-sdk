@@ -118,7 +118,6 @@ export function decideBotCall(info: BotSessionInfo, name: string, input: Record<
       if (input.category === "preference" || input.alwaysOn === true) {
         return deny("Bots keep facts in their slice; preferences belong to people.", "bot_preference");
       }
-      if (input.replaces !== undefined) return deny("A bot may not supersede a memory; write a new one in its slice.", "bot_replaces");
       if (input.appliesTo !== undefined && input.appliesTo !== "bot") return deny("A bot writes memories only to its own slice (appliesTo \"bot\").", "bot_scope");
       return { decision: "allow" };
     case "knowledge.search": {

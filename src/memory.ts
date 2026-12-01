@@ -366,13 +366,17 @@ export function scopeString(scope: MemoryScope): string {
 /** Runs one Brain capability (the host's runtime, as the host). */
 export type BrainCall = (capability: string, input: Record<string, unknown>) => Promise<unknown>;
 
+/** A capability's descriptor as the runtime lists it: its `inputSchema.properties` decide `createFields`. */
+export type BrainDescribe = (capability: string) => Promise<{ inputSchema?: { properties?: Record<string, unknown> } } | undefined>;
+
 /**
  * The company Brain's memory capabilities as a route: `memory.create`, `memory.update`, `memory.link`,
  * `memory.delete`, `memory.list` and `memory.search`, each taking and returning the route's shapes. With `home`, every
  * call carries it, so the Brain extension uses that home's Brain only (the host merges the homes itself).
  */
-export function brainCapabilityRoute(id: string, rawCall: BrainCall, options: { home?: MemoryHome } = {}): BrainMemoryRoute {
+export function brainCapabilityRoute(id: string, rawCall: BrainCall, options: { home?: MemoryHome; describe?: BrainDescribe; now?: () => number } = {}): BrainMemoryRoute {
   const call: BrainCall = options.home ? (capability, input) => rawCall(capability, capability.startsWith("memory.") ? { ...input, home: options.home } : input) : rawCall;
+  let fields: { at: number; names: ReadonlySet<string> } | undefined;
   const one = (value: unknown): BrainMemory => {
     const record = (value as { memory?: unknown })?.memory ?? value;
     return record as BrainMemory;
@@ -414,7 +418,74 @@ export function brainCapabilityRoute(id: string, rawCall: BrainCall, options: { 
       }
     },
     start: async (input) => call("memory.start", input),
+    get: async (input) => {
+      let answer: unknown;
+      try {
+        answer = await call("memory.get", input);
+      } catch (error) {
+        if (missing(error)) return undefined;
+        throw error;
+      }
+      const record = (answer as { memory?: unknown } | null | undefined)?.memory ?? answer;
+      if (!record || typeof record !== "object") return undefined;
+      // Fail closed: an answer without a stored scope (a ledger entry) cannot be fenced.
+      if (typeof (record as { scope?: unknown }).scope !== "string" || (record as { scope: string }).scope === "") {
+        throw Object.assign(new Error("The Brain answered a memory without its scope."), { code: "invalid-request" });
+      }
+      return record as BrainMemory;
+    },
+    restore: async (input) => one(await call("memory.restore", input)),
+    listPage: async (input) => {
+      const answer = await call("memory.list", input).catch((error: unknown) => {
+        if (missing(error)) return { memories: [] };
+        throw error;
+      });
+      const next = (answer as { nextOffset?: unknown } | null | undefined)?.nextOffset;
+      return { memories: many(answer), ...(typeof next === "number" ? { nextOffset: next } : {}) };
+    },
+    createFields: async () => {
+      const now = (options.now ?? Date.now)();
+      if (fields && now - fields.at < CREATE_FIELDS_TTL_MS) return fields.names;
+      const descriptor = await options.describe?.("memory.create");
+      const names = new Set(Object.keys(descriptor?.inputSchema?.properties ?? {}));
+      fields = { at: now, names };
+      return names;
+    },
   };
+}
+
+/** How long a read of the extension's `memory.create` schema is kept. */
+const CREATE_FIELDS_TTL_MS = 60 * 60 * 1000;
+
+/** Pages a complete listing may take at most; reached first, the listing is reported incomplete. */
+export const LIST_ALL_MAX_PAGES = 20;
+
+/**
+ * Every row of a listing: follows the Brain's cursor to its end, up to `maxPages`. The cursor counts stored rows and
+ * thins a page to the live, readable ones, so a short page is not the end (v3 r4 N3). `complete` is false when the cap
+ * was reached first or the route has no cursor and answered a full page.
+ */
+export async function listAll(
+  route: BrainMemoryRoute,
+  input: { scope?: string; scopePrefix?: string; alwaysOn?: boolean; since?: string; category?: MemoryCategory; limit?: number },
+  options: { maxPages?: number } = {},
+): Promise<{ memories: BrainMemory[]; complete: boolean }> {
+  const limit = input.limit ?? 200;
+  const { limit: _limit, ...rest } = input;
+  if (!route.listPage) {
+    if (!rest.scope) throw new Error("This route lists one scope at a time and has no cursor.");
+    const memories = await route.list({ ...rest, scope: rest.scope, limit });
+    return { memories, complete: memories.length < limit };
+  }
+  const memories: BrainMemory[] = [];
+  let offset: number | undefined;
+  for (let page = 0; page < (options.maxPages ?? LIST_ALL_MAX_PAGES); page++) {
+    const answer = await route.listPage({ ...rest, limit, ...(offset !== undefined ? { offset } : {}) });
+    memories.push(...answer.memories);
+    if (answer.nextOffset === undefined) return { memories, complete: true };
+    offset = answer.nextOffset;
+  }
+  return { memories, complete: false };
 }
 
 /**
