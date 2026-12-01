@@ -737,3 +737,132 @@ test("host lock: a start that fails releases the lock", async () => {
   const botHost = await start(config, backend().query);
   await botHost.dispose();
 });
+
+/** A stand-in Brain extension for the kit's memory calls: scoped listing, create (private rows, keyed, supersede), soft delete, update. */
+function memoryBrainProvider(owner: string, seed: { id: string; scope: string; content: string }[]) {
+  const records = new Map<string, Record<string, any>>();
+  const log: { name: string; input: Record<string, any> }[] = [];
+  let counter = 0;
+  let tick = 0;
+  const stamp = () => new Date(Date.parse("2026-11-01T00:00:00.000Z") + ++tick * 1000).toISOString();
+  for (const row of seed) records.set(row.id, { ...row, category: "context", alwaysOn: false, createdAt: stamp(), updatedAt: stamp(), version: 1, access: [`user:${owner}`], links: [{ nodeId: "zyg:table:orders" }] });
+  const names = ["memory.list", "memory.get", "memory.create", "memory.update", "memory.delete", "knowledge.context"];
+  const descriptor = (name: string) => ({
+    protocolVersion: "1.0.0",
+    name,
+    version: "0.1.0",
+    title: name,
+    description: name,
+    inputSchema: { type: "object" },
+    outputSchema: { type: "object", additionalProperties: false, properties: { memory: { type: "object" }, memories: { type: "array" }, nextOffset: { type: "number" }, deleted: { type: "boolean" }, node: { type: "object" }, nodes: { type: "array" } } },
+    permissions: [{ permission: name, risk: "low" }],
+  });
+  const invoke = async (name: string, input: Record<string, any>) => {
+    log.push({ name, input });
+    switch (name) {
+      case "memory.list": {
+        const prefix = typeof input.scopePrefix === "string" ? input.scopePrefix : undefined;
+        const scope = typeof input.scope === "string" ? input.scope : undefined;
+        return { memories: [...records.values()].filter((each) => !each.retiredAt && (prefix ? each.scope === prefix || each.scope.startsWith(`${prefix}/`) : scope ? each.scope === scope : true)) };
+      }
+      case "memory.get":
+        return { memory: records.get(String(input.id)) };
+      case "memory.create": {
+        const keyed = input.key ? [...records.values()].find((each) => each.key === input.key) : undefined;
+        if (keyed) return { memory: keyed };
+        const id = `new${++counter}`;
+        const record = { id, content: input.content, category: input.category, scope: input.scope, alwaysOn: false, createdAt: stamp(), updatedAt: stamp(), version: 1, access: input.audience === "me" ? [`user:${owner}`] : ["staff"], links: input.links ?? [], ...(input.key ? { key: input.key } : {}) };
+        records.set(id, record);
+        if (input.supersedes) records.get(String(input.supersedes))!.retiredAt = stamp();
+        return { memory: record };
+      }
+      case "memory.update": {
+        const record = records.get(String(input.id))!;
+        record.content = input.content ?? record.content;
+        record.version += 1;
+        record.updatedAt = stamp();
+        return { memory: record };
+      }
+      case "memory.delete": {
+        const record = records.get(String(input.id));
+        if (record) record.retiredAt = stamp();
+        return { deleted: Boolean(record) };
+      }
+      default:
+        return { node: { id: String(input.target?.id), kind: "table" }, nodes: [{ id: String(input.target?.id), kind: "table" }] };
+    }
+  };
+  const factory = () => ({ id: "fixture.brain", version: "0.1.0", list: () => names.map(descriptor), get: (name: string) => (names.includes(name) ? descriptor(name) : undefined), invoke: async (name: string, input: Record<string, any>) => ({ output: await invoke(name, input ?? {}) }) }) as never;
+  return { factory, records, log };
+}
+
+test("bot host: the nightly job launches the kit's consolidator as the bot's consolidator session; it calls only memory.list and memory.apply, and its plan is applied through the slice route", async () => {
+  const { config } = setup();
+  const slice = "workspace:fixture/bot=fx";
+  const brain = memoryBrainProvider(OWNER, [
+    { id: "ep1", scope: `${slice}/tier=episode`, content: "run scheduled__2026-11-01T00:00:00+00:00 failed on load" },
+    { id: "ep2", scope: `${slice}/tier=episode`, content: "incident INC-77 had the same load error" },
+    { id: "pat1", scope: `${slice}/tier=pattern`, content: "loads fail on Mondays" },
+  ]);
+  const plan = { ops: [{ op: "merge", ids: ["ep1", "ep2"], fact: "Monday loads fail until the loader is rerun" }], page: { rules: [{ replaces: null, text: "Check the loader first on Mondays.", cites: ["pat1"] }] } };
+  const { query, seen } = backend([
+    { target: "marshal.bots.memory.list" },
+    { target: "marshal.tool.recall", input: { query: "x" } },
+    { target: "marshal.bots.state.get", input: { key: "kit/consolidate" } },
+    { target: "marshal.bots.memory.apply", input: { plan } },
+  ]);
+  const time = clock();
+  const botHost = await createBotHost({ config, query, now: time.now, kit: false, startScheduler: false, env: {}, providerSources: [brain.factory] });
+  try {
+    const units = botHost.host.automations.list().filter((automation) => automation.labels?.bot === "fx" && ["consolidate", "consolidateRun", "promotion"].includes(automation.labels?.botSource ?? ""));
+    assert.equal(units.length, 3, "the kit's units are reconciled with its extension loaded though the bot does not list it");
+    assert.ok(units.every((unit) => unit.labels?.botRole === "consolidator"));
+    assert.ok(botHost.host.extensions.some((extension) => extension.identity === "@marshal/bot-kit"));
+
+    await botHost.api.runNow("fx", { job: "consolidate" });
+    await settle();
+    const session = [...botHost.host.sessions.list()].find((each) => each.labels.botRole === "consolidator")!;
+    assert.ok(session, "a consolidator session was launched");
+    assert.equal(session.labels.bot, "fx");
+    assert.equal(session.labels.agent, "consolidator");
+    assert.equal(session.state, "idle");
+    assert.match(JSON.stringify(seen.options[0]!.systemPrompt ?? ""), /memory plan/);
+    assert.match(String(seen.prompts[0]), /Consolidate the memory of bot fx/);
+
+    const [listed, recall, state, applied] = seen.calls.map((call) => call.result);
+    assert.equal(listed.success, true);
+    assert.deepEqual(listed.episodes.map((row: any) => row.id), ["ep1", "ep2"]);
+    assert.deepEqual(listed.patterns.map((row: any) => row.id), ["pat1"]);
+    assert.ok(JSON.stringify(recall).includes("bot_role") || recall.success === false, `recall is not a consolidator tool: ${JSON.stringify(recall)}`);
+    assert.ok(JSON.stringify(state).includes("bot_role") || state.success === false, `state is not a consolidator tool: ${JSON.stringify(state)}`);
+    assert.equal(applied.success, true, JSON.stringify(applied));
+    assert.equal(applied.applied, true);
+    assert.equal(applied.pageWritten, true);
+
+    const created = [...brain.records.values()].filter((row) => row.id.startsWith("new"));
+    const pattern = created.find((row) => row.scope === `${slice}/tier=pattern`)!;
+    assert.equal(pattern.content, "Monday loads fail until the loader is rerun");
+    assert.deepEqual(pattern.access, [`user:${OWNER}`], "private to the owner");
+    assert.ok(brain.records.get("ep1")!.retiredAt && brain.records.get("ep2")!.retiredAt);
+    const page = created.find((row) => row.scope === `${slice}/page`)!;
+    assert.equal(page.key, "bot-playbook:fixture/fx");
+    assert.equal(JSON.parse(page.content).rules[0].cites[0], "pat1");
+
+    const rows = await botHost.ledger.query({ label: { key: "bot", value: "fx" }, every: true });
+    assert.ok(rows.some((row) => row.kind === "consolidation" && row.phase === "list"));
+    assert.ok(rows.some((row) => row.kind === "consolidation" && row.phase === "apply"));
+    assert.ok(rows.some((row) => row.kind === "cost" && row.labels?.botRole === "consolidator"), "its cost is a bot cost row, so pause and budget apply");
+    assert.ok(rows.some((row) => row.kind === "run" && row.agent === "consolidator" && row.state === "finished"));
+
+    // The next night: nothing changed since the page, which is young: no second session, a skipped run row.
+    time.advance(86_400_000);
+    await botHost.api.runNow("fx", { job: "consolidate" });
+    assert.equal([...botHost.host.sessions.list()].filter((each) => each.labels.botRole === "consolidator").length, 1);
+    const after = await botHost.ledger.query({ kinds: ["run"], label: { key: "bot", value: "fx" }, every: true });
+    assert.ok(after.some((row) => row.kind === "run" && row.outcome === "skipped"));
+    const card = await botHost.api.reportCard("fx", 3);
+    assert.match(card.markdown, /Skipped/);
+  } finally {
+    await botHost.dispose();
+  }
+});
