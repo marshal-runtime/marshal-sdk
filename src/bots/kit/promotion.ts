@@ -34,7 +34,16 @@ export interface PendingPromotion {
   blockedTold?: boolean;
   /** A settle failed and the owner was told; later failures of this question are not told again. */
   failTold?: boolean;
+  /** When this answer's settle first failed; a day of failures gives it up (`SETTLE_GIVE_UP_MS`). */
+  firstFailedAt?: string;
 }
+
+/**
+ * How long an approved answer keeps being retried after its first failed settle. The poll runs every 10 minutes, and most
+ * failures are a Brain outage or an expired credential that nobody fixes overnight: a day rides those out. Given up, the
+ * answer is dropped without a settled outcome, so the pattern can be asked about again at the same version.
+ */
+export const SETTLE_GIVE_UP_MS = 24 * 60 * 60 * 1000;
 
 /** Run-state prefix of the settled promotions of a bot: what each pattern's last question ended as, so it is not asked again. */
 export const SETTLED_STATE_PREFIX = "kit/promotion-settled/";
@@ -242,9 +251,24 @@ export async function pollPromotions(context: BotHostContext, bot: string, store
         const result = await settlePromotion(context, store, entry);
         if (result.settled) settled += 1;
       } catch (error) {
-        if (!pending.failTold) {
-          await context.gap(bot, `An approved promotion for ${bot} (pattern ${pending.patternId}) could not be settled: ${error instanceof Error ? error.message : String(error)}. It is tried again on the next poll.`);
-          await context.runState.put(bot, key, { ...pending, failTold: true } satisfies PendingPromotion);
+        const why = error instanceof Error ? error.message : String(error);
+        context.log(`bot-kit: the promotion of ${bot} pattern ${pending.patternId} could not be settled: ${why}`);
+        try {
+          // The record as it is now: the settle may have deleted it or flagged it before it failed.
+          const now = await context.runState.get(bot, key);
+          if (!isPending(now)) continue;
+          const firstFailedAt = now.firstFailedAt ?? context.now().toISOString();
+          if (context.now().getTime() - Date.parse(firstFailedAt) >= SETTLE_GIVE_UP_MS) {
+            // Told before the record goes, so the owner hears of it whenever it goes.
+            await context.gap(bot, `An approved promotion for ${bot} (pattern ${now.patternId}) could not be settled for a day and was dropped: ${why}. Nothing was shared; the next consolidation may propose it again.`);
+            await context.runState.delete(bot, key);
+            settled += 1;
+            continue;
+          }
+          if (!now.failTold) await context.gap(bot, `An approved promotion for ${bot} (pattern ${now.patternId}) could not be settled: ${why}. It is tried again on every poll for a day.`);
+          await context.runState.put(bot, key, { ...now, failTold: true, firstFailedAt } satisfies PendingPromotion);
+        } catch (inner) {
+          context.log(`bot-kit: could not record the failed promotion of ${bot} pattern ${pending.patternId}: ${inner instanceof Error ? inner.message : String(inner)}`);
         }
       }
       continue;
