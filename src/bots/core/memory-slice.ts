@@ -222,17 +222,24 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     if (found) pathCache.add(path);
     return found;
   };
-  /** The links a traverse can start from: one that does not resolve (a memory id, a node gone or mistyped, an unindexed path) fails the whole traverse. */
+  /**
+   * The links a traverse can start from: a node or path link that does not resolve (a memory id, a node gone or mistyped, an
+   * unindexed path) fails the whole traverse, so it is left out. Other kinds (a person, a session) are not walked and are kept.
+   * Checked five at a time.
+   */
   const openableLinks = async (links: readonly BrainMemoryLink[]): Promise<BrainMemoryLink[]> => {
-    const kept: BrainMemoryLink[] = [];
-    for (const link of storedLinks(links) ?? []) {
-      if (typeof link.nodeId === "string" && link.nodeId) {
-        if (await resolves(link.nodeId)) kept.push(link);
-      } else if (typeof link.path === "string" && link.path) {
-        if (await pathResolves(link.path)) kept.push(link);
-      }
+    const given = storedLinks(links) ?? [];
+    const open: boolean[] = [];
+    for (let at = 0; at < given.length; at += 5) {
+      open.push(
+        ...(await Promise.all(
+          given.slice(at, at + 5).map((link) =>
+            typeof link.nodeId === "string" && link.nodeId ? resolves(link.nodeId) : typeof link.path === "string" && link.path ? pathResolves(link.path) : Promise.resolve(true),
+          ),
+        )),
+      );
     }
-    return kept;
+    return given.filter((_, index) => open[index]);
   };
   const requireLink = async (links: readonly BrainMemoryLink[] | undefined) => {
     for (const link of links ?? []) if (typeof link.nodeId === "string" && link.nodeId && (await resolves(link.nodeId))) return;
@@ -302,7 +309,7 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     if (promotionToken(pattern) !== input.expect) throw Object.assign(new Error("The pattern changed since the question was asked."), { code: PATTERN_CHANGED });
     // Only links the Brain can open are shared: a team row with one dangling link cannot be opened at all, and one with none hangs off nothing.
     const links = await openableLinks(input.links);
-    if (links.length === 0) throw Object.assign(new Error("The pattern has no link the Brain can open, so a team memory of it would hang off nothing."), { code: PROMOTION_UNLINKED });
+    if (!links.some((link) => link.nodeId || link.path)) throw Object.assign(new Error("The pattern has no link the Brain can open, so a team memory of it would hang off nothing."), { code: PROMOTION_UNLINKED });
     const fields = (await inner.createFields?.()) ?? new Set<string>();
     return writeRefused(() =>
       inner.create({

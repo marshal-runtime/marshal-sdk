@@ -8,6 +8,7 @@ import { PLAYBOOK_CONTRACT, serializePlaybook, sourceHashOf, type PlaybookPage }
 import type { DecisionEntry } from "../src/decisions.js";
 import { botKitPlugin, checkPlan, KEEP_OPTION, PLAYBOOK_LINE, PlanSchema, PROMOTE_OPTION, runIdsIn, unionLinks, type ListedRow, type Plan } from "../src/bots/kit/index.js";
 import { resetDroppedGaps } from "../src/bots/kit/consolidate.js";
+import { pollPromotions } from "../src/bots/kit/promotion.js";
 import { pluginToolRules, type BotHostContext } from "../src/bots/host/plugins.js";
 import { declaredUnits, type LoadedBot } from "../src/bots/host/reconcile.js";
 import type { BotRole, LedgerRow } from "../src/bots/types.js";
@@ -942,6 +943,39 @@ test("Promote of a pattern with no link the Brain can open writes nothing, settl
   assert.equal(teamWrites(r), 0);
   assert.deepEqual(await r.context.runState.list("databot", "kit/promotion/"), [], "the pending record is gone");
   assert.equal(r.gaps.filter((gap) => /no link the Brain can open/.test(gap)).length, 1);
+});
+
+test("an approved pattern that had no openable link is asked about again once it is linked, even at the same version, and not before", async () => {
+  const r = rig();
+  const row = r.seed(PATTERN, "load fails on Mondays", { links: [{ nodeId: "mem_abc" }] });
+  await proposal(r, "s1");
+  await r.plugin.start!(r.context);
+  const first = [...r.entries.values()][0]!;
+  await r.context.host.decisions.answer({ questionId: first.id, choice: 0, route: "slack" });
+  await r.plugin.settlePromotion(r.entries.get(first.id)!);
+  await proposal(r, "s2");
+  assert.equal(r.entries.size, 1, "unchanged links: not asked again");
+  r.records.get(row.id)!.links = [{ nodeId: "zyg:airflow_dag:daily" }];
+  await proposal(r, "s3");
+  assert.equal(r.entries.size, 2, "linked, same version: asked again");
+});
+
+test("an answer the poll cannot settle does not hold up the next one, and the owner is told once", async () => {
+  const r = rig();
+  r.seed(PATTERN, "load fails on Mondays");
+  await proposal(r, "s1");
+  await r.plugin.start!(r.context);
+  const question = [...r.entries.values()][0]!;
+  await r.context.host.decisions.answer({ questionId: question.id, choice: 0, route: "slack" });
+  let broken = true;
+  const own = botMemoryStore(r.call, { workspace: "zyg", bot: "databot", owner: OWNER, role: "consolidator" });
+  const failing = { ...own, route: { ...own.route, get: async () => { if (broken) throw Object.assign(new Error("the Brain is down"), { code: "operation-failed" }); return own.route.get!({ id: "" }); } } };
+  for (let poll = 0; poll < 2; poll++) await pollPromotions(r.context, "databot", () => failing as never);
+  assert.equal(r.gaps.filter((gap) => /could not be settled/.test(gap)).length, 1);
+  assert.equal(teamWrites(r), 0);
+  broken = false;
+  assert.equal(await pollPromotions(r.context, "databot", () => own), 1);
+  assert.equal(teamWrites(r), 1);
 });
 
 test("asking about a newer version closes the open question about the older one on the desk", async () => {
