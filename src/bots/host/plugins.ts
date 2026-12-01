@@ -72,6 +72,8 @@ export interface BotHostContext {
   botOfSession(id: string | undefined): string | undefined;
   roleOfSession(id: string | undefined): BotRole | undefined;
   isPaused(bot: string): boolean;
+  /** True while the Brain's signed-in person is not the bot's owner (r4 N9.2); a plugin job skips its memory writes then. The host wires it. */
+  memoryWritesBlocked?(bot: string): boolean;
 }
 
 type Json = Record<string, unknown>;
