@@ -31,7 +31,7 @@ const ports = (pauses: string[]): SlackCommandPorts => ({
   resume: async (_bot, by) => void pauses.push(`resume:${by}`),
 });
 
-async function rig(options: { allow?: string[]; mutate?: (slack: FakeSlack) => void; ownerOverride?: string } = {}): Promise<Rig> {
+async function rig(options: { allow?: string[]; memoryFilter?: boolean; mutate?: (slack: FakeSlack) => void; ownerOverride?: string } = {}): Promise<Rig> {
   const dir = tmpDir();
   const secrets = path.join(dir, "secrets");
   fs.mkdirSync(secrets);
@@ -45,6 +45,8 @@ async function rig(options: { allow?: string[]; mutate?: (slack: FakeSlack) => v
   const sockets: FakeSocket[] = [];
   const plugin = slackFrontPlugin({
     settingsOf: () => ({ botTokenFile, appTokenFile, allow: options.allow ?? [], channel: "private" }),
+    memoryFilter: options.memoryFilter ?? true,
+    capabilityRisks: async () => new Map([["fx.read", ["low"]], ["fx.write", ["medium"]]]),
     ...(options.ownerOverride ? { ownerOf: () => options.ownerOverride! } : {}),
     ports: () => ports(pauses),
     transport: slack.transport,
@@ -188,6 +190,26 @@ test("an allow-listed colleague may start a session, and is not the owner", asyn
   await deliver(dm("UCOL"));
   assert.equal(context.emitted.length, 1);
   assert.match(context.emitted[0]!.payload.task, /owner: \{no\}/);
+});
+
+test("a non-empty allow-list is ignored, with one gap, until the host filters memories by asker (r4 N5)", async () => {
+  const { context, deliver } = await rig({ allow: ["colleague@example.com"], memoryFilter: false });
+  assert.match(context.gaps.join("\n"), /does not yet filter Brain memories/);
+  await deliver(dm("UCOL"));
+  assert.equal(context.emitted.length, 0, "the colleague is refused while the filter is missing");
+  await deliver(dm("UOWN"));
+  assert.equal(context.emitted.length, 1, "the owner still gets through");
+});
+
+test("chat reads only the bot's low-risk capabilities; the medium-risk one stays with work", async () => {
+  const { plugin, context } = await rig();
+  const bot = context.bots.get("fx")!;
+  assert.deepEqual(plugin.roleCapabilities!(bot, "chat"), ["fx.read"]);
+  assert.deepEqual(plugin.roleCapabilities!(bot, "consolidator"), [], "only chat gets the bot's own reads");
+  assert.deepEqual(plugin.promptLines!(bot, "chat").length, 1);
+  assert.match(plugin.promptLines!(bot, "chat")[0]!, /marshal\.bots\.slack\.reply/);
+  assert.match(plugin.promptLines!(bot, "work")[0]!, /marshal\.bots\.channel\.post/);
+  assert.deepEqual(plugin.promptLines!(bot, "consolidator"), []);
 });
 
 test("a test owner override makes Omer a non-owner (E22 negative half)", async () => {

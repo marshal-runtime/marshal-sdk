@@ -147,6 +147,7 @@ export function fakeContext(dir: string, bot: LoadedBot & { outDir: string; stat
     nextSessionId: "sess-1",
     noSessions: false,
     host: {
+      extensions: [{ identity: "@fixture/bots", capabilities: ["fx.read", "fx.write"] }],
       automations: {
         emit: async (type: string, payload: any) => {
           context.emitted.push({ type, payload });

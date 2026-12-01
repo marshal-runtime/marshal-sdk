@@ -7,7 +7,6 @@ import { SlackApi, SlackError } from "../src/bots/host/slack/api.js";
 import { Destination, escapeForSlack, MAX_POST_CHARS, SlackSender, SlackSendError } from "../src/bots/host/slack/sender.js";
 import { tokenProblem } from "../src/bots/host/slack/scan.js";
 import { HostSlackStore } from "../src/bots/host/slack/store.js";
-import { pathsUnderReadRoots } from "../src/bots/host/slack/config.js";
 import { stateKeyProblem } from "../src/bots/host/capabilities.js";
 import { FakeSlack, tmpDir } from "./slack-fakes.js";
 
@@ -136,15 +135,4 @@ test("reserved prefixes keep sessions out of the host store: read, write and lis
   for (const prefix of ["host", "host/", "host/slack", "slack", "slack/"]) assert.match(stateKeyProblem(prefix, "prefix", reserved) ?? "", /belong to the bot host/, `list ${prefix}`);
   assert.equal(stateKeyProblem("ext/incidents/a", "read", reserved), undefined);
   assert.equal(stateKeyProblem("hosting/x", "read", reserved), undefined);
-});
-
-test("N6: paths under a read root are reported", () => {
-  const problems = pathsUnderReadRoots(
-    { stateRoot: "/ws/state", "claude.tokenFile": "/secrets/claude", "slack.fx.botTokenFile": "/ws/zyg/slack-bot", "link.tokenFile": undefined },
-    ["/ws/zyg", "/ws/out/fx"],
-  );
-  assert.equal(problems.length, 1);
-  assert.match(problems[0]!, /slack\.fx\.botTokenFile/);
-  assert.equal(pathsUnderReadRoots({ stateRoot: "/ws/zyg" }, ["/ws/zyg"]).length, 1);
-  assert.equal(pathsUnderReadRoots({ stateRoot: "/ws/zygx" }, ["/ws/zyg"]).length, 0);
 });

@@ -4,7 +4,7 @@ import path from "node:path";
 import type { QueryFn } from "../../agent-port.js";
 import type { JobHandler, JobRequest } from "../../automations.js";
 import { readExtensionAgents } from "../../agent-entries.js";
-import { FilePersonRoute } from "../../decisions.js";
+import { FilePersonRoute, type PersonRoute } from "../../decisions.js";
 import { createMarshalHost, type MarshalHost, type MarshalHostOptions } from "../../host.js";
 import { readPackageManifest } from "../../onboarding.js";
 import type { SessionRecord } from "../../session-store.js";
@@ -21,12 +21,14 @@ import {
   readExtensionBots,
 } from "../core/index.js";
 import { BOT_ROLE_LABEL, BOT_ROLES, type BotEntry, type BotRole, type BudgetRow, type ControlRow, type CostRow, type KpiRow, type LedgerRow, type LedgerStore, type MonthToDate, type ReportCard, type RunStateStore } from "../types.js";
-import type { BotsConfig } from "./config.js";
+import { configPathProblems, type BotsConfig } from "./config.js";
 import { createBotsProvider, type BotsApi } from "./capabilities.js";
 import { claudeLaunchOptions } from "./claude-launch.js";
 import { BASE_BOT_TOOLS, botBroker, botCanUseTool, prepareBotEnvironment, type BotSessionInfo } from "./guards.js";
 import { acquireHostLock } from "./host-lock.js";
 import { botPromptLayer } from "./prompt-layer.js";
+import { hostCommandPorts } from "./slack/ports.js";
+import { slackFrontPlugin, type SlackFrontPlugin } from "./slack/front.js";
 import { mergePluginMaps, pluginToolRules, type BotHostContext, type BotHostPlugin } from "./plugins.js";
 import { BOT_JOBS, reconcileBots, setBotEnabled, type LoadedBot, type ReconcileResult } from "./reconcile.js";
 
@@ -34,7 +36,10 @@ import { BOT_JOBS, reconcileBots, setBotEnabled, type LoadedBot, type ReconcileR
  * The plugins every bot host runs (v3 §6): one line per lane. Each brings its automations, jobs, operations, broker
  * rules and reserved state through `BotHostPlugin`, so the shared host files stay as they are.
  */
-export const DEFAULT_BOT_HOST_PLUGINS: readonly ((options: BotHostOptions) => BotHostPlugin | undefined)[] = [];
+export const DEFAULT_BOT_HOST_PLUGINS: readonly ((options: BotHostOptions) => BotHostPlugin | undefined)[] = [
+  // The Slack front (lane S): on only when bots.json has a `slack` entry.
+  (options) => (options.config.slack ? slackFrontPlugin({ settingsOf: (bot) => options.config.slack?.[bot], ports: hostCommandPorts }) : undefined),
+];
 
 /** One bot as this host runs it. */
 export interface HostedBot extends LoadedBot {
@@ -143,6 +148,9 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
   for (const [key, value] of Object.entries(config.overrides ?? {})) log(`WARNING test override ${key} applied: ${JSON.stringify(value)}`);
 
   const bots = loadBots(config, log);
+  // N6: a bot session's native Read reaches the workspace and its own output folder; nothing the host keeps secret may sit there.
+  const pathProblems = configPathProblems(config, [config.workspace.root, ...[...bots.values()].map((bot) => bot.outDir)]);
+  if (pathProblems.length) throw new Error(`bots.json: ${pathProblems.join(" ")}`);
   const plugins = options.plugins ?? DEFAULT_BOT_HOST_PLUGINS.map((make) => make(options)).filter((plugin): plugin is BotHostPlugin => plugin !== undefined);
   const toolRules = pluginToolRules(plugins, BASE_BOT_TOOLS, new Set([...bots.values()].flatMap((bot) => [...bot.capabilities])));
   const reserved = plugins.flatMap((plugin) => plugin.reservedStatePrefixes ?? []);
@@ -186,9 +194,12 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     if (!name) return undefined;
     const bot = bots.get(name)!;
     const role = roleOf(session)!;
-    return { bot: name, role, ownCapabilities: capabilitiesFor(bot, role), readRoots: [config.workspace.root, bot.outDir] };
+    return { bot: name, role, ownCapabilities: capabilitiesFor(bot, role), // A Slack chat turn reads the workspace only: the bot's output folder holds its desk and findings (r4 N9, review of #197).
+      readRoots: role === "chat" ? [config.workspace.root] : [config.workspace.root, bot.outDir] };
   };
   const botOfSessionId = (id: string | undefined) => infoOf(sessionOf(id));
+  /** Bots whose Brain caller is not their owner (r4 N9.2): no memory writes for their sessions. */
+  const ownerMismatch = new Set<string>();
 
   /** Host-originated desk entries go to the bot's own route. */
   const gap = async (bot: string, text: string) => {
@@ -508,7 +519,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     repoRules: false,
     ...(options.query ? { query: options.query } : { provider: { id: "claude", engine: "agent-sdk" } }),
     permissions: {
-      broker: botBroker(botOfSessionId, log, toolRules),
+      broker: botBroker(botOfSessionId, log, toolRules, (name) => ownerMismatch.has(name)),
       canUseTool: botCanUseTool(botOfSessionId, config.workspace.root, log),
     },
     providerSources: [
@@ -533,6 +544,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
           owner: bot.entry.owner,
           monthToDateUsd: spend.get(name)?.spentUsd ?? 0,
           ...(budgetUsd ? { budgetUsd } : {}),
+          role,
           lines: active().flatMap((plugin) => plugin.promptLines?.(bot, role) ?? []),
         });
       },
@@ -591,6 +603,26 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
 
   host = await createMarshalHost(hostOptions);
   const created = host;
+  /** The Slack mirror wraps a bot's desk route (the route keeps its id); other plugins see the file route as is. */
+  const wrapDeskRoute = (bot: string, inner: PersonRoute): PersonRoute =>
+    plugins.reduce<PersonRoute>((route, plugin) => ("wrapDeskRoute" in plugin ? (plugin as SlackFrontPlugin).wrapDeskRoute(bot, route, log) : route), inner);
+  /** N9.2: the Brain caller (knowledge.schema's `caller`) must be the bot's owner; otherwise one desk gap and no memory writes. */
+  const checkOwners = async (running: MarshalHost) => {
+    const pending = [...bots.values()].filter((bot) => !config.overrides?.owner?.[bot.entry.id]);
+    if (!pending.length) return;
+    let caller: string | undefined;
+    try {
+      const schema = (await running.invoke("knowledge.schema", {})) as { caller?: unknown };
+      caller = typeof schema.caller === "string" ? schema.caller.trim().toLowerCase() : undefined;
+    } catch (error) {
+      log(`owner check: knowledge.schema failed (${error instanceof Error ? error.message : String(error)})`);
+    }
+    for (const bot of pending) {
+      if (caller === bot.entry.owner.trim().toLowerCase()) continue;
+      ownerMismatch.add(bot.entry.id);
+      await gap(bot.entry.id, `The Brain signs in as ${caller ?? "an unknown caller"}, not as the owner ${bot.entry.owner}; ${bot.entry.title} makes no memory writes until they match.`);
+    }
+  };
   const reconcile = async () => {
     const result = await reconcileBots(created.automations, [...bots.values()], (name) => paused.get(name) === true, indexFile, active());
     log(`reconcile: ${result.created.length} created, ${result.updated.length} updated, ${result.deleted.length} deleted, ${result.kept.length} kept`);
@@ -600,7 +632,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     // Routes are added once the host exists (Fable r2 m2): one per bot, each over a file desk in its output folder.
     for (const bot of bots.values()) {
       await created.decisions.addRoute(
-        new BotRoute(bot.entry.id, new FilePersonRoute(path.join(bot.outDir, "desk"), { id: `bot:${bot.entry.id}:file` }), (id) => botNameOf(sessionOf(id))),
+        new BotRoute(bot.entry.id, wrapDeskRoute(bot.entry.id, new FilePersonRoute(path.join(bot.outDir, "desk"), { id: `bot:${bot.entry.id}:file` })), (id) => botNameOf(sessionOf(id))),
       );
     }
     for (const bot of bots.values()) await refreshSpend(bot);
@@ -634,6 +666,8 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       }
     }
     if (offline.size) await reconcile();
+    // Without a Brain (no kit, no `knowledge.schema`) a bot makes no memory writes anyway, so there is no caller to compare.
+    if (options.kit !== false || created.extensions.some((extension) => extension.capabilities.includes("knowledge.schema"))) await checkOwners(created);
   } catch (error) {
     contextFailed(error);
     // A half-started host still runs its scheduler and link: stop it before the lock is released.

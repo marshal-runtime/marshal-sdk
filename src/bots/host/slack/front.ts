@@ -6,12 +6,12 @@ import { SlackApi, SlackError, type SlackTransport } from "./api.js";
 import { SenderAccess, REFUSAL_TEXT, type SenderVerdict } from "./access.js";
 import { bootstrapChannel } from "./channel.js";
 import { parseCommand, runCommand, type SlackCommandPorts } from "./commands.js";
-import type { SlackBotConfig } from "./config.js";
 import { SlackMirrorRoute, deskBlocks, parseDeskAction } from "./desk-route.js";
 import { buildSlackPayload } from "./envelope.js";
 import { SlackSender, SlackSendError, escapeForSlack, type Destination } from "./sender.js";
 import { SocketModeClient, type SocketLike } from "./socket.js";
 import { HostSlackStore, type EventRecord, type SlackEventKind } from "./store.js";
+import type { SlackBotConfig } from "../config.js";
 import type { BotHostContext, BotHostPlugin, BotOperation, PluginUnit } from "../plugins.js";
 import type { LoadedBot } from "../reconcile.js";
 
@@ -25,10 +25,17 @@ const SESSION_WATCH_MS = 2000;
 const SESSION_WATCH_MAX_MS = 20 * 60_000;
 
 export interface SlackFrontOptions {
-  /** The bot's `bots.json` `slack` entry; undefined: no front for that bot. Phase B reads it from the config. */
+  /** The bot's `bots.json` `slack` entry; undefined: no front for that bot. */
   settingsOf: (bot: string) => SlackBotConfig | undefined;
-  /** The effective owner of a bot: the manifest's, or the test override. */
+  /** The effective owner of a bot (default: the loaded entry's, which already carries `overrides.owner`). */
   ownerOf?: (bot: string, manifestOwner: string) => string;
+  /**
+   * Whether the host filters Brain memories by who is asking (r4 N5: `knowledge.context` and `recall` return what the
+   * owner's credential can read). Until it does, a non-empty `allow` is ignored: only the owner may talk to the bot.
+   */
+  memoryFilter?: boolean;
+  /** The risk of each of a bot's own capabilities (default: the runtime's search over the host); a name missing here is not readable from chat. */
+  capabilityRisks?: (context: BotHostContext, bot: LoadedHostedBot) => Promise<ReadonlyMap<string, readonly string[]>>;
   /** The host's own data for `/bot status`, `kpis`, `incidents`, `pause` and `resume`. */
   ports: (context: BotHostContext) => SlackCommandPorts;
   transport?: SlackTransport;
@@ -95,6 +102,11 @@ export class BotSlackFront {
     return this.bot.entry.identity?.displayName ?? this.bot.entry.id;
   }
 
+  /** Emails besides the owner who may talk to the bot: none until the host filters memories (N5). */
+  private allow(): readonly string[] {
+    return this.options.memoryFilter ? (this.settings.allow ?? []) : [];
+  }
+
   private owner(): string {
     return (this.options.ownerOf?.(this.bot.entry.id, this.bot.entry.owner) ?? this.bot.entry.owner).toLowerCase();
   }
@@ -117,7 +129,7 @@ export class BotSlackFront {
         throw new Error(`Slack app id mismatch for ${this.bot.entry.id}`);
       }
     }
-    this.access = new SenderAccess({ api: this.api, teamId: auth.team_id, owner: () => this.owner(), allow: () => this.settings.allow });
+    this.access = new SenderAccess({ api: this.api, teamId: auth.team_id, owner: () => this.owner(), allow: () => this.allow() });
 
     try {
       const owner = await this.api.call<{ user?: { id?: string } }>("users.lookupByEmail", { email: this.owner() });
@@ -134,7 +146,7 @@ export class BotSlackFront {
       bot: this.bot.entry.id,
       displayName: this.name,
       ownerEmail: this.owner(),
-      visibility: this.settings.channel,
+      visibility: this.settings.channel ?? "private",
       log: (line) => this.context.log(`slack ${this.bot.entry.id}: ${line}`),
       gap: (text) => this.context.gap(this.bot.entry.id, text),
       now: () => this.context.now(),
@@ -399,6 +411,27 @@ export class BotSlackFront {
   }
 }
 
+/**
+ * Each capability the runtime lists with the risk of its permissions. A bot's `chat` session may call only its own
+ * capabilities whose every permission is `low`; a package marks anything that writes state, emits events or costs
+ * money `medium` or higher.
+ */
+export async function runtimeCapabilityRisks(context: BotHostContext): Promise<Map<string, string[]>> {
+  const found = (await context.host.search("", 500)) as { matches?: { capability?: unknown }[]; discoveries?: { entry?: unknown }[] };
+  const candidates = [...(found.matches ?? []).map((match) => match.capability), ...(found.discoveries ?? []).map((item) => item.entry)];
+  const risks = new Map<string, string[]>();
+  for (const candidate of candidates) {
+    const descriptor = candidate as { name?: unknown; permissions?: unknown; metadata?: { permissions?: unknown } } | undefined;
+    const permissions = descriptor?.permissions ?? descriptor?.metadata?.permissions;
+    if (typeof descriptor?.name !== "string" || !Array.isArray(permissions)) continue;
+    risks.set(descriptor.name, permissions.map((permission) => String((permission as { risk?: unknown }).risk ?? "unknown")));
+  }
+  return risks;
+}
+
+const CHAT_LINE = "You answer one Slack message. Reply only with marshal.bots.slack.reply (at most 3 replies); you keep no memory and post nowhere else.";
+const WORK_LINE = "Your one outward act is posting incident lines to your own channel with marshal.bots.channel.post; you never open a PR or write to production.";
+
 const TEXT_INPUT = {
   type: "object",
   additionalProperties: false,
@@ -422,6 +455,8 @@ export type SlackFrontPlugin = BotHostPlugin & {
 export function slackFrontPlugin(options: SlackFrontOptions): SlackFrontPlugin {
   const fronts = new Map<string, BotSlackFront>();
   const routes = new Map<string, SlackMirrorRoute>();
+  /** The names of each Slack bot's own capabilities a `chat` session may call (read at start; none before). */
+  const chatCapabilities = new Map<string, readonly string[]>();
   const enabledFor = (bot: LoadedBot) => bot.entry.identity?.slack !== undefined && options.settingsOf(bot.entry.id) !== undefined;
 
   const frontOf = (bot: string | undefined) => {
@@ -471,6 +506,8 @@ export function slackFrontPlugin(options: SlackFrontOptions): SlackFrontPlugin {
       "marshal.bots.channel.post": { roles: ["work"] },
     },
     reservedStatePrefixes: ["host/", "slack/"],
+    roleCapabilities: (bot, role) => (role === "chat" ? (chatCapabilities.get(bot.entry.id) ?? []) : []),
+    promptLines: (bot, role) => (!enabledFor(bot) ? [] : role === "chat" ? [CHAT_LINE] : role === "work" ? [WORK_LINE] : []),
     units(bot: LoadedBot, enabled: boolean): PluginUnit[] {
       if (!enabledFor(bot)) return [];
       const slack = bot.entry.identity!.slack!;
@@ -508,6 +545,22 @@ export function slackFrontPlugin(options: SlackFrontOptions): SlackFrontPlugin {
       for (const bot of context.bots.values()) {
         if (!enabledFor(bot)) continue;
         const settings = options.settingsOf(bot.entry.id)!;
+        if (!options.memoryFilter && settings.allow?.length) {
+          await context.gap(bot.entry.id, `slack.${bot.entry.id}.allow lists ${settings.allow.length} address(es), but the host does not yet filter Brain memories by who asks (r4 N5); only the owner may talk to the bot until it does.`);
+        }
+        try {
+          const risks = await (options.capabilityRisks ?? runtimeCapabilityRisks)(context, bot);
+          chatCapabilities.set(
+            bot.entry.id,
+            (context.host.extensions.find((extension) => extension.identity === bot.identity)?.capabilities ?? []).filter((name) => {
+              const own = risks.get(name);
+              return own !== undefined && own.length > 0 && own.every((risk) => risk === "low");
+            }),
+          );
+        } catch (error) {
+          chatCapabilities.set(bot.entry.id, []);
+          await context.gap(bot.entry.id, `The Slack chat agent of ${bot.entry.identity?.displayName ?? bot.entry.id} has no capabilities of its own (could not read their risk: ${error instanceof Error ? error.message : String(error)}).`);
+        }
         const front = new BotSlackFront(bot, settings, context, options, ports);
         front.route = routes.get(bot.entry.id);
         try {
