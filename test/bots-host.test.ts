@@ -829,13 +829,17 @@ test("bot host: the nightly job launches the kit's consolidator as the bot's con
     assert.match(JSON.stringify(seen.options[0]!.systemPrompt ?? ""), /memory plan/);
     assert.match(String(seen.prompts[0]), /Consolidate the memory of bot fx/);
 
-    const [listed, recall, state, applied] = seen.calls.map((call) => call.result);
-    assert.equal(listed.success, true, JSON.stringify(seen.calls).slice(0, 1500));
+    const [listedCall, recallCall, stateCall, appliedCall] = seen.calls.map((call) => call.result);
+    const listed = listedCall.result.output;
+    assert.equal(listed.success, true, JSON.stringify(listedCall).slice(0, 800));
     assert.deepEqual(listed.episodes.map((row: any) => row.id), ["ep1", "ep2"]);
     assert.deepEqual(listed.patterns.map((row: any) => row.id), ["pat1"]);
-    assert.ok(JSON.stringify(recall).includes("bot_role") || recall.success === false, `recall is not a consolidator tool: ${JSON.stringify(recall)}`);
-    assert.ok(JSON.stringify(state).includes("bot_role") || state.success === false, `state is not a consolidator tool: ${JSON.stringify(state)}`);
-    assert.equal(applied.success, true, JSON.stringify(applied));
+    for (const [name, call] of [["recall", recallCall], ["state", stateCall]] as const) {
+      assert.notEqual(call.status, "success", `${name} is not a consolidator tool: ${JSON.stringify(call).slice(0, 600)}`);
+      assert.match(JSON.stringify(call), /bot_role/);
+    }
+    const applied = appliedCall.result?.output;
+    assert.equal(applied?.success, true, JSON.stringify(appliedCall).slice(0, 1200));
     assert.equal(applied.applied, true);
     assert.equal(applied.pageWritten, true);
 
