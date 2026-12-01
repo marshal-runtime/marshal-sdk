@@ -128,6 +128,32 @@ export class HostSlackStore {
     this.write(this.file("counters", `${this.day()}.json`), { ...this.counters(), pausedNoticeSent: true });
   }
 
+  /** Deletes event, session and counter files untouched for `maxAgeDays`; the store would otherwise only grow. Returns how many went. */
+  prune(maxAgeDays = 30): number {
+    const cutoff = this.now().getTime() - maxAgeDays * 86_400_000;
+    let removed = 0;
+    for (const dir of ["events", "sessions", "counters"]) {
+      let names: string[];
+      try {
+        names = fs.readdirSync(this.file(dir));
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        const target = this.file(dir, name);
+        try {
+          if (fs.statSync(target).mtimeMs < cutoff) {
+            fs.unlinkSync(target);
+            removed += 1;
+          }
+        } catch {
+          // Gone already, or not ours to remove.
+        }
+      }
+    }
+    return removed;
+  }
+
   /** Records a session start and returns how many started in the last hour (the loop breaker's count, v3 §6). */
   recordStart(): number {
     const cutoff = this.now().getTime() - 3_600_000;

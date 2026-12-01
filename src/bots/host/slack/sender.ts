@@ -47,6 +47,12 @@ export interface SendOptions {
 }
 
 /** Slack's own escaping: `&`, `<` and `>` become entities, so a model can't write a mention, a link or a channel broadcast. */
+/** Cuts already-escaped text to `max` characters without leaving half of an `&amp;`, `&lt;` or `&gt;` at the end. */
+export function sliceEscaped(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return text.slice(0, max).replace(/&(?:a(?:m(?:p)?)?|l(?:t)?|g(?:t)?)?$/, "");
+}
+
 export function escapeForSlack(text: string): string {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }

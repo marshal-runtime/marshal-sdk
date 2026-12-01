@@ -27,7 +27,7 @@ export interface SlackEventPayload {
 
 /** External text going into a model's context: marked as data, with any closing tag inside escaped (same as src/kit/call.ts). */
 function untrusted(tag: string, text: string): string {
-  return `<untrusted source="${tag}">${text.replaceAll("</untrusted", "<\\/untrusted")}</untrusted>`;
+  return `<untrusted source="${tag}">${text.replace(/<\/untrusted/gi, "<\\/untrusted")}</untrusted>`;
 }
 
 function render(input: EnvelopeInput, message: string, thread: string): string {

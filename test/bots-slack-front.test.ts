@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { SlackApi } from "../src/bots/host/slack/api.js";
 import { bootstrapChannel } from "../src/bots/host/slack/channel.js";
 import { DAILY_POST_CAP, DAILY_SESSION_CAP, HOURLY_LOOP_LIMIT, slackFrontPlugin, type BotSlackFront, type SlackFrontPlugin } from "../src/bots/host/slack/front.js";
-import { SlackSender } from "../src/bots/host/slack/sender.js";
+import { SlackSender, sliceEscaped } from "../src/bots/host/slack/sender.js";
 import { HostSlackStore } from "../src/bots/host/slack/store.js";
 import type { SlackCommandPorts } from "../src/bots/host/slack/commands.js";
 import type { DecisionEntry } from "../src/decisions.js";
@@ -180,7 +180,7 @@ test("a sender who is not the owner or on the allow-list gets one refusal line a
   assert.equal(context.emitted.length, 0);
   const posts = slack.of("chat.postMessage");
   assert.equal(posts.length, 2);
-  assert.ok(posts.every((post) => post.body.text === "Databot answers its owner and an allow-list for now."));
+  assert.ok(posts.every((post) => post.body.text === "Fixture answers its owner and an allow-list for now."));
   await deliver(mention("UCOL", "<@UBOT> hi"));
   assert.equal(slack.of("chat.postEphemeral").length, 1, "in a channel the refusal is ephemeral");
 });
@@ -283,7 +283,7 @@ test("/fx pause: owner works, an allow-listed colleague is refused, a stranger i
   assert.deepEqual(pauses, [`pause:${OWNER_EMAIL}`, `resume:${OWNER_EMAIL}`]);
   const texts = slack.calls.filter((call) => call.method === "response_url").map((call) => call.body.text);
   assert.ok(texts.includes("Only the owner can pause fx."));
-  assert.ok(texts.includes("Databot answers its owner and an allow-list for now."));
+  assert.ok(texts.includes("Fixture answers its owner and an allow-list for now."));
 });
 
 test("a slash command for another bot's handle is ignored", async () => {
@@ -465,4 +465,132 @@ test("channel bootstrap: a failed owner invite is not fatal; a stored channel th
   assert.match(context.gaps.join("\n"), /no longer a member/);
   await assert.rejects(plugin.fronts.get("fx")!.channelPost("x"), /no usable Slack channel/);
   void flush;
+});
+
+test("MF1: a token whose auth.test has no bot_id (a user token) keeps the front off, with a gap", async () => {
+  const noBot = await rig({ mutate: (slack) => (slack.handlers["auth.test"] = () => ({ team_id: "T1", user_id: "UPERSON" })) });
+  assert.equal(noBot.plugin.fronts.size, 0);
+  assert.match(noBot.context.gaps.join("\n"), /is not a bot token/);
+  assert.equal(noBot.slack.of("conversations.create").length, 0, "nothing was created");
+  assert.equal(noBot.slack.of("apps.connections.open").length, 0, "no socket");
+});
+
+test("MF1: a manifest with no Slack app id keeps the front off, with a gap", async () => {
+  const dir = tmpDir();
+  const secrets = path.join(dir, "secrets");
+  fs.mkdirSync(secrets);
+  const bot = loadedBot(dir, { identity: { displayName: "Fixture", handle: "fx", slack: { appId: "", agent: "chat" } } as never });
+  const context = fakeContext(dir, bot);
+  const slack = new FakeSlack();
+  const plugin = slackFrontPlugin({ settingsOf: () => ({ botTokenFile: tokenFile(secrets, "b", "xoxb-x"), appTokenFile: tokenFile(secrets, "a", "xapp-1-x"), allow: [], channel: "private" }), ports: () => ports([]), transport: slack.transport, connect: () => new FakeSocket() });
+  await plugin.start!(context);
+  assert.equal(plugin.fronts.size, 0);
+  assert.match(context.gaps.join("\n"), /names no Slack app id/);
+});
+
+test("SF1: a long thread gives the chat agent its newest messages, not its oldest, and not the message being answered", async () => {
+  const asked: Record<string, any>[] = [];
+  const thread = Array.from({ length: 15 }, (_, index) => ({ ts: `${index + 1}.0`, user: "UCOL", text: `m${index + 1}` }));
+  const { context, socket } = await rig({
+    mutate: (slack) =>
+      (slack.handlers["conversations.replies"] = (body) => {
+        asked.push(body);
+        return { messages: thread };
+      }),
+  });
+  socket.push({ type: "events_api", envelope_id: "e", payload: { event_id: "EvLong", event: mention("UOWN", "<@UBOT> and now?", { thread_ts: "1.0", ts: "15.0" }) } });
+  await settle(10);
+  assert.deepEqual([asked[0]!.latest, asked[0]!.inclusive, asked[0]!.limit], ["15.0", true, 200]);
+  const task: string = context.emitted[0]!.payload.task;
+  assert.ok(task.includes("m14"), "the newest earlier message is there");
+  assert.ok(!task.includes("UCOL: m1\n"), "the oldest is not");
+  assert.ok(!task.includes("UCOL: m15"), "the message being answered is its own block, not thread context");
+});
+
+test("SF2: an option title that is a broadcast token is escaped in the edited button message", async () => {
+  const { plugin, front, slack, context } = await rig();
+  const inner = { id: "bot:fx", deliver: async () => ({ delivered: true }), start: () => undefined, stop: () => undefined };
+  const route = plugin.wrapDeskRoute("fx", inner as never);
+  front.route = route as never;
+  await route.start!(async () => ({ accepted: true }));
+  const entry = { id: "q-1", kind: "question", text: "Which?", options: [{ title: "<!channel>" }, { title: "ok" }], status: "open", deliveries: [], createdAt: "", runId: "r", host: "h" } as DecisionEntry;
+  context.decisionEntries.set(entry.id, entry);
+  await front.onInteractive({ type: "block_actions", user: { id: "UOWN" }, channel: { id: "CCHAN" }, message: { ts: "55.5" }, actions: [{ action_id: "desk:q-1:0" }] });
+  assert.equal(slack.of("chat.update").at(-1)!.body.text, `${OWNER_EMAIL} chose &lt;!channel&gt;`);
+});
+
+test("N1: the same event delivered twice at once starts one session", async () => {
+  const { context, socket } = await rig();
+  const event = { event_id: "EvTwice", event: dm("UOWN") };
+  socket.push({ type: "events_api", envelope_id: "e1", payload: event });
+  socket.push({ type: "events_api", envelope_id: "e2", payload: event });
+  await settle(12);
+  assert.equal(context.emitted.length, 1);
+});
+
+test("N2: three replies at once from one session post at most the limit", async () => {
+  const { front, slack, socket } = await rig();
+  socket.push({ type: "events_api", envelope_id: "e", payload: { event_id: "EvR", event: dm("UOWN") } });
+  await settle(10);
+  const before = slack.of("chat.postMessage").length;
+  const results = await Promise.allSettled([1, 2, 3, 4, 5].map((n) => front.reply("sess-1", `answer ${n}`)));
+  assert.equal(results.filter((result) => result.status === "fulfilled").length, 3);
+  assert.equal(slack.of("chat.postMessage").length - before, 3);
+});
+
+test("N3: the host's own status, KPI and incident lines escape what came from data", async () => {
+  const { hostCommandPorts } = await import("../src/bots/host/slack/ports.js");
+  const context = {
+    api: { list: async () => [{ id: "fx", owner: "<!channel>", paused: false, monthToDateUsd: 1, budgetUsd: 5 }], reportCard: async () => ({ data: { accountable: { title: "Cover <@U1>", value: 1, target: 2 }, days: [{ context: { "a&b": 3 } }] } }) },
+    runState: { list: async () => ["ext/incidents/<id>"], get: async () => ({ state: "<!here>" }) },
+  } as never;
+  const ports = hostCommandPorts(context);
+  assert.match(await ports.status("fx"), /owner &lt;!channel&gt;/);
+  assert.match(await ports.kpis("fx"), /Cover &lt;@U1&gt;: 1[^]*a&amp;b: 3/);
+  assert.equal(await ports.incidents("fx"), "&lt;id&gt;: &lt;!here&gt;");
+});
+
+test("N4: the refusal names the bot, not Databot; N5: a cut never leaves half an entity", async () => {
+  assert.equal(sliceEscaped("aaaa&amp;bbb", 7), "aaaa");
+  assert.equal(sliceEscaped("aaaa&amp;bbb", 9), "aaaa&amp;");
+  assert.equal(sliceEscaped("aaaa&lt;", 5), "aaaa");
+  assert.equal(sliceEscaped("short", 100), "short");
+  const { slack, socket } = await rig();
+  socket.push({ type: "events_api", envelope_id: "e", payload: { event_id: "EvX", event: dm("UCOL") } });
+  await settle(10);
+  assert.equal(slack.of("chat.postMessage").at(-1)!.body.text, "Fixture answers its owner and an allow-list for now.");
+});
+
+test("N6: files older than 30 days leave the host store at start; fresh ones stay", async () => {
+  const dir = tmpDir();
+  const store = new HostSlackStore(path.join(dir, "state"), "fx", () => new Date("2026-12-01T10:00:00.000Z"));
+  store.putEvent("old", { kind: "dm", channel: "D", user: "U", email: "e", isOwner: true, at: "x" });
+  store.putEvent("new", { kind: "dm", channel: "D", user: "U", email: "e", isOwner: true, at: "x" });
+  const old = new Date("2026-10-01T00:00:00.000Z");
+  fs.utimesSync(path.join(store.root, "events", "old.json"), old, old);
+  const fresh = new Date("2026-11-30T00:00:00.000Z");
+  fs.utimesSync(path.join(store.root, "events", "new.json"), fresh, fresh);
+  assert.equal(store.prune(30), 1);
+  assert.equal(store.hasEvent("old"), false);
+  assert.equal(store.hasEvent("new"), true);
+});
+
+test("SF4: the risk of an own capability is read from the whole catalog, exact by name; one the runtime can't show raises one gap", async () => {
+  const dir = tmpDir();
+  const secrets = path.join(dir, "secrets");
+  fs.mkdirSync(secrets);
+  const context = fakeContext(dir, loadedBot(dir));
+  const searched: string[] = [];
+  (context.host as any).search = async (query: string) => {
+    searched.push(query);
+    return { matches: [{ capability: { name: "fx.read", permissions: [{ risk: "low" }] } }, { capability: { name: "fx.write", permissions: [{ risk: "medium" }] } }] };
+  };
+  (context.host as any).extensions = [{ identity: "@fixture/bots", capabilities: ["fx.read", "fx.write", "fx.hidden"] }];
+  const slack = new FakeSlack();
+  const plugin = slackFrontPlugin({ settingsOf: () => ({ botTokenFile: tokenFile(secrets, "b", "xoxb-x"), appTokenFile: tokenFile(secrets, "a", "xapp-1-x"), allow: [], channel: "private" }), ports: () => ports([]), transport: slack.transport, connect: () => new FakeSocket(), sleep: yielding });
+  await plugin.start!(context);
+  assert.deepEqual(plugin.roleCapabilities!(loadedBot(dir), "chat"), ["fx.read"]);
+  assert.equal(searched[0], "", "one read of the catalog first");
+  assert.equal(context.gaps.filter((gap) => gap.includes("fx.hidden")).length, 1);
+  assert.deepEqual(plugin.roleCapabilities!({ ...loadedBot(dir), version: "0.2.0" }, "chat"), [], "a list read for another version is not trusted");
 });
