@@ -499,7 +499,7 @@ export async function runtimeCapabilityRisks(context: BotHostContext, names: rea
 }
 
 const CHAT_LINE = "You answer one Slack message. Reply only with marshal.bots.slack.reply (at most 3 replies); you keep no memory and post nowhere else.";
-const WORK_LINE = "Your one outward act is posting incident lines to your own channel with marshal.bots.channel.post; you never open a PR or write to production.";
+const WORK_LINE = "In Slack you post incident lines to your own channel with marshal.bots.channel.post, and nothing else.";
 
 const TEXT_INPUT = {
   type: "object",

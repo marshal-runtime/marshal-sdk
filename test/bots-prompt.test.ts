@@ -46,7 +46,7 @@ function workLayer(facts: { displayName: string; owner: string; monthToDateUsd: 
   const bot = loadedBot(dir);
   const lines = [...botKitPlugin({ root: "/kit" }).promptLines!(bot, "work"), ...slack.promptLines!(bot, "work")];
   const dropped: string[] = [];
-  const layer = botPromptLayer({ ...facts, role: "work", lines, onDropped: (line) => dropped.push(line) });
+  const layer = botPromptLayer({ ...facts, role: "work", speaks: true, lines, onDropped: (line) => dropped.push(line) });
   return { lines, dropped, text: (layer.sections![0] as { text: string }).text };
 }
 

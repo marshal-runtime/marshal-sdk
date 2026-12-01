@@ -219,6 +219,10 @@ test("a Slack turn: chat reads with low-risk capabilities only, replies once, an
   const workPrompt = JSON.stringify(work.seen.options[0]!.systemPrompt ?? "");
   assert.match(workPrompt, /marshal\.bots\.channel\.post/);
   assert.match(workPrompt, /memory slice/);
+  // v3 §2.5 through the host: a Slack bot's work session names its Slack tools instead of "no messages".
+  assert.match(workPrompt, /You speak only through marshal\.bots\.slack\.reply or channel\.post/);
+  assert.doesNotMatch(workPrompt, /no messages/);
+  assert.doesNotMatch(prompt, /You speak only through/);
   await second.dispose();
   await botHost.dispose();
 });
