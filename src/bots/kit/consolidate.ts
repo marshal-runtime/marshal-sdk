@@ -4,7 +4,7 @@ import { botMemoryStore, botPageScope, botSliceScope, botTierScope, type BotMemo
 import { checkPlaybook, DEFAULT_MAX_ROWS, MAX_AGE_MS, playbookKey, ROW_CHARS, serializePlaybook, sourceHashOf, type PlaybookPage } from "../core/playbook/index.js";
 import type { BotHostContext } from "../host/plugins.js";
 import type { ConsolidationReceipt, ConsolidationRow, LedgerRow } from "../types.js";
-import { checkPlan, consumption, pageOf, PlanSchema, schemaProblems, unionLinks, type ListedRow, type Plan } from "./plan.js";
+import { checkPlan, consumption, pageOf, PlanSchema, schemaProblems, unionLinks, type ListedRow, type Op, type Plan } from "./plan.js";
 import { proposeTeam } from "./promotion.js";
 
 /** The run-state key of the host's own consolidation notes (`kit/` is reserved: no bot session reads or writes it). */
@@ -303,7 +303,7 @@ export async function applyForConsolidator(
   const retired = new Set<string>();
   const createdRows: { id: string; updatedAt?: string }[] = [];
   const recurrences = new Map<string, number>();
-  const { sources } = consumption(plan);
+  const { sources, byId } = consumption(plan);
 
   const retire = async (id: string, reason: string): Promise<boolean> => {
     const done = await store.route.delete({ id, scopes: [slice], reason });
@@ -311,7 +311,10 @@ export async function applyForConsolidator(
     return done;
   };
 
-  for (const [index, op] of plan.ops.entries()) {
+  // A retire whose newer row another op turns into a pattern runs after that op, so it can name the pattern.
+  const waits = (op: Op) => op.op === "retire" && byId.has(op.newerId);
+  const order = [...plan.ops.entries()].sort(([, left], [, right]) => Number(waits(left)) - Number(waits(right)));
+  for (const [index, op] of order) {
     try {
       if (op.op === "merge" || op.op === "promote") {
         const taken = op.ids.map((id) => record.rows.get(id)!);
@@ -355,7 +358,15 @@ export async function applyForConsolidator(
         const gone = await retire(op.id, `re-homed into ${answer.id} by the nightly consolidation`);
         receipts.push({ op: index, kind: "rehome", ok: true, ids: [op.id], created: answer.id, before: versions(record.rows, [op.id]), after: { [answer.id]: answer.version ?? null }, ...(gone ? {} : { notRetired: [op.id] }) });
       } else if (op.op === "retire") {
-        await retire(op.id, `replaced by the newer row ${op.newerId} (nightly consolidation)`);
+        const via = byId.get(op.newerId);
+        let reason = `replaced by the newer row ${op.newerId} (nightly consolidation)`;
+        if (via !== undefined) {
+          const pattern = made.get(via);
+          // The op that carries the newer row failed, so the pattern this retire points at was never written: the row stays.
+          if (!pattern) throw coded(`the newer row ${op.newerId} was not carried into a pattern (op ${via} failed)`, "newer_failed");
+          reason = `replaced by the newer row ${op.newerId}, now in ${pattern} (nightly consolidation)`;
+        }
+        await retire(op.id, reason);
         receipts.push({ op: index, kind: "retire", ok: retired.has(op.id), ids: [op.id], before: versions(record.rows, [op.id]) });
       }
     } catch (error) {

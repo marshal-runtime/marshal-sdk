@@ -373,11 +373,17 @@ test("a plan that names an id the run did not list is refused", () => {
   problem(plan([{ op: "proposeTeam", patternId: "ghost", fact: "f", why: "w" }]), /ghost is not among/);
 });
 
-test("a retire needs a live row that is newer, and not one the plan itself changes", () => {
+test("a retire needs a listed row that is newer, and not one the plan itself retires", () => {
   assert.deepEqual(check(plan([{ op: "retire", id: "e1", newerId: "e2" }])), []);
   problem(plan([{ op: "retire", id: "e2", newerId: "e1" }]), /e1 is not newer than e2/);
   problem(plan([{ op: "retire", id: "e1", newerId: "e1" }]), /not newer than itself/);
-  problem(plan([{ op: "retire", id: "e1", newerId: "e2" }, { op: "merge", ids: ["e2", "e3"], fact: "f" }]), /newer row e2 is itself changed/);
+  problem(plan([{ op: "retire", id: "e1", newerId: "e2" }, { op: "retire", id: "e2", newerId: "e3" }]), /newer row e2 is itself retired by op 1; name the row that replaces it instead/);
+});
+
+test("a retire may name a newer row the same plan merges: the E17 night's plan passes", () => {
+  assert.deepEqual(check(plan([{ op: "retire", id: "e1", newerId: "e2" }, { op: "merge", ids: ["e2", "e3"], fact: "f" }])), []);
+  assert.deepEqual(check(plan([{ op: "merge", ids: ["e2", "e3"], fact: "f" }, { op: "retire", id: "e1", newerId: "e3" }])), []);
+  problem(plan([{ op: "retire", id: "e1", newerId: "e2" }, { op: "merge", ids: ["e1", "e2"], fact: "f" }]), /e1 is also used by op 0/);
 });
 
 test("a promote needs two episodes whose texts name two distinct run or incident ids", () => {
@@ -601,6 +607,63 @@ test("a retire deletes with a reason (never purge) naming the newer row", async 
   assert.equal(out.receipts[0].ok, true);
   assert.deepEqual(r.deletes, [{ id: older.id, reason: `replaced by the newer row ${newer.id} (nightly consolidation)` }]);
   assert.equal(r.calls.filter((each) => each.capability === "memory.delete").every((each) => each.input.purge === undefined), true);
+});
+
+test("a retire against a row the plan merges runs after the merge and names the new pattern; if the merge fails the row stays", async () => {
+  const r = rig();
+  const older = r.seed(EPISODE, "the loader times out");
+  const a = r.seed(EPISODE, "the loader is fine; the source was late");
+  const b = r.seed(EPISODE, "the source was late again");
+  await r.list();
+  const out = await r.apply(plan([{ op: "retire", id: older.id, newerId: a.id }, { op: "merge", ids: [a.id, b.id], fact: "A late source looks like a loader timeout" }]));
+  assert.equal(out.applied, true);
+  const merge = out.receipts.find((receipt: { kind: string }) => receipt.kind === "merge");
+  const retire = out.receipts.find((receipt: { kind: string }) => receipt.kind === "retire");
+  assert.equal(retire.ok, true);
+  assert.deepEqual(r.deletes.map((each) => each.id), [b.id, older.id], "the merge's source first, the retire after it");
+  assert.equal(r.deletes[1]!.reason, `replaced by the newer row ${a.id}, now in ${merge.created} (nightly consolidation)`);
+
+  const failing = rig({ rejectCreate: true });
+  const old2 = failing.seed(EPISODE, "older");
+  const c = failing.seed(EPISODE, "newer c");
+  const d = failing.seed(EPISODE, "newer d");
+  await failing.list();
+  const out2 = await failing.apply(plan([{ op: "retire", id: old2.id, newerId: c.id }, { op: "merge", ids: [c.id, d.id], fact: "f" }]));
+  const retire2 = out2.receipts.find((receipt: { kind: string }) => receipt.kind === "retire");
+  assert.equal(retire2.ok, false);
+  assert.equal(retire2.code, "newer_failed");
+  assert.equal(failing.deletes.length, 0);
+});
+
+test("a retire waiting on a promote runs after it and after a plain retire, which keeps its place", async () => {
+  const r = rig();
+  const older = r.seed(EPISODE, "the hourly test fails on a cold cache");
+  const stale = r.seed(EPISODE, "an old note");
+  const fresh = r.seed(EPISODE, "a fresh note");
+  const a = r.seed(EPISODE, "run scheduled__2026-11-01T00:00:00+00:00 the cache was cold");
+  const b = r.seed(EPISODE, "incident INC-7 the cache was cold again");
+  await r.list();
+  const out = await r.apply(plan([
+    { op: "retire", id: older.id, newerId: a.id },
+    { op: "retire", id: stale.id, newerId: fresh.id },
+    { op: "promote", ids: [a.id, b.id], fact: "A cold cache fails the hourly test" },
+  ]));
+  assert.equal(out.applied, true);
+  const promote = out.receipts.find((receipt: { kind: string }) => receipt.kind === "promote");
+  assert.deepEqual(r.deletes.map((each) => each.id), [stale.id, b.id, older.id]);
+  assert.equal(r.deletes[2]!.reason, `replaced by the newer row ${a.id}, now in ${promote.created} (nightly consolidation)`);
+});
+
+test("a retire may name a newer legacy row the plan re-homes", async () => {
+  const r = rig();
+  const older = r.seed(EPISODE, "older");
+  const legacy = r.seed(SLICE, "a newer note saved before tiers", { links: [] });
+  await r.list();
+  const out = await r.apply(plan([{ op: "retire", id: older.id, newerId: legacy.id }, { op: "rehome", id: legacy.id }], [rule("The note holds", [legacy.id])]));
+  const rehome = out.receipts.find((receipt: { kind: string }) => receipt.kind === "rehome");
+  assert.equal(out.receipts.find((receipt: { kind: string }) => receipt.kind === "retire").ok, true);
+  assert.deepEqual(r.deletes.map((each) => each.id), [legacy.id, older.id]);
+  assert.match(r.deletes[1]!.reason!, new RegExp(`now in ${rehome.created}`));
 });
 
 test("apply writes nothing while the Brain's signed-in person is not the owner, and says so on the desk", async () => {

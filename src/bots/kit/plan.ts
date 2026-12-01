@@ -107,11 +107,12 @@ export function runIdsIn(text: string): Set<string> {
   return found;
 }
 
-/** What each op takes out of the live set. */
-export function consumption(plan: Plan): { consumed: Set<string>; byId: Map<string, number>; sources: Map<number, string[]> } {
+/** What each op takes out of the live set. `byId` maps a row to the op that turns it into a new pattern; `retiredBy` to a plain retire. */
+export function consumption(plan: Plan): { consumed: Set<string>; byId: Map<string, number>; sources: Map<number, string[]>; retiredBy: Map<string, number> } {
   const consumed = new Set<string>();
   const byId = new Map<string, number>();
   const sources = new Map<number, string[]>();
+  const retiredBy = new Map<string, number>();
   plan.ops.forEach((op, index) => {
     if (op.op === "merge" || op.op === "promote") {
       sources.set(index, op.ids);
@@ -123,9 +124,12 @@ export function consumption(plan: Plan): { consumed: Set<string>; byId: Map<stri
       sources.set(index, [op.id]);
       consumed.add(op.id);
       byId.set(op.id, index);
-    } else if (op.op === "retire") consumed.add(op.id);
+    } else if (op.op === "retire") {
+      consumed.add(op.id);
+      retiredBy.set(op.id, index);
+    }
   });
-  return { consumed, byId, sources };
+  return { consumed, byId, sources, retiredBy };
 }
 
 /** The placeholder a rule may cite for a pattern the plan itself creates. Padded to the width of a real id so the size check sees about the real size. */
@@ -157,7 +161,7 @@ export function checkPlan(plan: Plan, context: PlanContext): string[] {
   const { rows } = context;
   const live = (id: string) => rows.get(id);
   if (plan.ops.length > MAX_OPS) problems.push(`ops: ${plan.ops.length} changes, at most ${MAX_OPS} changes a night`);
-  const { consumed, sources } = consumption(plan);
+  const { consumed, sources, retiredBy } = consumption(plan);
   const used = new Map<string, number>();
   const use = (id: string, index: number) => {
     const before = used.get(id);
@@ -195,7 +199,9 @@ export function checkPlan(plan: Plan, context: PlanContext): string[] {
         const newer = known(op.newerId);
         if (op.id === op.newerId) problems.push(`${at}: a row is not newer than itself`);
         else if (row && newer) {
-          if (consumed.has(op.newerId)) problems.push(`${at}: the newer row ${op.newerId} is itself changed by this plan`);
+          // A newer row this plan merges, promotes or re-homes lives on in the pattern that op creates; the retire then points there.
+          const chained = retiredBy.get(op.newerId);
+          if (chained !== undefined) problems.push(`${at}: the newer row ${op.newerId} is itself retired by op ${chained}; name the row that replaces it instead`);
           if (!(Date.parse(newer.createdAt) > Date.parse(row.createdAt))) problems.push(`${at}: ${op.newerId} is not newer than ${op.id}`);
         }
         break;
