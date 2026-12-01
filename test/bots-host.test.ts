@@ -308,7 +308,7 @@ test("bot host: reconcile is idempotent across a restart, and a pause survives i
   const result = await second.reconcile();
   assert.equal(result.created.length, 0);
   assert.equal(result.deleted.length, 0);
-  await assert.rejects(second.api.runNow("fx", "r1"), /paused/);
+  await assert.rejects(second.api.runNow("fx", { routine: "r1" }), /paused/);
   await second.api.resume("fx", "test");
   assert.ok(second.host.automations.list().filter((automation) => automation.labels?.bot === "fx").every((automation) => automation.enabled));
   const list = await second.api.list();
@@ -327,7 +327,7 @@ test("bot host: a run carries bot labels, the bot prompt and token env, is broke
     { target: "marshal.bots.state.put", input: { key: "x/../../../host/escape", value: 1 } },
   ]);
   const botHost = await start(config, query);
-  const [sessionId] = (await botHost.api.runNow("fx", "r1")).sessionIds;
+  const [sessionId] = (await botHost.api.runNow("fx", { routine: "r1" })).sessionIds;
   const session = await idle(botHost, sessionId!);
   await settle();
   assert.equal(session.labels.bot, "fx");
@@ -364,7 +364,7 @@ test("bot host: a run carries bot labels, the bot prompt and token env, is broke
   assert.equal(notices.length, 1, `one budget notice, got ${notices.length}`);
   assert.equal(rows.filter((row) => row.kind === "budget").length + (await botHost.ledger.query({ kinds: ["budget"] })).length > 0, true);
   // Never held: the next run still launches.
-  const [next] = (await botHost.api.runNow("fx", "r1")).sessionIds;
+  const [next] = (await botHost.api.runNow("fx", { routine: "r1" })).sessionIds;
   await idle(botHost, next!);
   await botHost.dispose();
 });
@@ -373,10 +373,10 @@ test("bot host: a missing token fails the run and raises one gap on the bot's de
   const { config, root, tokenFile } = setup();
   const botHost = await start(config, backend().query);
   fs.writeFileSync(tokenFile, "");
-  const [first] = (await botHost.api.runNow("fx", "r1")).sessionIds;
+  const [first] = (await botHost.api.runNow("fx", { routine: "r1" })).sessionIds;
   const failed = await idle(botHost, first!);
   assert.equal(failed.state, "failed");
-  const [second] = (await botHost.api.runNow("fx", "r1")).sessionIds;
+  const [second] = (await botHost.api.runNow("fx", { routine: "r1" })).sessionIds;
   await idle(botHost, second!);
   await settle();
   const outbox = path.join(root, "out", "fx", "desk", "outbox");
@@ -388,8 +388,7 @@ test("bot host: a missing token fails the run and raises one gap on the bot's de
 test("bot host: the KPI job writes a kpi row; self reports it", async () => {
   const { config } = setup();
   const botHost = await start(config, backend().query);
-  const job = botHost.host.automations.list().find((automation) => automation.labels?.botSource === "kpi:k1")!;
-  await botHost.host.automations.runNow(job.id);
+  await botHost.api.runNow("fx", { job: "kpi:k1" });
   await settle();
   const kpis = (await botHost.ledger.query({ kinds: ["kpi"] })) as KpiRow[];
   assert.equal(kpis.length, 1);

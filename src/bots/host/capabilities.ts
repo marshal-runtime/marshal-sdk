@@ -31,8 +31,11 @@ export interface BotsApi {
   reportCard(bot: string, days: number): Promise<{ markdown: string; data: unknown }>;
   pause(bot: string, by: string): Promise<{ bot: string; paused: boolean }>;
   resume(bot: string, by: string): Promise<{ bot: string; paused: boolean }>;
-  /** Runs one of the bot's routines now; refused while the bot is paused (Fable r2 M8). */
-  runNow(bot: string, routine: string): Promise<{ sessionIds: string[] }>;
+  /**
+   * Runs one of the bot's routines, or one of its host jobs (`kpi:<id>`, `reportCard`, `budgetDaily`), now; refused
+   * while the bot is paused (Fable r2 M8).
+   */
+  runNow(bot: string, target: { routine: string } | { job: string }): Promise<{ sessionIds: string[] }>;
   state: {
     get(bot: string, key: string): Promise<unknown>;
     put(bot: string, key: string, value: unknown): Promise<void>;
@@ -105,10 +108,11 @@ const OPERATIONS: Record<string, { title: string; description: string; caller: C
   },
   "marshal.bots.runNow": {
     title: "Run a bot routine now",
-    description: "Starts one of the bot's routines now (its first trigger's automation). Refused while the bot is paused. Host and owner only.",
+    description:
+      "Starts one of the bot's routines now (its first trigger's automation), or one of its host jobs (job: kpi:<id>, reportCard or budgetDaily). Give exactly one of routine and job. Refused while the bot is paused. Host and owner only.",
     caller: "owner",
     risk: "medium",
-    input: input({ bot: BOT, routine: { type: "string", minLength: 1, maxLength: 64 } }, ["bot", "routine"]),
+    input: input({ bot: BOT, routine: { type: "string", minLength: 1, maxLength: 64 }, job: { type: "string", minLength: 1, maxLength: 96 } }, ["bot"]),
     output: result({ sessionIds: { type: "array", items: { type: "string" } } }),
   },
   "marshal.bots.self": {
@@ -213,7 +217,8 @@ async function owner(api: BotsApi, name: string, given: Json, by: string): Promi
     case "marshal.bots.resume":
       return await api.resume(bot, by);
     case "marshal.bots.runNow":
-      return await api.runNow(bot, String(given.routine ?? ""));
+      if ((typeof given.routine === "string") === (typeof given.job === "string")) throw new Error("Give exactly one of routine and job.");
+      return await api.runNow(bot, typeof given.job === "string" ? { job: given.job } : { routine: String(given.routine) });
     default:
       throw new Error(`Unknown capability ${name}.`);
   }
