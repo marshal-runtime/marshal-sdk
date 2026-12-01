@@ -37,21 +37,23 @@ const sha = (...parts: string[]) => createHash("sha256").update(parts.join("\u00
 const json = (value: unknown): Record<string, unknown> => ({ type: "object", ...(value as object) });
 
 const LIST_OUTPUT = json({
+  additionalProperties: false,
   required: ["success"],
   properties: {
     success: { type: "boolean" },
     error: { type: "string" },
-    patterns: { type: "array" },
-    legacy: { type: "array" },
-    episodes: { type: "array" },
+    patterns: { type: "array", items: { type: "object" } },
+    legacy: { type: "array", items: { type: "object" } },
+    episodes: { type: "array", items: { type: "object" } },
     deferred: { type: "number" },
     sourceHash: { type: "string" },
     previousPage: {},
   },
 });
 const APPLY_OUTPUT = json({
+  additionalProperties: false,
   required: ["success"],
-  properties: { success: { type: "boolean" }, error: { type: "string" }, applied: { type: "boolean" }, retry: { type: "boolean" }, diagnostics: { type: "array", items: { type: "string" } }, receipts: { type: "array" }, pageWritten: { type: "boolean" }, pageNote: { type: "string" } },
+  properties: { success: { type: "boolean" }, error: { type: "string" }, applied: { type: "boolean" }, retry: { type: "boolean" }, diagnostics: { type: "array", items: { type: "string" } }, receipts: { type: "array", items: { type: "object" } }, pageWritten: { type: "boolean" }, pageNote: { type: "string" } },
 });
 const ID = { type: "string", minLength: 1, maxLength: 200 };
 const PLAN_INPUT = json({
