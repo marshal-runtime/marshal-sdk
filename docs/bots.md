@@ -117,7 +117,7 @@ On the bot host (directly, or over the link), the owner has:
 | `marshal.bots.history {bot, limit?}` | Recent ledger rows of one bot. |
 | `marshal.bots.reportCard {bot, days?}` | The report card (markdown and data). |
 | `marshal.bots.pause {bot, reason?}` / `marshal.bots.resume {bot, reason?}` | Turns all the bot's automations off or on and records a control row. A pause survives a restart. |
-| `marshal.bots.runNow {bot, routine}` | Runs one routine now. Refused while the bot is paused. |
+| `marshal.bots.runNow {bot, routine}` or `{bot, job}` | Runs one routine, or one host job (`kpi:<id>`, `reportCard`, `budgetDaily`), now. Refused while the bot is paused. |
 
 Bot sessions cannot call any of these.
 
