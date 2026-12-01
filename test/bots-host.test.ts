@@ -442,7 +442,7 @@ test("bot host: the KPI job writes a kpi row; self reports it", async () => {
   await botHost.dispose();
 });
 
-const SCHEMA = { type: "object" };
+const SCHEMA = { type: "object", additionalProperties: false, properties: { success: { type: "boolean" }, error: { type: "string" }, bot: { type: ["string", "null"] } } };
 
 function fxPlugin(events: Record<string, number>, extra: Partial<BotHostPlugin> = {}): BotHostPlugin {
   return {
