@@ -173,6 +173,11 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     if (found) linkCache.add(node);
     return found;
   };
+  /** The Brain stores a link's id as given and checks nothing, so a search hit's `cloud:`/`[route]` form would make a dangling edge: links are stored by the id the check resolved. */
+  const storedLinks = (links: readonly BrainMemoryLink[] | undefined) =>
+    links
+      ?.map((link) => (typeof link.nodeId === "string" ? { ...link, nodeId: normalizeNodeId(link.nodeId) } : link))
+      .filter((link) => link.nodeId !== "");
   const requireLink = async (links: readonly BrainMemoryLink[] | undefined) => {
     for (const link of links ?? []) if (typeof link.nodeId === "string" && link.nodeId && (await resolves(link.nodeId))) return;
     throw refuse(BOT_LINK_REFUSAL);
@@ -224,6 +229,7 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
       return writeRefused(() =>
         inner.create({
           ...input,
+          ...(input.links ? { links: storedLinks(input.links) } : {}),
           scope: tierScopes[tier],
           category: BOT_MEMORY_TIERS[tier],
           alwaysOn: false,
@@ -239,11 +245,12 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
       const record = (await fenced(input.id))!;
       if (input.links !== undefined && tierOf(record.scope) !== "page") await requireLink(input.links);
       const { category: _category, ...rest } = input;
-      return writeRefused(() => inner.update({ ...rest, id: record.id, scopes: [slice] }));
+      return writeRefused(() => inner.update({ ...rest, ...(rest.links ? { links: storedLinks(rest.links) } : {}), id: record.id, scopes: [slice] }));
     },
     link: async (input) => {
       const record = (await fenced(input.id))!;
-      return inner.link({ ...input, id: record.id, scopes: [slice] });
+      for (const link of storedLinks(input.links) ?? []) if (typeof link.nodeId === "string" && !(await resolves(link.nodeId))) throw refuse(BOT_LINK_REFUSAL);
+      return inner.link({ ...input, links: storedLinks(input.links) ?? input.links, id: record.id, scopes: [slice] });
     },
     delete: async (input) => {
       const record = await fenced(input.id, { missingOk: true });
