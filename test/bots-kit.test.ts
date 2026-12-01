@@ -774,7 +774,7 @@ test("proposeTeam asks the owner on the bot's desk route, recording the pattern 
   assert.equal(r.entries.size, 1, "the same version is not asked twice");
 });
 
-test("Promote writes the team memory with the pattern's links plus an about link, the pattern id in the text, as a team fact", async () => {
+test("Promote writes the team memory with the pattern's own links (no link to the private pattern), the pattern id in the text, as a team fact", async () => {
   const r = rig();
   r.seed(PATTERN, "load fails on Mondays", { links: [{ nodeId: "zyg:airflow_dag:daily" }, { path: "dags/daily.py" }] });
   const { p1 } = await proposal(r);
@@ -789,7 +789,7 @@ test("Promote writes the team memory with the pattern's links plus an about link
   assert.equal(team.alwaysOn, false);
   assert.equal(team.statedBy, "agent");
   assert.equal(team.actingAs, undefined, "the owner's credential, not the bot's");
-  assert.deepEqual(team.links, [{ nodeId: "zyg:airflow_dag:daily" }, { path: "dags/daily.py" }, { nodeId: p1.id, rel: "about" }]);
+  assert.deepEqual(team.links, [{ nodeId: "zyg:airflow_dag:daily" }, { path: "dags/daily.py" }], "every link is a node the Brain's traverse can start from");
   assert.ok(String(team.content).includes(p1.id) && String(team.content).includes("Monday loads fail"));
   assert.deepEqual(await r.context.runState.list("databot", "kit/promotion/"), [], "the pending record is gone");
   const again = await r.plugin.settlePromotion(r.entries.get(question.id)!);

@@ -189,7 +189,9 @@ async function settleHeld(context: BotHostContext, store: (bot: string) => BotMe
     return { settled: true, promoted: false, reason: "changed", ...(reasked ? { reasked } : {}) };
   };
   if (promotionToken(pattern) !== pending.token) return reask();
-  const links: BrainMemoryLink[] = [...pattern.links, { nodeId: pending.patternId, rel: "about" }];
+  // The pattern's own links only: the Brain's traverse starts from a memory's links, and a link to the private pattern is no
+  // node it can start from, so the team row could not be opened (E19, finding 16). The pattern's id stays in the text.
+  const links: BrainMemoryLink[] = [...pattern.links];
   try {
     const team = await own.promote({ patternId: pending.patternId, expect: pending.token, content: `${pending.fact}\n\n(From the bot ${bot}, pattern ${pending.patternId}.)`.slice(0, 7_900), links });
     // Written over the bot's route, not the host's memory tools: the team scope's cached rows are read again on the next turn.
