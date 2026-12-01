@@ -7,6 +7,7 @@ import { test } from "node:test";
 import type { QueryFn } from "../src/agent-port.js";
 import type { SessionRecord } from "../src/session-store.js";
 import { createBotHost, type BotHost } from "../src/bots/host/bot-host.js";
+import { acquireHostLock } from "../src/bots/host/host-lock.js";
 import { claudeLaunchOptions, ClaudeTokenError } from "../src/bots/host/claude-launch.js";
 import { parseBotsConfig, type BotsConfig } from "../src/bots/host/config.js";
 import { createBotsProvider, stateKeyProblem } from "../src/bots/host/capabilities.js";
@@ -299,6 +300,7 @@ test("bot host: reconcile is idempotent across a restart, and a pause survives i
   assert.equal(ids.length, 4);
   await first.api.pause("fx", "test");
   assert.ok(first.host.automations.list().filter((automation) => automation.labels?.bot === "fx").every((automation) => !automation.enabled));
+  await assert.rejects(start(config, backend().query), /Another bot host/, "a second host on the same state root is refused");
   await first.dispose();
 
   const second = await start(config, backend().query);
@@ -403,5 +405,35 @@ test("bot host: the KPI job writes a kpi row; self reports it", async () => {
   assert.equal(kpis[0]!.sampleSize, 3);
   const self = await botHost.api.self("fx");
   assert.deepEqual((self.accountableKpi as { value: number }).value, 0.5);
+  await botHost.dispose();
+});
+
+test("host lock: a lock left by a dead host is taken over, and release removes only its own lock", () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "marshal-sdk-bots-lock-")));
+  const file = path.join(root, "bot-host", "host.lock");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ pid: 2 ** 22 + 12345 }));
+  const release = acquireHostLock(root);
+  assert.equal((JSON.parse(fs.readFileSync(file, "utf8")) as { pid: number }).pid, process.pid);
+  assert.throws(() => acquireHostLock(root), /Another bot host/);
+  release();
+  assert.equal(fs.existsSync(file), false);
+  // An empty or unreadable lock file is no host's lock.
+  fs.writeFileSync(file, "");
+  const again = acquireHostLock(root);
+  again();
+  fs.writeFileSync(file, "{not json");
+  acquireHostLock(root)();
+  // A lock naming this pid but not held by this process was left by an earlier process with the same pid.
+  fs.writeFileSync(file, JSON.stringify({ pid: process.pid }));
+  acquireHostLock(root)();
+  assert.equal(fs.readdirSync(path.dirname(file)).length, 0, "no temp or stale files are left behind");
+});
+
+test("host lock: a start that fails releases the lock", async () => {
+  const { config } = setup();
+  await assert.rejects(createBotHost({ config: { ...config, packages: [path.join(config.stateRoot, "missing-package")] }, query: backend().query, kit: false, startScheduler: false, env: {} }));
+  assert.equal(fs.existsSync(path.join(config.stateRoot, "bot-host", "host.lock")), false);
+  const botHost = await start(config, backend().query);
   await botHost.dispose();
 });

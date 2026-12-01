@@ -4,6 +4,7 @@ export { BotsConfigSchema, parseBotsConfig, readBotsConfig, type BotsConfig } fr
 export { createBotsProvider, type BotsApi } from "./capabilities.js";
 export { claudeLaunchOptions, ClaudeTokenError, readClaudeToken, TOKEN_MARGIN_MINUTES } from "./claude-launch.js";
 export { API_KEY_VARIABLES, botBroker, botCanUseTool, botPreToolUseHook, decideBotCall, prepareBotEnvironment, underRoots, type BotSessionInfo } from "./guards.js";
+export { acquireHostLock } from "./host-lock.js";
 export { botPromptLayer, BOT_LAYER_MAX_CHARS } from "./prompt-layer.js";
 export { BOT_JOBS, botLabels, declaredUnits, reconcileBots, setBotEnabled, type LoadedBot, type ReconcileResult } from "./reconcile.js";
 export { botsCommand } from "./cli.js";
