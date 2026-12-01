@@ -171,9 +171,9 @@ export interface LedgerQuery {
   /** Rows whose `labels[key] === value`, or (for kpi, budget and control rows) whose `bot === value` when key is `bot`. */
   label?: { key: string; value: string };
   automationId?: string;
-  /** ISO time, inclusive. Also picks the month files read. */
+  /** ISO time, inclusive. Also picks the month files read; without it, every month file is read. */
   since?: string;
-  /** ISO time, exclusive. */
+  /** ISO time, exclusive. Without it, every month file from `since` on is read. */
   until?: string;
   limit?: number;
   /**
