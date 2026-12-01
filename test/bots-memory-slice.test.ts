@@ -308,7 +308,7 @@ test("an update may not make a memory always-on, a preference or a decision", as
 // Reads
 
 test("reads keep team rows and only the bot's own owner-private rows: staff, access-less, foreign-slice and page rows are dropped", async () => {
-  const { store } = rig({ records: [...mixed(), row("noaccess", EPISODE, undefined), row("pat2", PATTERN)] });
+  const { store } = rig({ records: [...mixed(), { ...row("noaccess", EPISODE), access: undefined }, row("pat2", PATTERN)] });
   const handle = store("work");
   const ids = (records: BrainMemory[]) => records.map((record) => record.id).sort();
   const expected = ["episode", "pat2", "pattern", "private", "team"];
