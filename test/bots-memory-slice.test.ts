@@ -208,8 +208,15 @@ test("links are stored by the id the check resolved, so a search hit's cloud: fo
   assert.deepEqual(writes().at(-1)!.input.links, [{ nodeId: "zyg:airflow_dag:daily" }, { path: "dags/daily.py" }]);
   await route.update({ id: created.id, scopes: [], content: "better", links: [{ nodeId: "[brain]cloud:zyg:airflow_dag:daily" }] });
   assert.deepEqual(writes().at(-1)!.input.links, [{ nodeId: "zyg:airflow_dag:daily" }]);
-  await route.link({ id: created.id, scopes: [], links: [{ nodeId: "cloud:zyg:table:x" }] });
-  assert.deepEqual(writes().at(-1)!.input.links, [{ nodeId: "zyg:table:x" }]);
+  await route.link({ id: created.id, scopes: [], links: [{ nodeId: "cloud:zyg:airflow_dag:daily" }] });
+  assert.deepEqual(writes().at(-1)!.input.links, [{ nodeId: "zyg:airflow_dag:daily" }]);
+  await route.update({ id: created.id, scopes: [], content: "no links given" });
+  assert.ok(!("links" in writes().at(-1)!.input), "an update without links must not replace the row's edges");
+  await route.create(create({ links: [{ nodeId: "  " }, { nodeId: "cloud:zyg:airflow_dag:daily" }] }));
+  assert.deepEqual(writes().at(-1)!.input.links, [{ nodeId: "zyg:airflow_dag:daily" }]);
+  const before = writes().length;
+  await assert.rejects(() => route.link({ id: created.id, scopes: [], links: [{ nodeId: "zyg:airflow_dag:gone" }] }), refusal(BOT_LINK_REFUSAL));
+  assert.equal(writes().length, before);
 });
 
 test("normalizeNodeId drops the hit prefix and the route tag in any order, repeatedly, as the extension's reader does", () => {

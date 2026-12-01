@@ -175,7 +175,9 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
   };
   /** The Brain stores a link's id as given and checks nothing, so a search hit's `cloud:`/`[route]` form would make a dangling edge: links are stored by the id the check resolved. */
   const storedLinks = (links: readonly BrainMemoryLink[] | undefined) =>
-    links?.map((link) => (typeof link.nodeId === "string" && link.nodeId ? { ...link, nodeId: normalizeNodeId(link.nodeId) } : link));
+    links
+      ?.map((link) => (typeof link.nodeId === "string" ? { ...link, nodeId: normalizeNodeId(link.nodeId) } : link))
+      .filter((link) => link.nodeId !== "");
   const requireLink = async (links: readonly BrainMemoryLink[] | undefined) => {
     for (const link of links ?? []) if (typeof link.nodeId === "string" && link.nodeId && (await resolves(link.nodeId))) return;
     throw refuse(BOT_LINK_REFUSAL);
@@ -247,6 +249,7 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     },
     link: async (input) => {
       const record = (await fenced(input.id))!;
+      for (const link of storedLinks(input.links) ?? []) if (typeof link.nodeId === "string" && !(await resolves(link.nodeId))) throw refuse(BOT_LINK_REFUSAL);
       return inner.link({ ...input, links: storedLinks(input.links) ?? input.links, id: record.id, scopes: [slice] });
     },
     delete: async (input) => {
