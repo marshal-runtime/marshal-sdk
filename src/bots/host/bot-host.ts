@@ -25,6 +25,7 @@ import type { BotsConfig } from "./config.js";
 import { createBotsProvider, type BotsApi } from "./capabilities.js";
 import { claudeLaunchOptions } from "./claude-launch.js";
 import { botBroker, botCanUseTool, prepareBotEnvironment, type BotSessionInfo } from "./guards.js";
+import { acquireHostLock } from "./host-lock.js";
 import { botPromptLayer } from "./prompt-layer.js";
 import { BOT_JOBS, reconcileBots, setBotEnabled, type LoadedBot, type ReconcileResult } from "./reconcile.js";
 
@@ -102,6 +103,26 @@ function loadBots(config: BotsConfig, log: (line: string) => void): Map<string, 
  * and Claude on the token file of §12.
  */
 export async function createBotHost(options: BotHostOptions): Promise<BotHost> {
+  const release = acquireHostLock(options.config.stateRoot);
+  try {
+    const botHost = await startBotHost(options);
+    return {
+      ...botHost,
+      async dispose() {
+        try {
+          await botHost.dispose();
+        } finally {
+          release();
+        }
+      },
+    };
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
+async function startBotHost(options: BotHostOptions): Promise<BotHost> {
   const { config } = options;
   const log = options.log ?? (() => undefined);
   const now = options.now ?? (() => new Date());
