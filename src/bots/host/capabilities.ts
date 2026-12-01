@@ -177,6 +177,11 @@ export function createBotsProvider(
     hasBot?: (bot: string) => boolean;
     /** Why a plugin operation is off (its plugin failed to start), or undefined. */
     offline?: (name: string) => string | undefined;
+    /**
+     * Whether a bot's memory writes are off (r4 N9.2: the Brain caller is not its owner); with no bot, whether any bot's
+     * are. A `writesMemory` plugin operation is refused for it, whoever calls (an owner or host call never meets the broker).
+     */
+    memoryBlocked?: (bot?: string) => boolean;
   } = {},
 ): CapabilityProvider {
   for (const name of Object.keys(extra)) {
@@ -214,6 +219,10 @@ export function createBotsProvider(
           const off = options.offline?.(name);
           if (off) return { output: { success: false, error: off } };
           if (!options.context) throw new Error(`${name} needs the running bot host.`);
+          const target = plugin.caller === "owner" ? (typeof given.bot === "string" ? given.bot : undefined) : (callerBot ?? undefined);
+          if (plugin.writesMemory && options.memoryBlocked?.(target)) {
+            return { output: { success: false, code: "bot_owner_mismatch", error: `${name} writes memory, and ${target ? `${target}'s` : "a bot's"} memory writes are off: the Brain's signed-in person is not the bot's owner.` } };
+          }
           if (plugin.caller === "owner") {
             if (callerBot) return { output: { success: false, error: `${name} is for the host and the bot's owner, not for bot sessions.` } };
             if (given.bot !== undefined && (typeof given.bot !== "string" || !(options.hasBot?.(given.bot) ?? false))) throw new Error(`No bot ${String(given.bot)} on this host.`);

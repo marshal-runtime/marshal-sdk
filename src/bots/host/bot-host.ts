@@ -31,18 +31,25 @@ import { BASE_BOT_TOOLS, botBroker, botCanUseTool, prepareBotEnvironment, type B
 import { acquireHostLock } from "./host-lock.js";
 import { botPromptLayer } from "./prompt-layer.js";
 import { hostCommandPorts } from "./slack/ports.js";
-import { slackFrontPlugin, type SlackFrontPlugin } from "./slack/front.js";
+import { slackFrontPlugin, type SlackFrontOptions, type SlackFrontPlugin } from "./slack/front.js";
 import { botKitPlugin } from "../kit/plugin.js";
-import { mergePluginMaps, pluginToolRules, type BotHostContext, type BotHostPlugin } from "./plugins.js";
+import { mergePluginMaps, pluginMemoryWriters, pluginToolRules, type BotHostContext, type BotHostPlugin } from "./plugins.js";
 import { BOT_JOBS, reconcileBots, setBotEnabled, type LoadedBot, type ReconcileResult } from "./reconcile.js";
+
+/** The Slack front's options in the default plugin list (exported so a test can see `memoryFilter`). */
+export function defaultSlackFrontOptions(config: BotsConfig): SlackFrontOptions {
+  return { settingsOf: (bot) => config.slack?.[bot], ports: hostCommandPorts, memoryFilter: true };
+}
 
 /**
  * The plugins every bot host runs (v3 §6): one line per lane. Each brings its automations, jobs, operations, broker
  * rules and reserved state through `BotHostPlugin`, so the shared host files stay as they are.
  */
 export const DEFAULT_BOT_HOST_PLUGINS: readonly ((options: BotHostOptions) => BotHostPlugin | undefined)[] = [
-  // The Slack front (lane S): on only when bots.json has a `slack` entry.
-  (options) => (options.config.slack ? slackFrontPlugin({ settingsOf: (bot) => options.config.slack?.[bot], ports: hostCommandPorts }) : undefined),
+  // The Slack front (lane S): on only when bots.json has a `slack` entry. `memoryFilter`: every bot session reads Brain
+  // memories only as team rows or its own slice (recall, the memory block and top-level knowledge.* answers), and nested
+  // knowledge.* calls are refused, so a colleague on `slack.<bot>.allow` never sees the owner's private rows (r4 N5).
+  (options) => (options.config.slack ? slackFrontPlugin(defaultSlackFrontOptions(options.config)) : undefined),
   // The memory kit (lane M): nightly consolidation, the playbook page, team promotion.
   (options) => botKitPlugin({ schedule: options.config.consolidate?.schedule }),
 ];
@@ -553,7 +560,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       return filterKnowledgeResult(result, { workspaceScope, slice: `${workspaceScope}/bot=${name}`, owner: bots.get(name)!.entry.owner });
     },
     permissions: {
-      broker: botBroker(botOfSessionId, log, toolRules, (name) => ownerMismatch.has(name)),
+      broker: botBroker(botOfSessionId, log, toolRules, (name) => ownerMismatch.has(name), pluginMemoryWriters(plugins)),
       canUseTool: botCanUseTool(botOfSessionId, config.workspace.root, log),
     },
     providerSources: [
@@ -565,6 +572,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
           context: contextOf,
           hasBot: (name) => bots.has(name),
           offline: (name) => (offline.has(operationPlugin.get(name) ?? "") ? `${name} is off: its plugin ${operationPlugin.get(name)} did not start.` : undefined),
+          memoryBlocked: (bot) => (bot === undefined ? ownerMismatch.size > 0 : ownerMismatch.has(bot)),
         }),
     ],
     prompt: {
