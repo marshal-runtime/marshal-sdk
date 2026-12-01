@@ -46,6 +46,22 @@
         },
         "routine": "routines/investigate.yaml",
         "task": "tasks/investigator.md"
+      },
+      {
+        "id": "chat",
+        "title": "Databot in Slack",
+        "description": "Answers one Slack message (a DM, a mention or /databot ask) about the pipelines, from read tools only, through marshal.bots.slack.reply.",
+        "profile": {
+          "prompt": "prompts/chat.md",
+          "promptMode": "append",
+          "model": "sonnet",
+          "effort": "medium",
+          "extensions": ["@marshal/brain"],
+          "nativeTools": ["Read", "Grep", "Glob"],
+          "mcpServers": [],
+          "limits": { "maxTurns": 25, "maxBudgetUsd": 1, "timeoutMinutes": 10 }
+        },
+        "task": "tasks/chat.md"
       }
     ],
     "bots": [
@@ -54,9 +70,9 @@
         "title": "Databot",
         "description": "Owns the Zyg data pipelines: watches Airflow and dbt, opens an incident per root symptom, diagnoses it, and reports how many failures it explained.",
         "owner": "omer.machluf@zyg.com",
-        "agents": ["watcher", "investigator"],
+        "agents": ["watcher", "investigator", "chat"],
         "routines": ["routines/watch.yaml", "routines/investigate.yaml"],
-        "identity": { "displayName": "Databot", "handle": "databot" },
+        "identity": { "displayName": "Databot", "handle": "databot", "slack": { "appId": "A0CNE9ZPBNW", "agent": "chat" } },
         "budget": { "monthlyUsd": 400 },
         "kpis": [
           {

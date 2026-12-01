@@ -20,6 +20,7 @@ import {
   diagnosisCoverage,
   e2eSuccess,
   expireStale,
+  incidentsView,
   fingerprintOf,
   gateDryRun,
   incidentsIn,
@@ -138,6 +139,12 @@ const describeFailure = (error: unknown, secrets: string[]): string => {
   for (const secret of secrets) if (secret) text = text.split(secret).join("[token]");
   return text.slice(0, 600);
 };
+
+/**
+ * Capabilities that write the bot's state, emit events or start investigations. They are `medium`; every other one only
+ * reads and is `low`, which the Slack front reads as "a chat session may call it".
+ */
+export const STATE_WRITERS: ReadonlySet<string> = new Set(["databot.incidents.open", "databot.incidents.close", "databot.incidents.sweep"]);
 
 export function createDatabot(context: Context, deps: Deps = realDeps) {
   const config = (context.configuration ?? {}) as Partial<Config>;
@@ -285,7 +292,6 @@ export function createDatabot(context: Context, deps: Deps = realDeps) {
         }
       } else signals.push({ id: `snapshot_note/dbt_unavailable`, kind: "import_error", note: `dbt results were not read: ${dbt.refused}` });
     }
-    touchFirstSeen();
     const ids = signals.map((signal) => signal.id);
     const counts: Record<string, number> = {};
     for (const signal of signals) counts[signal.kind] = (counts[signal.kind] ?? 0) + 1;
@@ -387,18 +393,40 @@ export function createDatabot(context: Context, deps: Deps = realDeps) {
       handler: async (input) => ({ ...(await closeIncident(state, outDir, String(input.incidentId ?? ""), input.diagnosis, emit, deps.now)) }),
     },
     {
+      name: "databot.incidents.sweep",
+      title: "Free expired investigation slots",
+      description:
+        "The watcher's first call each run: marks open incidents past their one-hour lease as stale, starts queued incidents in the freed slots, and starts the accountable KPI's clock on the first run. Answers the ids that expired.",
+      input: obj({}),
+      output: out({ expired: { type: "array", items: { type: "string" } } }),
+      handler: async () => {
+        touchFirstSeen();
+        return { ok: true, expired: await expireStale(state, emit, deps.now) };
+      },
+    },
+    {
       name: "databot.incidents.list",
       title: "List incidents",
       description:
-        "Incidents with their state (pending, open, queued, closed, stale). A pending one has not had its event emitted yet; a stale one was open past its one-hour lease without a diagnosis, and its slot went to the next queued incident.",
+        "Incidents with their state (pending, open, queued, closed, stale), and for a closed one its diagnosis, wrapped as untrusted. A pending one has not had its event emitted yet; a stale one was open past its one-hour lease without a diagnosis. Only reads: the watcher's sweep frees stale slots.",
       input: obj({ state: { type: "string", enum: ["pending", "open", "queued", "closed", "stale"] } }),
-      output: out({ incidents: { type: "array", items: OPEN }, expired: { type: "array", items: { type: "string" } } }),
+      output: out({ incidents: { type: "array", items: OPEN } }),
       handler: async (input) => ({
         ok: true,
-        expired: await expireStale(state, emit, deps.now),
-        incidents: incidentsIn(state)
+        incidents: incidentsView(state, deps.now)
           .filter((incident) => !input.state || incident.state === input.state)
-          .map((incident) => ({ id: incident.id, state: incident.state, dagIds: incident.dagIds, runIds: incident.runIds, tests: incident.tests, createdAt: incident.createdAt })),
+          .map((incident) => ({
+            id: incident.id,
+            state: incident.state,
+            dagIds: incident.dagIds,
+            runIds: incident.runIds,
+            tests: incident.tests,
+            createdAt: incident.createdAt,
+            ...(incident.closedAt ? { closedAt: incident.closedAt } : {}),
+            ...(incident.diagnosis
+              ? { diagnosis: wrapUntrusted(`databot-diagnosis:${incident.id}`, JSON.stringify({ summary: incident.diagnosis.summary, rootCause: incident.diagnosis.rootCause, fix: incident.diagnosis.fix, confidence: incident.diagnosis.confidence, runIds: incident.diagnosis.runIds })) }
+              : {}),
+          })),
       }),
     },
   ];
@@ -442,7 +470,7 @@ export function createDatabot(context: Context, deps: Deps = realDeps) {
       if (!result.ok) return { value: null, sampleSize: 0, asOf, error: result.refused };
       return dbtTestPass({ counts: Object.fromEntries(result.rows.map((row) => [String(row.status), Number(row.n)])), asOf });
     }),
-    kpi("databot.kpi.diagnosisCoverage", "Failed production runs with a diagnosis", "Share of failed production runs, per DAG and UTC day, that a finding cites within 2 hours of the run's end. The window starts at the later of its length ago and the bot's first snapshot.", async (input, asOf) => {
+    kpi("databot.kpi.diagnosisCoverage", "Failed production runs with a diagnosis", "Share of failed production runs, per DAG and UTC day, that a finding cites within 2 hours of the run's end. The window starts at the later of its length ago and the watcher's first sweep.", async (input, asOf) => {
       const windowMs = parseWindow(input.window, 168);
       const failed = await pageAll(
         "/api/v1/dags/~/dagRuns/list",
@@ -468,7 +496,8 @@ export function createDatabot(context: Context, deps: Deps = realDeps) {
     tags: ["databot", "airflow", "bigquery", "pipelines"],
     inputSchema: capability.input,
     outputSchema: capability.output,
-    permissions: [{ permission: capability.name, risk: "low" }],
+    // A capability that changes the bot's state is `medium`: the Slack front gives `chat` sessions only `low` ones.
+    permissions: [{ permission: capability.name, risk: STATE_WRITERS.has(capability.name) ? "medium" : "low" }],
   }));
   const byName = new Map(capabilities.map((capability) => [capability.name, capability]));
   const descriptorByName = new Map(descriptors.map((descriptor) => [descriptor.name, descriptor]));
@@ -499,6 +528,7 @@ export const CAPABILITY_NAMES = [
   "databot.bq.query",
   "databot.incidents.open",
   "databot.incidents.close",
+  "databot.incidents.sweep",
   "databot.incidents.list",
   "databot.kpi.prodDagSuccess",
   "databot.kpi.e2eSuccess",
