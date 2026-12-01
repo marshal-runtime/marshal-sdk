@@ -1,0 +1,278 @@
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import type { JobRequest } from "../../automations.js";
+import type { DecisionEntry } from "../../decisions.js";
+import type { BrainDescribe } from "../../memory.js";
+import type { SessionRecord } from "../../session-store.js";
+import type { BotHostContext, BotHostPlugin, BotOperation, PluginUnit } from "../host/plugins.js";
+import type { LoadedBot } from "../host/reconcile.js";
+import type { RunRow } from "../types.js";
+import { applyForConsolidator, classify, consolidatorStore, deferredOf, listForConsolidator, readSlice, recordConsolidation, skipReason, type RunRecord } from "./consolidate.js";
+import { pollPromotions, settlePromotion, type Settled } from "./promotion.js";
+
+/** The kit package's identity: its agent is every bot's consolidator. */
+export const BOT_KIT_IDENTITY = "@marshal/bot-kit";
+export const KIT_VERSION = "0.1.0";
+export const KIT_JOBS = { consolidate: "bot.consolidate", promotion: "bot.promotion" } as const;
+/** `bots.json` `consolidate.schedule` default: 02:30 UTC. */
+export const DEFAULT_CONSOLIDATE_SCHEDULE = "30 2 * * *";
+/** How often the host looks for answered promotion questions that no front handed over. */
+export const PROMOTION_POLL_SCHEDULE = "*/10 * * * *";
+/** The never-emitted event type of the manual-trigger automation that starts the consolidator (`runNow` fires it). */
+export const KIT_EVENT = "bot.kit.consolidate";
+/** The consolidator's own time limit (its agent profile, minutes) and what the job waits beyond it. */
+const CONSOLIDATOR_TIMEOUT_MS = (12 + 3) * 60_000;
+
+/** The kit package's folder: `extensions/bot-kit` beside the SDK's own package.json (from `src/` or `dist/src/`). */
+export function botKitRoot(): string {
+  let dir = path.dirname(fileURLToPath(import.meta.url));
+  while (!fs.existsSync(path.join(dir, "package.json")) && path.dirname(dir) !== dir) dir = path.dirname(dir);
+  return path.join(dir, "extensions", "bot-kit");
+}
+
+const sha = (...parts: string[]) => createHash("sha256").update(parts.join("\u0000")).digest("hex");
+const json = (value: unknown): Record<string, unknown> => ({ type: "object", ...(value as object) });
+
+const LIST_OUTPUT = json({
+  required: ["success"],
+  properties: {
+    success: { type: "boolean" },
+    error: { type: "string" },
+    patterns: { type: "array" },
+    legacy: { type: "array" },
+    episodes: { type: "array" },
+    deferred: { type: "number" },
+    sourceHash: { type: "string" },
+    previousPage: {},
+  },
+});
+const APPLY_OUTPUT = json({
+  required: ["success"],
+  properties: { success: { type: "boolean" }, error: { type: "string" }, applied: { type: "boolean" }, retry: { type: "boolean" }, diagnostics: { type: "array", items: { type: "string" } }, receipts: { type: "array" }, pageWritten: { type: "boolean" }, pageNote: { type: "string" } },
+});
+const ID = { type: "string", minLength: 1, maxLength: 200 };
+const PLAN_INPUT = json({
+  additionalProperties: false,
+  required: ["plan"],
+  properties: {
+    plan: {
+      type: "object",
+      additionalProperties: false,
+      required: ["ops", "page"],
+      properties: {
+        ops: {
+          type: "array",
+          maxItems: 20,
+          items: {
+            oneOf: [
+              { type: "object", required: ["op", "ids", "fact"], properties: { op: { const: "merge" }, ids: { type: "array", minItems: 2, maxItems: 10, items: ID }, fact: { type: "string", maxLength: 600 } } },
+              { type: "object", required: ["op", "ids", "fact"], properties: { op: { const: "promote" }, ids: { type: "array", minItems: 2, maxItems: 10, items: ID }, fact: { type: "string", maxLength: 600 } } },
+              { type: "object", required: ["op", "id", "newerId"], properties: { op: { const: "retire" }, id: ID, newerId: ID } },
+              { type: "object", required: ["op", "patternId", "fact", "why"], properties: { op: { const: "proposeTeam" }, patternId: ID, fact: { type: "string", maxLength: 600 }, why: { type: "string", maxLength: 300 } } },
+              { type: "object", required: ["op", "id"], properties: { op: { const: "rehome" }, id: ID } },
+            ],
+          },
+        },
+        page: {
+          type: "object",
+          additionalProperties: false,
+          required: ["rules"],
+          properties: {
+            rules: {
+              type: "array",
+              items: { type: "object", additionalProperties: false, required: ["replaces", "text", "cites"], properties: { replaces: { type: ["string", "null"] }, text: { type: "string", maxLength: 300 }, cites: { type: "array", minItems: 1, items: ID } } },
+            },
+          },
+        },
+      },
+    },
+  },
+});
+
+/** The kit plugin and the call a front makes with the desk entry of an answered promotion question. */
+export interface BotKitPlugin extends BotHostPlugin {
+  /** Settles a promotion question's answer now (the Slack front's button); a poll settles the ones nobody hands over. */
+  settlePromotion(entry: DecisionEntry): Promise<Settled>;
+}
+
+/**
+ * The memory kit (v3 §2.4-§2.6): one nightly consolidation job per bot, the consolidator agent it starts, the two operations
+ * that agent has (`memory.list`, `memory.apply`), and team promotion. Every Brain write goes through the bot's slice route in
+ * the consolidator role.
+ */
+export function botKitPlugin(options: { schedule?: string; root?: string } = {}): BotKitPlugin {
+  const schedule = options.schedule ?? DEFAULT_CONSOLIDATE_SCHEDULE;
+  const root = options.root ?? botKitRoot();
+  const runs = new Map<string, RunRecord>();
+  const waiters = new Map<string, (state: "idle" | "failed") => void>();
+  const told = new Set<string>();
+  let current: BotHostContext | undefined;
+
+  const describeOf = (context: BotHostContext): BrainDescribe => async (name) => {
+    const found = (await context.host.search(name, 5, undefined, { name, detail: "full" })) as { matches?: { capability?: { name?: string; inputSchema?: { properties?: Record<string, unknown> } } }[] } | undefined;
+    return found?.matches?.find((match) => match.capability?.name === name)?.capability;
+  };
+  const storeFor = (context: BotHostContext) => (bot: string) => consolidatorStore(context, bot, describeOf(context));
+  const enabledFor = (bot: LoadedBot) => bot.entry.memory?.playbook !== false;
+  /** One desk gap per bot and reason for the life of this host. */
+  const gapOnce = async (context: BotHostContext, bot: string, reason: string, text: string) => {
+    if (told.has(`${bot}:${reason}`)) return;
+    told.add(`${bot}:${reason}`);
+    await context.gap(bot, text);
+  };
+
+  /** `shape` is what makes the unit a different one (its schedule, its target); `enabled` is not part of it, or a pause would recreate it. */
+  const unit = (source: string, shape: string, input: PluginUnit["input"]): PluginUnit => ({ source, triggerIndex: 0, signature: sha(source, KIT_VERSION, shape), input, role: "consolidator" });
+  const units = (bot: LoadedBot, enabled: boolean): PluginUnit[] => {
+    if (!enabledFor(bot)) return [];
+    const name = bot.entry.identity?.displayName ?? bot.entry.id;
+    return [
+      unit("consolidate", schedule, { name: `${name} consolidate`, job: { id: KIT_JOBS.consolidate, input: { bot: bot.entry.id } }, triggerType: "schedule", schedule, timezone: "UTC", enabled }),
+      unit("consolidateRun", KIT_EVENT, { name: `${name} consolidator`, extension: { id: BOT_KIT_IDENTITY, agent: "consolidator", input: { target: bot.entry.id } }, triggerType: "event", event: KIT_EVENT, enabled }),
+      unit("promotion", PROMOTION_POLL_SCHEDULE, { name: `${name} promotion`, job: { id: KIT_JOBS.promotion, input: { bot: bot.entry.id } }, triggerType: "schedule", schedule: PROMOTION_POLL_SCHEDULE, timezone: "UTC", enabled }),
+    ];
+  };
+
+  const runRow = (context: BotHostContext, request: JobRequest, bot: string, state: "finished" | "failed", reason: string, outcome: "skipped" | "error"): RunRow => {
+    const at = context.now().toISOString();
+    return {
+      v: 1,
+      kind: "run",
+      id: `consolidate:${bot}:${at}`,
+      at,
+      host: context.hostId,
+      labels: { bot, botSource: "consolidate", botRole: "consolidator" },
+      trigger: request.trigger,
+      state,
+      outcome,
+      finishedAt: at,
+      ...(state === "failed" ? { error: reason } : {}),
+    };
+  };
+
+  const waitFor = (context: BotHostContext, sessionId: string): Promise<"idle" | "failed" | "timeout"> => {
+    const session = context.session(sessionId);
+    if (session && session.state !== "running") return Promise.resolve(session.state === "failed" ? "failed" : "idle");
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        waiters.delete(sessionId);
+        resolve("timeout");
+      }, CONSOLIDATOR_TIMEOUT_MS);
+      waiters.set(sessionId, (state) => {
+        clearTimeout(timer);
+        waiters.delete(sessionId);
+        resolve(state);
+      });
+    });
+  };
+
+  const consolidate = async (request: JobRequest, context: BotHostContext): Promise<void> => {
+    const bot = String(request.input.bot ?? "");
+    const loaded = context.bots.get(bot);
+    if (!loaded) throw new Error(`No bot ${bot} on this host.`);
+    const workspace = context.config.workspace.name;
+    const skipped = async (reason: string) => {
+      await context.ledger.append([runRow(context, request, bot, "finished", reason, "skipped")]);
+      await recordConsolidation(context, { bot, phase: "skipped", reason });
+    };
+    const failed = async (reason: string) => {
+      await context.ledger.append([runRow(context, request, bot, "failed", reason, "error")]);
+      await recordConsolidation(context, { bot, phase: "failed", reason });
+      throw new Error(reason);
+    };
+    // A paused bot does not dream; a bot whose Brain caller is not its owner writes no memory (r4 N9.2).
+    if (context.isPaused(bot)) return skipped("the bot is paused");
+    if (context.memoryWritesBlocked?.(bot)) {
+      await skipped("memory writes are off: the Brain's signed-in person is not the bot's owner");
+      await gapOnce(context, bot, "writes-blocked", `${bot}'s nightly consolidation was skipped: the Brain's signed-in person is not the bot's owner, so its memory writes are off.`);
+      return;
+    }
+    const store = storeFor(context)(bot);
+    const read = await readSlice(store, workspace, bot);
+    // An incomplete listing would hash and consolidate a part of the slice as if it were the whole (r4 N3).
+    if (!read.complete) return failed("the slice could not be listed to its end");
+    const page = await store.page();
+    if (page.state === "bad") {
+      await gapOnce(context, bot, "page-bad", `The playbook page of ${bot} cannot be trusted (${page.problem}); consolidation is off until the owner checks the page row.`);
+      return failed(`the playbook page cannot be used: ${page.problem}`);
+    }
+    const rows = classify(read.rows, workspace, bot).map((row) => ({ id: row.id, ...(row.updatedAt ? { updatedAt: row.updatedAt } : {}) }));
+    const why = skipReason({ read: rows, page: page.state === "ok" ? { state: "ok", page: page.page } : { state: page.state }, deferred: await deferredOf(context, bot), now: context.now().getTime() });
+    if (why) return skipped(why);
+
+    const target = context.host.automations.list().find((automation) => automation.labels?.bot === bot && automation.labels?.botSource === "consolidateRun");
+    if (!target) return failed("the bot has no consolidator automation (reconcile has not created it)");
+    const sessionId = await context.host.automations.runNow(target.id);
+    const outcome = await waitFor(context, sessionId);
+    const record = runs.get(sessionId);
+    runs.delete(sessionId);
+    if (!record?.closed) {
+      const reason = outcome === "timeout" ? "the consolidator did not finish in time" : "the consolidator ended without applying a plan";
+      await recordConsolidation(context, { bot, phase: "noplan", sessionId, reason });
+      await context.gap(bot, `${bot}'s nightly consolidation: ${reason}; nothing was written.`);
+    }
+  };
+
+  const operations: Record<string, BotOperation> = {
+    "marshal.bots.memory.list": {
+      title: "List the bot's memory for consolidation",
+      description: "The consolidator's only read: the bot's live patterns, then its episodes oldest first (at most 150, each cut and wrapped as untrusted), the previous playbook page and what was left for another night.",
+      caller: "bot",
+      risk: "low",
+      roles: ["consolidator"],
+      input: json({ additionalProperties: false, properties: {} }),
+      output: LIST_OUTPUT,
+      run: async (call, context) => {
+        if (!call.sessionId) throw new Error("memory.list needs a calling session.");
+        return listForConsolidator(context, { bot: call.bot!, sessionId: call.sessionId }, describeOf(context), runs);
+      },
+    },
+    "marshal.bots.memory.apply": {
+      title: "Apply the bot's consolidation plan",
+      description: "The consolidator's one answer: {plan: {ops, page}}. The host checks it against the rows listed and applies it only when it passes; a failed check is returned once for one correction.",
+      caller: "bot",
+      risk: "medium",
+      roles: ["consolidator"],
+      writesMemory: true,
+      input: PLAN_INPUT,
+      output: APPLY_OUTPUT,
+      run: async (call, context) => {
+        if (!call.sessionId) throw new Error("memory.apply needs a calling session.");
+        return applyForConsolidator(context, { bot: call.bot!, sessionId: call.sessionId, plan: call.input.plan }, describeOf(context), runs);
+      },
+    },
+  };
+
+  return {
+    id: "bot-kit",
+    units,
+    agentExtensions: [{ identity: BOT_KIT_IDENTITY, packageRoot: root }],
+    jobs: {
+      [KIT_JOBS.consolidate]: consolidate,
+      [KIT_JOBS.promotion]: async (request, context) => {
+        const bot = String(request.input.bot ?? "");
+        if (!context.bots.has(bot) || context.isPaused(bot)) return;
+        await pollPromotions(context, bot, storeFor(context));
+      },
+    },
+    operations,
+    reservedStatePrefixes: ["kit/"],
+    onSessionEvent(type: "session.idle" | "session.failed", _payload: Record<string, unknown>, session: SessionRecord) {
+      waiters.get(session.id)?.(type === "session.failed" ? "failed" : "idle");
+    },
+    async start(context) {
+      current = context;
+    },
+    stop() {
+      for (const resolve of waiters.values()) resolve("failed");
+      waiters.clear();
+    },
+    async settlePromotion(entry) {
+      if (!current) return { settled: false, reason: "the bot host is not running" };
+      return settlePromotion(current, storeFor(current), entry);
+    },
+  };
+}

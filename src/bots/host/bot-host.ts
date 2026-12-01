@@ -32,6 +32,7 @@ import { acquireHostLock } from "./host-lock.js";
 import { botPromptLayer } from "./prompt-layer.js";
 import { hostCommandPorts } from "./slack/ports.js";
 import { slackFrontPlugin, type SlackFrontPlugin } from "./slack/front.js";
+import { botKitPlugin } from "../kit/plugin.js";
 import { mergePluginMaps, pluginToolRules, type BotHostContext, type BotHostPlugin } from "./plugins.js";
 import { BOT_JOBS, reconcileBots, setBotEnabled, type LoadedBot, type ReconcileResult } from "./reconcile.js";
 
@@ -42,6 +43,8 @@ import { BOT_JOBS, reconcileBots, setBotEnabled, type LoadedBot, type ReconcileR
 export const DEFAULT_BOT_HOST_PLUGINS: readonly ((options: BotHostOptions) => BotHostPlugin | undefined)[] = [
   // The Slack front (lane S): on only when bots.json has a `slack` entry.
   (options) => (options.config.slack ? slackFrontPlugin({ settingsOf: (bot) => options.config.slack?.[bot], ports: hostCommandPorts }) : undefined),
+  // The memory kit (lane M): nightly consolidation, the playbook page, team promotion.
+  (options) => botKitPlugin({ schedule: options.config.consolidate?.schedule }),
 ];
 
 /** One bot as this host runs it. */
@@ -475,7 +478,9 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     },
   };
 
-  const packages = new Map([...bots.values()].map((bot) => [bot.identity, bot.packageRoot]));
+  // Agent extensions the plugins bring (the kit's consolidator): loaded and resolvable for automations, though no bot lists them.
+  const pluginExtensions = plugins.flatMap((plugin) => plugin.agentExtensions ?? []);
+  const packages = new Map([...[...bots.values()].map((bot) => [bot.identity, bot.packageRoot] as const), ...pluginExtensions.map((extension) => [extension.identity, extension.packageRoot] as const)]);
   const timeoutMinutesOf = (session: SessionRecord) => {
     const name = botNameOf(session);
     const agent = session.labels?.agent;
@@ -497,7 +502,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     worktreeRoot: path.join(config.stateRoot, "worktrees"),
     host: { id: hostId, kind: "bot-host" },
     labels: {},
-    extensions: config.packages.map((packageRoot) => {
+    extensions: [...config.packages, ...pluginExtensions.map((extension) => extension.packageRoot)].map((packageRoot) => {
       const bot = [...bots.values()].find((each) => each.configRoot === packageRoot);
       return {
         packageRoot,
@@ -529,6 +534,10 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
               botOf: botNameOf,
               ownerOf: (name) => bots.get(name)!.entry.owner,
               describe: describeCapability,
+              onOpeningProblem: (name, reason) => {
+                log(`bot ${name}: playbook page not used (${reason})`);
+                void gap(name, `${bots.get(name)?.entry.title ?? name}'s playbook page is not shown to its sessions: ${reason}. The owner should check the page row in the bot's slice.`);
+              },
             })),
           },
         }),

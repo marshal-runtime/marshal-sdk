@@ -13,6 +13,8 @@ export {
   BOT_SLICE_REFUSAL,
   BOT_WRITE_REFUSED,
   isBotScope,
+  PATTERN_CHANGED,
+  promotionToken,
   normalizeNodeId,
   ownerOnlyAccess,
   type BotAuthorStep,

@@ -192,7 +192,43 @@ export interface ControlRow extends LedgerBase {
   by: string;
 }
 
-export type LedgerRow = FireRow | RunRow | CostRow | KpiRow | BudgetRow | ControlRow;
+/** One change of a consolidation, as the receipt keeps it: ids and versions, never text. */
+export interface ConsolidationReceipt {
+  op: number;
+  kind: "merge" | "promote" | "retire" | "rehome" | "proposeTeam" | "page";
+  ok: boolean;
+  /** The rows the change took (its sources, the retired row, the page's old row). */
+  ids: string[];
+  /** The row it created or wrote. */
+  created?: string;
+  before?: Record<string, number | null>;
+  after?: Record<string, number | null>;
+  /** Links the cap of 50 cut from a new pattern. */
+  droppedLinks?: number;
+  /** The desk question a `proposeTeam` asked. */
+  question?: string;
+  /** Why it failed: the error code (`bot_write_refused`, `pattern_changed`, ...). */
+  code?: string;
+}
+
+/** The nightly memory consolidation's own record (v3 §2.4): what was listed, what was written, why a night did nothing. */
+export interface ConsolidationRow extends LedgerBase {
+  kind: "consolidation";
+  bot: string;
+  phase: "list" | "apply" | "refused" | "skipped" | "failed" | "noplan" | "promotion";
+  sessionId?: string;
+  /** What the listing showed, and what it dropped (not the owner's alone) or left for another night. */
+  listed?: number;
+  dropped?: number;
+  deferred?: number;
+  sourceHash?: string;
+  receipts?: ConsolidationReceipt[];
+  /** A skipped or failed night's reason; a refused plan's check names (never row text). */
+  reason?: string;
+  diagnostics?: string[];
+}
+
+export type LedgerRow = FireRow | RunRow | CostRow | KpiRow | BudgetRow | ControlRow | ConsolidationRow;
 export type LedgerKind = LedgerRow["kind"];
 
 export interface LedgerQuery {

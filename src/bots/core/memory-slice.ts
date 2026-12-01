@@ -25,6 +25,10 @@ export const BOT_FENCE_REFUSAL = "A bot changes only its own slice.";
 export const BOT_LINK_REFUSAL = "Link it to what it is about: knowledge.search with kinds [airflow_dag, dbt_model, table], then pass the hit's id.";
 /** The refusal for a write by a session whose role keeps nothing (a Slack chat turn). */
 export const BOT_ROLE_REFUSAL = "This session may read memory but not change it.";
+/** The error code of a promotion whose pattern changed after the owner was asked. */
+export const PATTERN_CHANGED = "pattern_changed";
+/** What a promotion is bound to: the pattern's version, or its last change when the Brain returns no version. */
+export const promotionToken = (record: Pick<BrainMemory, "version" | "updatedAt" | "createdAt">): string => (record.version !== undefined ? `v${record.version}` : `t${record.updatedAt ?? record.createdAt}`);
 /** The error code of a write the Brain's own screen refused. */
 export const BOT_WRITE_REFUSED = "bot_write_refused";
 
@@ -236,6 +240,29 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     if (!parsed.ok) return { state: "bad", problem: `the page row is not a bot-playbook/v1 page: ${parsed.reasons[0] ?? "unreadable"}` };
     return { state: "ok", row, page: parsed.page };
   };
+  /**
+   * The one write outside the slice (v3 §2.6): a team memory in the workspace scope, from a pattern the owner approved. It
+   * goes through the same fence (the pattern is read first and must sit in the slice's pattern tier) and is bound to the
+   * pattern's version, so a pattern that changed since the question was asked is not shared.
+   */
+  const promote = async (input: { patternId: string; expect: string; content: string; links: readonly BrainMemoryLink[]; sessionId?: string }): Promise<BrainMemory> => {
+    if (context.role !== "consolidator") throw refuse(BOT_ROLE_REFUSAL);
+    const pattern = (await fenced(input.patternId))!;
+    if (tierOf(pattern.scope) !== "pattern") throw refuse(BOT_FENCE_REFUSAL);
+    if (promotionToken(pattern) !== input.expect) throw Object.assign(new Error("The pattern changed since the question was asked."), { code: PATTERN_CHANGED });
+    const fields = (await inner.createFields?.()) ?? new Set<string>();
+    return writeRefused(() =>
+      inner.create({
+        content: input.content,
+        category: "fact",
+        scope: scopeString(workspaceScope(context.workspace)),
+        alwaysOn: false,
+        audience: "team",
+        links: [...input.links],
+        ...(fields.has("statedBy") ? { statedBy: "agent" as const, ...(input.sessionId ? { statedSessionId: input.sessionId } : {}) } : {}),
+      }),
+    );
+  };
   let problemTold = false;
   const opening = async (): Promise<{ id: string; text: string }[]> => {
     if (context.role === "consolidator") return [];
@@ -316,7 +343,7 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
         }
       : {}),
   };
-  return { route, step, stats, pageRead, opening };
+  return { route, step, stats, pageRead, opening, promote };
 }
 
 /** What a bot session's memory store adds to `MemoryStore`: the authorship step reached and the foreign rows its reads dropped. */
@@ -327,6 +354,8 @@ export interface BotMemoryStore extends MemoryStore {
   foreignRows(): number;
   /** The playbook page as the page scope holds it, read raw (the consolidator's previous page, and what `opening` shows). */
   page(): Promise<PageRead>;
+  /** The consolidator's one write outside the slice: a team memory from an approved pattern, bound to the pattern's {@link promotionToken}. */
+  promote(input: { patternId: string; expect: string; content: string; links: readonly BrainMemoryLink[]; sessionId?: string }): Promise<BrainMemory>;
 }
 
 /**
@@ -340,7 +369,7 @@ export function botMemoryStore(
   input: { workspace: string; bot: string; owner: string; role?: BotRole; describe?: BrainDescribe; now?: () => number; onOpeningProblem?: (reason: string) => void },
 ): BotMemoryStore {
   const role = input.role ?? "work";
-  const { route, step, stats, pageRead, opening } = sliceRoute(
+  const { route, step, stats, pageRead, opening, promote } = sliceRoute(
     brainCapabilityRoute("brain:workspace", call, { home: "workspace", ...(input.describe ? { describe: input.describe } : {}), ...(input.now ? { now: input.now } : {}) }),
     { call, workspace: input.workspace, bot: input.bot, owner: input.owner, role, now: input.now ?? Date.now, ...(input.onOpeningProblem ? { onOpeningProblem: input.onOpeningProblem } : {}) },
   );
@@ -354,6 +383,7 @@ export function botMemoryStore(
     step,
     foreignRows: () => stats.foreign,
     page: pageRead,
+    promote,
   };
 }
 

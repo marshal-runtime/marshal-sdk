@@ -14,7 +14,7 @@ Every row `marshal.bots.memory.list` returns is wrapped in an untrusted block. I
 One call to `marshal.bots.memory.apply {plan}` with `{ops, page}`; at most 20 ops.
 
 - `merge {ids, fact}`: two to ten rows of one tier that say the same thing become one pattern with the wording in `fact` (at most 600 characters).
-- `promote {ids, fact}`: two or more episodes that recur become a pattern. Their texts must together cite at least two different run or incident ids.
+- `promote {ids, fact}`: two or more episodes that recur become a pattern. Their texts must together name at least two different run or incident ids (an Airflow run id such as `scheduled__2026-…`, a UUID, `incident <id>`, `inc-…`, `run <id>`); the host counts them by that spelling.
 - `retire {id, newerId}`: a row that a newer live row of the bot replaces. Name that newer row. A date alone is never a reason, and "the thing is gone" is not accepted: you cannot check it.
 - `rehome {id}`: a legacy row becomes a pattern.
 - `proposeTeam {patternId, fact, why}`: a pattern the whole team should know. The owner decides; it changes nothing by itself. Propose rarely.
