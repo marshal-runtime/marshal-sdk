@@ -33,14 +33,24 @@ export class SlackError extends Error {
 const MAX_RETRIES = 2;
 const MAX_RETRY_WAIT_MS = 10_000;
 
+/**
+ * A Web API call's form body. Slack's read methods (`bots.info`, `users.info`, `conversations.info`, `conversations.replies`)
+ * ignore a JSON body, so every method is sent as a form; objects and arrays (`blocks`) go as JSON text, which Slack reads.
+ */
+export function formBody(body: Record<string, unknown>): string {
+  return new URLSearchParams(
+    Object.entries(body)
+      .filter(([, value]) => value !== undefined)
+      .map(([key, value]) => [key, typeof value === "string" ? value : typeof value === "object" && value !== null ? JSON.stringify(value) : String(value)]),
+  ).toString();
+}
+
 /** The real transport over `node:https`. Tokens go in the header only and never into an error. */
 export function httpsTransport(): SlackTransport {
   return (request) =>
     new Promise((resolve, reject) => {
       const url = new URL(request.url ?? `https://slack.com/api/${request.method}`);
-      const body = request.form
-        ? new URLSearchParams(Object.entries(request.body ?? {}).map(([key, value]) => [key, String(value)])).toString()
-        : JSON.stringify(request.body ?? {});
+      const body = request.form ? formBody(request.body ?? {}) : JSON.stringify(request.body ?? {});
       const req = https.request(
         {
           method: "POST",
@@ -97,9 +107,8 @@ export class SlackApi {
 
   async call<T = Record<string, unknown>>(method: string, args: Record<string, unknown> = {}, as: "bot" | "app" = "bot"): Promise<T & { ok: true }> {
     const token = as === "bot" ? this.options.botToken : this.options.appToken;
-    const form = method === "apps.connections.open" || method === "auth.test";
     for (let attempt = 0; ; attempt += 1) {
-      const response = await this.transport({ method, token, body: args, form });
+      const response = await this.transport({ method, token, body: args, form: true });
       if (response.status === 429 && attempt < MAX_RETRIES) {
         await this.sleep(Math.min((response.retryAfterSeconds ?? 1) * 1000, MAX_RETRY_WAIT_MS));
         continue;
