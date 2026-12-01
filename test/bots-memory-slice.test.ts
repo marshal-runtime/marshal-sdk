@@ -201,6 +201,17 @@ test("an episode or pattern needs one nodeId link that resolves; the extension's
   assert.equal(normalizeNodeId("cloud:[brain]zyg:table:x"), "zyg:table:x");
 });
 
+test("links are stored by the id the check resolved, so a search hit's cloud: form never leaves a dangling edge (E2E r10 P10)", async () => {
+  const { store, writes } = rig();
+  const route = store().route;
+  const created = await route.create(create({ links: [{ nodeId: "cloud:zyg:airflow_dag:daily" }, { path: "dags/daily.py" }] }));
+  assert.deepEqual(writes().at(-1)!.input.links, [{ nodeId: "zyg:airflow_dag:daily" }, { path: "dags/daily.py" }]);
+  await route.update({ id: created.id, scopes: [], content: "better", links: [{ nodeId: "[brain]cloud:zyg:airflow_dag:daily" }] });
+  assert.deepEqual(writes().at(-1)!.input.links, [{ nodeId: "zyg:airflow_dag:daily" }]);
+  await route.link({ id: created.id, scopes: [], links: [{ nodeId: "cloud:zyg:table:x" }] });
+  assert.deepEqual(writes().at(-1)!.input.links, [{ nodeId: "zyg:table:x" }]);
+});
+
 test("normalizeNodeId drops the hit prefix and the route tag in any order, repeatedly, as the extension's reader does", () => {
   assert.equal(normalizeNodeId("[brain]cloud:zyg:table:x"), "zyg:table:x");
   assert.equal(normalizeNodeId("cloud:[a]cloud:[b]zyg:table:x"), "zyg:table:x");
