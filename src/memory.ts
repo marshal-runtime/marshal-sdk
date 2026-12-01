@@ -501,10 +501,23 @@ export function companyBrainStores(call: BrainCall, input: { workspace: string; 
   ];
 }
 
-/** The Brain extension does not have that capability (yet). */
+/**
+ * The code of a failed Brain call. `host.invoke` throws an error with no `code` and the runtime's response (`status`,
+ * `error.code`); a test double or an in-process route sets `code`. One reader for all of them.
+ */
+export function errorCodeOf(error: unknown): string {
+  const failure = error as { code?: unknown; response?: { status?: unknown; error?: { code?: unknown } } } | null | undefined;
+  const code = failure?.code ?? failure?.response?.error?.code ?? failure?.response?.status;
+  return typeof code === "string" ? code : "";
+}
+
+/** Codes of a failed Brain call that mean no such record: the extension's `cloud_brain_not_found`, and the older spellings. */
+export const NOT_FOUND_CODES: ReadonlySet<string> = new Set(["cloud_brain_not_found", "not_found", "not-found", "node_not_found"]);
+
+/** The Brain extension does not have that capability (yet), or has no such record. */
 const missing = (error: unknown): boolean => {
-  const code = String((error as { code?: unknown })?.code ?? "");
-  return code === "not_found" || code === "not-found" || /capability_not_found|not registered|unknown capability/i.test(String((error as Error)?.message ?? ""));
+  const code = errorCodeOf(error);
+  return NOT_FOUND_CODES.has(code) || /capability_not_found|not registered|unknown capability/i.test(String((error as Error)?.message ?? ""));
 };
 
 const unavailable = () => Object.assign(new Error("This session has no memory store: the host connects no Brain."), { code: "unavailable" });

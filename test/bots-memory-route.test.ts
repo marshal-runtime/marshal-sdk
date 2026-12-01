@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { brainCapabilityRoute, listAll, type BrainCall, type BrainMemory, type BrainMemoryRoute } from "../src/memory.js";
+import { brainCapabilityRoute, errorCodeOf, listAll, type BrainCall, type BrainMemory, type BrainMemoryRoute } from "../src/memory.js";
 
 const row = (id: string, scope = "workspace:zyg"): BrainMemory => ({ id, content: id, category: "fact", scope, alwaysOn: false, createdAt: "2026-12-01T00:00:00.000Z", links: [] });
 
@@ -76,12 +76,27 @@ test("createFields reads the extension's schema once an hour", async () => {
 // Error handling
 
 test("get answers undefined when the Brain has no such memory, and refuses an answer without a scope", async () => {
+  const notFound = (code: string) => Object.assign(new Error("memory.get failed"), { response: { status: "failed", error: { code, message: "no such memory" } } });
+  assert.equal(await brainCapabilityRoute("r", recorder(() => notFound("cloud_brain_not_found")).call).get!({ id: "x" }), undefined);
+  // An older extension's codes, bare or in the response, give the same answer.
+  assert.equal(await brainCapabilityRoute("r", recorder(() => notFound("not_found")).call).get!({ id: "x" }), undefined);
   const gone = brainCapabilityRoute("r", recorder(() => Object.assign(new Error("gone"), { code: "not_found" })).call);
   assert.equal(await gone.get!({ id: "x" }), undefined);
   const noScope = brainCapabilityRoute("r", recorder(() => ({ memory: { id: "x", content: "ledger entry" } })).call);
   await assert.rejects(() => noScope.get!({ id: "x" }), (error: unknown) => (error as { code?: string }).code === "invalid-request");
   const broken = brainCapabilityRoute("r", recorder(() => new Error("the Brain is down")).call);
   await assert.rejects(() => broken.get!({ id: "x" }), /the Brain is down/);
+});
+
+test("errorCodeOf reads the code wherever the failure keeps it: on the error, in the host's response, or the response's status", async () => {
+  assert.equal(errorCodeOf(Object.assign(new Error("x"), { code: "not_found" })), "not_found");
+  assert.equal(errorCodeOf(Object.assign(new Error("x"), { response: { status: "failed", error: { code: "cloud_brain_rejected" } } })), "cloud_brain_rejected");
+  assert.equal(errorCodeOf(Object.assign(new Error("x"), { response: { status: "denied" } })), "denied");
+  assert.equal(errorCodeOf(new Error("x")), "");
+  assert.equal(errorCodeOf(undefined), "");
+  // get answers undefined for a not-found in the host's real shape, which sets no `code`.
+  const gone = brainCapabilityRoute("r", recorder(() => Object.assign(new Error("memory.get failed"), { response: { status: "failed", error: { code: "not_found" } } })).call);
+  assert.equal(await gone.get!({ id: "x" }), undefined);
 });
 
 test("createFields is empty without a describe function or a descriptor", async () => {

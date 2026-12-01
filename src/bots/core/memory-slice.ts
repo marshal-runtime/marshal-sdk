@@ -7,6 +7,8 @@ import {
   type BrainMemory,
   type BrainMemoryLink,
   type BrainMemoryRoute,
+  errorCodeOf,
+  NOT_FOUND_CODES,
   type MemoryOptions,
   type MemoryScope,
   type MemoryStore,
@@ -44,7 +46,10 @@ export function botPageScope(workspace: string, bot: string): MemoryScope {
   return { id: "page", key: {}, name: "page", under: botSliceScope(workspace, bot) };
 }
 
-/** Whether a scope string sits in some bot's slice (it has a `/bot=` segment). */
+/**
+ * Whether a scope string sits in some bot's slice (it has a `bot=` segment). zyg-agents' version looks only at segments
+ * after the first; the two differ only for a scope that starts with `bot=`, which no workspace home produces.
+ */
 export function isBotScope(scope: string): boolean {
   return /(^|\/)bot=/.test(scope);
 }
@@ -57,9 +62,14 @@ export function ownerOnlyAccess(access: readonly string[] | undefined, owner: st
   return Array.isArray(access) && access.length === 1 && access[0]!.toLowerCase() === `user:${owner.toLowerCase()}`;
 }
 
-/** The id a `knowledge.context` takes for an id a search returned: the extension's `cloud:` hit prefix and a `[route]` tag go. */
+/** The id a `knowledge.context` takes for an id a search returned: the extension's `cloud:` hit prefix and a `[route]` tag go, in any order and repeatedly (as the extension's own reader does). */
 export function normalizeNodeId(id: string): string {
-  return id.replace(/^cloud:/, "").replace(/^\[[^\]]*\]/, "");
+  let current = id.trim();
+  for (;;) {
+    const next = current.replace(/^cloud:/, "").replace(/^\[[^\]]*\]/, "").trim();
+    if (next === current) return current;
+    current = next;
+  }
 }
 
 interface SliceContext {
@@ -73,22 +83,28 @@ interface SliceContext {
 
 const KNOWN_ROLE = new Set<string>(BOT_ROLES);
 const KIND_TTL_MS = 60 * 60 * 1000;
-const NOT_FOUND_CODES = new Set(["not_found", "not-found", "node_not_found"]);
 
-/** An empty or failed `knowledge.context` answer is a miss; any other answer resolves (its shape is the Brain's). */
-function answerResolves(answer: unknown): boolean {
-  if (!answer || typeof answer !== "object") return false;
+/** A node kind as an answer states it: `kind`, or `entityKind`. */
+const kindOfNode = (node: unknown): unknown => (node && typeof node === "object" ? ((node as { kind?: unknown }).kind ?? (node as { entityKind?: unknown }).entityKind) : undefined);
+
+/**
+ * What a `knowledge.context` answer says about the node a link names: `missing` for an empty or failed answer, `memory`
+ * when the node is a memory (a link to a memory is no link to what the memory is about), `node` otherwise. The answer's
+ * shape is the Brain's, so only an explicit empty or failure counts as missing.
+ */
+function answerNode(answer: unknown): "node" | "missing" | "memory" {
+  if (!answer || typeof answer !== "object") return "missing";
   const fields = answer as { success?: unknown; found?: unknown; error?: unknown; node?: unknown; target?: unknown; nodes?: unknown };
-  if (fields.success === false || fields.found === false || fields.error) return false;
-  return !(Array.isArray(fields.nodes) && fields.nodes.length === 0 && !fields.node && !fields.target);
+  if (fields.success === false || fields.found === false || fields.error) return "missing";
+  if (Array.isArray(fields.nodes) && fields.nodes.length === 0 && !fields.node && !fields.target) return "missing";
+  return kindOfNode(fields.node) === "memory" || kindOfNode(fields.target) === "memory" ? "memory" : "node";
 }
 
-/** Whether `knowledge.schema` lists the `bot` kind, wherever its answer keeps its kinds. */
+/** Whether `knowledge.schema` lists the `bot` kind: a string `bot` in a kinds list, or a kind entry named `bot`; a field or an edge named `bot` does not count. */
 function listsBotKind(answer: unknown): boolean {
-  if (typeof answer === "string") return answer === "bot";
-  if (Array.isArray(answer)) return answer.some(listsBotKind);
-  if (!answer || typeof answer !== "object") return false;
-  return Object.entries(answer as Record<string, unknown>).some(([key, value]) => ((key === "kind" || key === "name" || key === "id") && value === "bot") || (typeof value === "object" && listsBotKind(value)));
+  const kinds = (answer as { kinds?: unknown; nodeKinds?: unknown; entityKinds?: unknown; entityTypes?: unknown } | null | undefined) ?? {};
+  const lists = [kinds.kinds, kinds.nodeKinds, kinds.entityKinds, kinds.entityTypes].flatMap((list) => (Array.isArray(list) ? list : list && typeof list === "object" ? Object.keys(list).map((name) => name) : []));
+  return lists.some((entry) => entry === "bot" || (entry && typeof entry === "object" && ["kind", "name", "id"].some((key) => (entry as Record<string, unknown>)[key] === "bot")));
 }
 
 /**
@@ -110,9 +126,13 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
   const inSlice = (scope: string) => scope === slice || scope.startsWith(`${slice}/`);
   const tierOf = (scope: string): BotMemoryTier | undefined => (Object.keys(tierScopes) as BotMemoryTier[]).find((tier) => scope === tierScopes[tier] || scope.startsWith(`${tierScopes[tier]}/`));
 
-  /** A row is the bot's to see: team rows as before; in a slice only its own, owner-private, non-page rows. */
+  /**
+   * A row is the bot's to see: outside any slice only team rows (access includes `staff`; the owner's own `audience: "me"`
+   * rows in the workspace scope are not for a session that answers colleagues); in its slice only its own, owner-private,
+   * non-page rows. A row the Brain sent without access is a team row (the extension always sends it).
+   */
   const visible = (record: BrainMemory, allowPage = false): boolean => {
-    if (!isBotScope(record.scope)) return true;
+    if (!isBotScope(record.scope)) return record.access === undefined || record.access.includes("staff");
     if (!inSlice(record.scope)) return false;
     if (tierOf(record.scope) === "page" && !allowPage) return false;
     if (!ownerOnlyAccess(record.access, context.owner)) {
@@ -146,10 +166,10 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     try {
       answer = await context.call("knowledge.context", { target: { kind: "node", id: node } });
     } catch (error) {
-      if (NOT_FOUND_CODES.has(String((error as { code?: unknown })?.code ?? ""))) return false;
+      if (NOT_FOUND_CODES.has(errorCodeOf(error))) return false;
       throw error;
     }
-    const found = answerResolves(answer);
+    const found = answerNode(answer) === "node";
     if (found) linkCache.add(node);
     return found;
   };
@@ -177,12 +197,14 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     return fields.has("statedBy") ? "A" : "A0";
   };
 
+  /** `create` and `update` carry text the Brain screens; `link` and `delete` carry none, so they are not wrapped. */
   const writeRefused = async <T>(run: () => Promise<T>): Promise<T> => {
     try {
       return await run();
     } catch (error) {
-      const code = String((error as { code?: unknown })?.code ?? "");
-      if (/^memory_/.test(code)) throw Object.assign(new Error((error as Error).message), { code: BOT_WRITE_REFUSED, cause: error });
+      // The route's own checks have passed by now: the Brain rejecting the write (the extension's `cloud_brain_rejected`, or `invalid-request` from an older one or an in-process route) is the write refused.
+      const code = errorCodeOf(error);
+      if (code === "cloud_brain_rejected" || code === "invalid-request" || /^memory_/.test(code)) throw Object.assign(new Error((error as Error).message), { code: BOT_WRITE_REFUSED, cause: error });
       throw error;
     }
   };
@@ -228,6 +250,15 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
       if (!record) return false;
       return inner.delete({ ...input, id: record.id, scopes: [slice] });
     },
+    ...(inner.restore
+      ? {
+          // Restoring brings a row back to readers: only a row of the bot's own slice (owner-only, in a tier its role changes).
+          restore: async (input: { id: string }) => {
+            const record = (await fenced(input.id))!;
+            return inner.restore!({ ...input, id: record.id });
+          },
+        }
+      : {}),
     get: async (input) => {
       const record = await inner.get?.(input);
       return record && visible(record) ? record : undefined;
@@ -282,7 +313,7 @@ export function botMemoryStore(
 
 /**
  * `MemoryOptions.store` for a bot host: a session labelled `bot` gets only `botMemoryStore` (no personal home), with the
- * role of its `botRole` label (absent is `work`, an unknown one the narrowest); any other session gets the workspace
+ * role of its `botRole` label (absent is `work`, an unknown one `chat`: reads, writes nothing); any other session gets the workspace
  * home only. `botOf` reads the session's `bot` label.
  */
 export function botMemoryStores(
@@ -300,7 +331,8 @@ export function botMemoryStores(
     input.roleOf ??
     ((session: SessionRecord | undefined): BotRole => {
       const label = session?.labels?.[BOT_ROLE_LABEL];
-      return label === undefined ? "work" : KNOWN_ROLE.has(label) ? (label as BotRole) : "consolidator";
+      // The memory store gives an unknown label the least: a session that writes nothing (the host's capability tables give it the narrowest tools).
+      return label === undefined ? "work" : KNOWN_ROLE.has(label) ? (label as BotRole) : "chat";
     });
   // The host asks for a session's stores on every read and write: one store per bot and role keeps the route's caches.
   const held = new Map<string, BotMemoryStore>();

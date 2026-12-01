@@ -33,6 +33,12 @@ export function prepareBotEnvironment(env: NodeJS.ProcessEnv = process.env): str
   return removed;
 }
 
+/** Whether a call comes from inside another execution (a TypeScript block): the runtime's lineage, or the parent id it puts in scope. */
+export function isNestedCall(context: unknown): boolean {
+  const { lineage, scope } = (context ?? {}) as { lineage?: { parentExecutionId?: unknown; depth?: unknown }; scope?: { parentExecutionId?: unknown } };
+  return lineage?.parentExecutionId !== undefined || (typeof lineage?.depth === "number" && lineage.depth > 0) || scope?.parentExecutionId !== undefined;
+}
+
 const MEMORY_WRITE_TOOLS = new Set(["marshal.tool.remember", "marshal.tool.forget"]);
 
 /** The allow-list broker for bot sessions; calls from the host, the CLI or a link client (no bot label) pass. */
@@ -54,7 +60,7 @@ export function botBroker(
         return { decision: "deny", reason: "This bot's memory writes are off: the Brain's signed-in person is not the bot's owner.", code: "bot_owner_mismatch" };
       }
       const input = (check.request as { input?: unknown }).input;
-      const decision = decideBotCall(info, check.capability.name, input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {}, rules);
+      const decision = decideBotCall(info, check.capability.name, input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {}, rules, { nested: isNestedCall(check.context) });
       if (decision.decision === "deny") log?.(`bot ${info.bot}: denied ${check.capability.name} (${decision.code})`);
       return decision;
     },

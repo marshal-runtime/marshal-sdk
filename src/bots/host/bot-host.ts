@@ -11,6 +11,7 @@ import { readPackageManifest } from "../../onboarding.js";
 import type { SessionRecord } from "../../session-store.js";
 import {
   BotRoute,
+  type BotMemoryStore,
   botMemoryStores,
   buildReportCard,
   evaluateBudget,
@@ -22,7 +23,7 @@ import {
   parseKpiMeasurement,
   readExtensionBots,
 } from "../core/index.js";
-import { BOT_ROLE_LABEL, BOT_ROLES, type BotEntry, type BotRole, type BudgetRow, type ControlRow, type CostRow, type KpiRow, type LedgerRow, type LedgerStore, type MonthToDate, type ReportCard, type RunStateStore } from "../types.js";
+import { BOT_LABEL, BOT_ROLE_LABEL, BOT_ROLES, type BotEntry, type BotRole, type BudgetRow, type ControlRow, type CostRow, type KpiRow, type LedgerRow, type LedgerStore, type MonthToDate, type ReportCard, type RunStateStore } from "../types.js";
 import { configPathProblems, type BotsConfig } from "./config.js";
 import { createBotsProvider, type BotsApi } from "./capabilities.js";
 import { claudeLaunchOptions } from "./claude-launch.js";
@@ -67,6 +68,8 @@ export interface BotHostOptions {
   env?: NodeJS.ProcessEnv;
   /** Replaces `DEFAULT_BOT_HOST_PLUGINS` (tests). */
   plugins?: readonly BotHostPlugin[];
+  /** More capability providers on the host (tests: a stand-in Brain). */
+  providerSources?: MarshalHostOptions["providerSources"];
 }
 
 export interface BotHost {
@@ -486,6 +489,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     return found?.matches?.find((match) => match.capability?.name === name)?.capability;
   };
 
+  let memoryStores: ReturnType<typeof botMemoryStores> | undefined;
   const hostOptions: MarshalHostOptions = {
     workspacePath: config.workspace.root,
     workspaceName: config.workspace.name,
@@ -521,13 +525,12 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
             },
           },
           memory: {
-            store: botMemoryStores((capability, input) => host!.invoke(capability, input), {
+            store: (memoryStores = botMemoryStores((capability, input) => host!.invoke(capability, input), {
               workspace: config.workspace.name,
               botOf: botNameOf,
-              roleOf,
               ownerOf: (name) => bots.get(name)!.entry.owner,
               describe: describeCapability,
-            }),
+            })),
           },
         }),
     browser: false,
@@ -546,6 +549,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       canUseTool: botCanUseTool(botOfSessionId, config.workspace.root, log),
     },
     providerSources: [
+      ...(options.providerSources ?? []),
       () =>
         createBotsProvider(api, pluginOperations, {
           reserved,
@@ -680,6 +684,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       botOfSession: (id) => botNameOf(sessionOf(id)),
       roleOfSession: (id) => roleOf(sessionOf(id)),
       isPaused: (name) => paused.get(name) === true,
+      memoryWritesBlocked: (name) => ownerMismatch.has(name),
     };
     reconcileRef = reconcile;
     await reconcile();
@@ -698,6 +703,16 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     // Without a Brain (no kit, no `knowledge.schema`) a bot makes no memory writes anyway, so there is no caller to compare.
     if (options.kit !== false || created.extensions.some((extension) => extension.capabilities.includes("knowledge.schema"))) await checkOwners(created);
     else ownerMismatch.clear();
+    // Which step of the authorship ladder each bot's memory writes reach (P9), once at start; a failure only means it is not known.
+    if (memoryStores) {
+      for (const bot of bots.values()) {
+        const [store] = memoryStores({ labels: { [BOT_LABEL]: bot.entry.id } } as unknown as SessionRecord) as BotMemoryStore[];
+        void store!.step().then(
+          (step) => log(`bot ${bot.entry.id}: memory authorship step ${step}`),
+          (error: unknown) => log(`bot ${bot.entry.id}: memory authorship step unknown (${error instanceof Error ? error.message : String(error)})`),
+        );
+      }
+    }
   } catch (error) {
     contextFailed(error);
     // A half-started host still runs its scheduler and link: stop it before the lock is released.

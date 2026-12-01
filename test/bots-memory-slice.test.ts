@@ -40,12 +40,19 @@ const row = (id: string, scope: string, access: string[] | undefined = MINE, ext
   ...extra,
 });
 
+/** A failed Brain call as `host.invoke` throws it: no `code` on the error, the runtime's response on `response`. */
+const hostError = (code: string, message = `memory.create failed: ${code}`, status = "failed") => Object.assign(new Error(message), { response: { status, error: { code, message } } });
+
 interface RigOptions {
   records?: BrainMemory[];
   createFields?: string[];
   kinds?: string[];
+  schema?: unknown;
   nodes?: string[];
+  memoryNodes?: string[];
+  contextError?: Error;
   createError?: Error;
+  updateError?: Error;
 }
 
 function rig(options: RigOptions = {}) {
@@ -64,10 +71,14 @@ function rig(options: RigOptions = {}) {
       }
       case "memory.get": {
         const record = records.get(String(input.id)) ?? [...records.values()].find((each) => `cloud:${each.id}` === input.id);
-        if (!record) throw Object.assign(new Error("not found"), { code: "not_found" });
+        if (!record) throw hostError("cloud_brain_not_found", "memory.get failed: not found");
         return { memory: record };
       }
+      case "memory.restore":
+        return { memory: records.get(String(input.id)) ?? row(String(input.id), SLICE) };
       case "memory.update":
+        if (options.updateError) throw options.updateError;
+        return { memory: records.get(String(input.id)) ?? row(String(input.id), SLICE) };
       case "memory.link":
         return { memory: records.get(String(input.id)) ?? row(String(input.id), SLICE) };
       case "memory.delete":
@@ -77,12 +88,14 @@ function rig(options: RigOptions = {}) {
       case "memory.list":
         return { memories: [...records.values()].filter((record) => !input.scope || record.scope === input.scope || record.scope.startsWith(`${input.scope}/`)) };
       case "knowledge.context": {
+        if (options.contextError) throw options.contextError;
         const id = String((input.target as { id?: string }).id);
+        if ((options.memoryNodes ?? []).includes(id)) return { node: { id, kind: "memory" }, nodes: [{ id, kind: "memory" }] };
         if (!nodes.has(id)) return { nodes: [] };
         return { node: { id }, nodes: [{ id }] };
       }
       case "knowledge.schema":
-        return { kinds: options.kinds ?? [] };
+        return options.schema ?? { kinds: options.kinds ?? [] };
       default:
         throw new Error(`unexpected ${capability}`);
     }
@@ -188,12 +201,49 @@ test("an episode or pattern needs one nodeId link that resolves; the extension's
   assert.equal(normalizeNodeId("cloud:[brain]zyg:table:x"), "zyg:table:x");
 });
 
-test("a Brain refusal of the text maps to a fixed code", async () => {
-  const { store } = rig({ createError: Object.assign(new Error("the text was refused"), { code: "memory_screen" }) });
-  await assert.rejects(
-    () => store().route.create(create()),
-    (error: unknown) => (error as { code?: string }).code === BOT_WRITE_REFUSED && (error as Error).message === "the text was refused",
-  );
+test("normalizeNodeId drops the hit prefix and the route tag in any order, repeatedly, as the extension's reader does", () => {
+  assert.equal(normalizeNodeId("[brain]cloud:zyg:table:x"), "zyg:table:x");
+  assert.equal(normalizeNodeId("cloud:[a]cloud:[b]zyg:table:x"), "zyg:table:x");
+  assert.equal(normalizeNodeId("  cloud:zyg:table:x "), "zyg:table:x");
+  assert.equal(normalizeNodeId("zyg:table:x"), "zyg:table:x");
+});
+
+test("a link to a memory node is no link: the answer's node kind refuses it, and so does an id the Brain does not know", async () => {
+  const { store, writes } = rig({ memoryNodes: ["mem_abc"], nodes: ["zyg:airflow_dag:daily"] });
+  const route = store().route;
+  await assert.rejects(() => route.create(create({ links: [{ nodeId: "mem_abc" }] })), refusal(BOT_LINK_REFUSAL));
+  await assert.rejects(() => route.create(create({ links: [{ nodeId: "cloud:mem_abc" }, { nodeId: "zyg:airflow_dag:gone" }] })), refusal(BOT_LINK_REFUSAL));
+  assert.equal(writes().length, 0);
+  await route.create(create({ links: [{ nodeId: "mem_abc" }, { nodeId: "zyg:airflow_dag:daily" }] }));
+  assert.equal(writes().length, 1);
+});
+
+test("a not-found knowledge.context in the host's real error shape is a missing link; any other failure is rethrown", async () => {
+  const notFound = rig({ contextError: hostError("cloud_brain_not_found", "knowledge.context failed: not found") });
+  await assert.rejects(() => notFound.store().route.create(create()), refusal(BOT_LINK_REFUSAL));
+  // An older extension's codes keep working.
+  for (const code of ["not_found", "not-found", "node_not_found"]) await assert.rejects(() => rig({ contextError: hostError(code) }).store().route.create(create()), refusal(BOT_LINK_REFUSAL), code);
+  const down = rig({ contextError: hostError("operation-failed", "knowledge.context failed: the Brain is down") });
+  await assert.rejects(() => down.store().route.create(create()), /the Brain is down/);
+  assert.equal(notFound.writes().length + down.writes().length, 0);
+});
+
+test("a Brain rejection of the write (cloud_brain_rejected, in the host's real error shape) maps to a fixed code on create and update, with the cause kept", async () => {
+  const refused = hostError("cloud_brain_rejected", "memory.create failed: this Brain does not keep that text");
+  const { store } = rig({ createError: refused, updateError: refused, records: mixed() });
+  const mapped = (error: unknown) => (error as { code?: string }).code === BOT_WRITE_REFUSED && (error as { cause?: unknown }).cause === refused;
+  await assert.rejects(() => store().route.create(create()), mapped);
+  await assert.rejects(() => store().route.update({ id: "episode", scopes: [], content: "x" }), mapped);
+  // An older extension's invalid-request, a plain `code` (an in-process route) and a memory_* code are the same; any other failure keeps its own error.
+  await assert.rejects(() => rig({ createError: hostError("invalid-request") }).store().route.create(create()), (error: unknown) => (error as { code?: string }).code === BOT_WRITE_REFUSED);
+  await assert.rejects(() => rig({ createError: Object.assign(new Error("screen"), { code: "memory_screen" }) }).store().route.create(create()), (error: unknown) => (error as { code?: string }).code === BOT_WRITE_REFUSED);
+  const down = hostError("operation-failed", "memory.create failed: the Brain is down");
+  await assert.rejects(() => rig({ createError: down }).store().route.create(create()), (error: unknown) => error === down);
+});
+
+test("the route's own refusals are not mapped to a screen refusal", async () => {
+  const { store } = rig({ createError: hostError("cloud_brain_rejected") });
+  await assert.rejects(() => store().route.create(create({ category: "preference" })), refusal(BOT_SLICE_REFUSAL));
 });
 
 // Authorship step
@@ -219,12 +269,17 @@ test("the memory card and actingAs go only when the extension's schema lists the
   const b = await sent({ createFields: ["statedBy", "actingAs"], kinds: ["person", "bot"] });
   assert.equal(b.step, "B");
   assert.equal(b.input.actingAs, "bot:zyg/databot");
+  const lookalike = await sent({ createFields: ["statedBy", "actingAs"], schema: { kinds: ["person"], fields: [{ name: "bot" }], edges: [{ kind: "bot" }] } });
+  assert.equal(lookalike.step, "A", "a field or an edge named bot is not the bot kind");
+  const objects = await sent({ createFields: ["statedBy", "actingAs"], schema: { kinds: [{ kind: "bot" }] } });
+  assert.equal(objects.step, "B");
 });
 
 // The fence
 
 const mixed = () => [
   row("team", "workspace:zyg", ["staff"]),
+  row("ownws", "workspace:zyg", MINE),
   row("private", "person:email=omer@zyg.com", MINE),
   row("foreign", "workspace:zyg/bot=probe/tier=episode"),
   row("staffrow", EPISODE, ["staff"]),
@@ -236,7 +291,7 @@ const mixed = () => [
 test("update, link, delete and supersedes act only on the slice's own rows: team, private, foreign-slice and staff rows are refused with nothing written", async () => {
   const { store, writes } = rig({ records: mixed() });
   const route = store("consolidator").route;
-  for (const id of ["team", "private", "foreign", "staffrow"]) {
+  for (const id of ["team", "ownws", "private", "foreign", "staffrow"]) {
     await assert.rejects(() => route.update({ id, scopes: [], content: "x" }), refusal(BOT_FENCE_REFUSAL), id);
     await assert.rejects(() => route.link({ id, scopes: [], links: [] }), refusal(BOT_FENCE_REFUSAL), id);
     await assert.rejects(() => route.delete({ id, scopes: [] }), refusal(BOT_FENCE_REFUSAL), id);
@@ -269,6 +324,19 @@ test("supersedes of an own episode is fenced and goes to the Brain by the record
   const { store, calls } = rig({ records: mixed() });
   await store("work").route.create(create({ supersedes: "cloud:episode" }));
   assert.equal(calls.find((each) => each.capability === "memory.create")!.input.supersedes, "episode");
+});
+
+test("restore is fenced like a change: own slice, owner-only, a tier the role may change", async () => {
+  const { store, calls } = rig({ records: mixed() });
+  const restored = () => calls.filter((each) => each.capability === "memory.restore");
+  const work = store("work").route;
+  for (const id of ["team", "ownws", "private", "foreign", "staffrow", "pattern", "page"]) await assert.rejects(() => work.restore!({ id }), refusal(BOT_FENCE_REFUSAL), id);
+  await assert.rejects(() => store("chat").route.restore!({ id: "episode" }), refusal(BOT_ROLE_REFUSAL));
+  await assert.rejects(() => work.restore!({ id: "nope" }), (error: unknown) => (error as { code?: string }).code === "not-found");
+  assert.equal(restored().length, 0);
+  assert.equal((await work.restore!({ id: "cloud:episode" })).id, "episode");
+  await store("consolidator").route.restore!({ id: "pattern" });
+  assert.deepEqual(restored().map((each) => each.input.id), ["episode", "pattern"]);
 });
 
 test("role limits: work changes episodes only, the consolidator any tier, chat nothing", async () => {
@@ -311,14 +379,25 @@ test("reads keep team rows and only the bot's own owner-private rows: staff, acc
   const { store } = rig({ records: [...mixed(), { ...row("noaccess", EPISODE), access: undefined }, row("pat2", PATTERN)] });
   const handle = store("work");
   const ids = (records: BrainMemory[]) => records.map((record) => record.id).sort();
-  const expected = ["episode", "pat2", "pattern", "private", "team"];
+  const expected = ["episode", "pat2", "pattern", "team"];
   assert.deepEqual(ids(await handle.route.search({ query: "x", scopes: [], limit: 10 })), expected);
-  assert.deepEqual(ids(await handle.route.list({ scope: "workspace:zyg", limit: 50 })), expected.filter((id) => id !== "private"));
-  assert.deepEqual(ids((await handle.route.listPage!({ scope: "workspace:zyg", limit: 50 })).memories), expected.filter((id) => id !== "private"));
+  assert.deepEqual(ids(await handle.route.list({ scope: "workspace:zyg", limit: 50 })), expected);
+  assert.deepEqual(ids((await handle.route.listPage!({ scope: "workspace:zyg", limit: 50 })).memories), expected);
   assert.equal(handle.foreignRows() > 0, true);
   assert.equal(await handle.route.get!({ id: "staffrow" }), undefined);
   assert.equal((await handle.route.get!({ id: "episode" }))?.id, "episode");
   assert.equal((await handle.route.get!({ id: "team" }))?.id, "team");
+});
+
+test("outside the slice only team rows are read: the owner's own audience-me rows in the workspace or elsewhere are dropped, a row without access is a team row", async () => {
+  const { store } = rig({ records: [row("team", "workspace:zyg", ["staff"]), row("ownws", "workspace:zyg", MINE), row("sub", "workspace:zyg/other", MINE), row("person", "person:email=omer@zyg.com", MINE), { ...row("bare", "workspace:zyg"), access: undefined }, row("mixedaccess", "workspace:zyg", [...MINE, "staff"])] });
+  const route = store("chat").route;
+  const ids = (records: BrainMemory[]) => records.map((record) => record.id).sort();
+  assert.deepEqual(ids(await route.search({ query: "x", scopes: [], limit: 10 })), ["bare", "mixedaccess", "team"]);
+  assert.deepEqual(ids(await route.list({ scope: "workspace:zyg", limit: 50 })), ["bare", "mixedaccess", "team"]);
+  assert.equal(await route.get!({ id: "ownws" }), undefined);
+  assert.equal(await route.get!({ id: "person" }), undefined);
+  assert.equal((await route.get!({ id: "team" }))?.id, "team");
 });
 
 test("the page is readable by its own scope for the consolidator, and by no other read", async () => {
@@ -349,7 +428,7 @@ test("a bot-labelled session gets only its slice store, by its role label; any o
   assert.equal(bot[0]!.writeScope, "episode");
   assert.equal((stores(session({ bot: "databot", botRole: "consolidator" })) as ReturnType<typeof botMemoryStore>[])[0]!.writeScope, "pattern");
   assert.equal((stores(session({ bot: "databot", botRole: "chat" })) as ReturnType<typeof botMemoryStore>[])[0]!.writeScope, undefined);
-  assert.equal((stores(session({ bot: "databot", botRole: "nonsense" })) as ReturnType<typeof botMemoryStore>[])[0]!.writeScope, "pattern", "an unknown role gets the narrowest role's tier, never the work tier");
+  assert.equal((stores(session({ bot: "databot", botRole: "nonsense" })) as ReturnType<typeof botMemoryStore>[])[0]!.writeScope, undefined, "an unknown role label writes nothing: never the work or consolidator tier");
   for (const other of [session({}), session(undefined), undefined]) {
     const list = stores(other) as ReturnType<typeof botMemoryStore>[];
     assert.deepEqual(list.map((store) => store.home), ["workspace"]);

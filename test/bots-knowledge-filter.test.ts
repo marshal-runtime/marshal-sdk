@@ -46,10 +46,17 @@ test("a knowledge answer keeps the team's workspace memories and the bot's own o
 // Error handling
 
 test("a memory whose scope the answer does not carry is not shown, and a wrapper entry goes with its memory", () => {
-  const { value, dropped } = filterKnowledgeAnswer({ hits: [{ node: memory("m1", undefined), score: 1 }, { node: memory("m2", "workspace:zyg"), score: 0.5 }], impacted: { node: memory("m3", "person:email=x@y.z") } }, RULES);
+  const { value, dropped } = filterKnowledgeAnswer({ hits: [{ node: memory("m1", undefined), score: 1 }, { node: memory("m2", "workspace:zyg", ["staff"]), score: 0.5 }], impacted: { node: memory("m3", "person:email=x@y.z") } }, RULES);
   assert.equal(dropped, 2);
   assert.deepEqual(value.hits.map((hit: { node: { id: string } }) => hit.node.id), ["m2"]);
   assert.deepEqual(value.impacted, {});
+});
+
+test("outside the slice only team rows stay: the owner's own audience-me rows in the workspace scope go, and a row without access goes", () => {
+  const answer = { nodes: [memory("mem_team", "workspace:zyg", ["staff"]), memory("mem_mine", "workspace:zyg"), memory("mem_sub", "workspace:zyg/other", ["staff"]), { id: "mem_bare", kind: "memory", props: { scope: "workspace:zyg" } }, memory("mem_both", "workspace:zyg", [...MINE, "staff"])] };
+  const { value, dropped } = filterKnowledgeAnswer(answer, RULES);
+  assert.equal(dropped, 3);
+  assert.deepEqual(value.nodes.map((node) => node.id), ["mem_team", "mem_both"]);
 });
 
 test("an answer without memories comes back unchanged", () => {
@@ -76,6 +83,6 @@ test("an MCP result is filtered in its structured content and in its JSON text; 
 });
 
 test("a memory id in the extension's `cloud:` form is recognised without a kind", () => {
-  const { dropped } = filterKnowledgeAnswer({ nodes: [{ id: "cloud:mem_abc", props: { scope: "person:email=x@y.z" } }, { id: "cloud:memory:mem-1", props: { scope: "workspace:zyg" } }] }, RULES);
+  const { dropped } = filterKnowledgeAnswer({ nodes: [{ id: "cloud:mem_abc", props: { scope: "person:email=x@y.z" } }, { id: "cloud:memory:mem-1", props: { scope: "workspace:zyg", access: ["staff"] } }] }, RULES);
   assert.equal(dropped, 1);
 });
