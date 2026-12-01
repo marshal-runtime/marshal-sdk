@@ -143,6 +143,43 @@ test("with no running host, playbook on or off still edits bots.json and says it
   assert.equal(readBotsConfig(file).memory?.databot?.playbook, true, "the file holds the owner's choice");
 });
 
+test("a host that answers too late is not reported as no host: the file is written and the owner is told to check", async () => {
+  const { file } = fixture();
+  const slow = ports({ "marshal.bots.memory.playbook": new LinkError(0, "timeout", "The host did not answer within 60000 ms.") });
+  const { code, text } = await run(["databot", "playbook", "off"], file, slow.port);
+  assert.equal(code, 0);
+  assert.match(text, /did not answer in time/);
+  assert.doesNotMatch(text, /next start/);
+  assert.equal(readBotsConfig(file).memory?.databot?.playbook, false);
+});
+
+test("a symlinked bots.json is edited where it lives and stays a link", async () => {
+  const { file, dir } = fixture();
+  const link = path.join(dir, "linked.json");
+  fs.symlinkSync(file, link);
+  writePlaybookSwitch(link, "databot", false);
+  assert.ok(fs.lstatSync(link).isSymbolicLink());
+  assert.equal(readBotsConfig(file).memory?.databot?.playbook, false);
+});
+
+test("bots check refuses a memory key for a bot the packages do not declare, as serve does", async () => {
+  const { file, base } = fixture();
+  fs.writeFileSync(file, JSON.stringify({ ...base, memory: { ghost: { playbook: false } } }));
+  const errors: string[] = [];
+  const stderr = process.stderr.write.bind(process.stderr);
+  const stdout = process.stdout.write.bind(process.stdout);
+  process.stderr.write = ((chunk: string) => (errors.push(String(chunk)), true)) as typeof process.stderr.write;
+  process.stdout.write = (() => true) as typeof process.stdout.write;
+  try {
+    const code = await botsCommand(["check", "--config", file]);
+    assert.notEqual(code, 0);
+  } finally {
+    process.stderr.write = stderr;
+    process.stdout.write = stdout;
+  }
+  assert.ok(errors.join("").includes('memory.ghost: no bot "ghost"'), errors.join(""));
+});
+
 test("a bad edit never replaces a good bots.json, and an unknown bot or word is refused before anything is written", async () => {
   const { file, base } = fixture();
   fs.writeFileSync(file, JSON.stringify({ ...base, memory: "oops" }));

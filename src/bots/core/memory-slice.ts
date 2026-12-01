@@ -32,6 +32,8 @@ export const PATTERN_CHANGED = "pattern_changed";
 export const promotionToken = (record: Pick<BrainMemory, "version" | "updatedAt" | "createdAt">): string => (record.version !== undefined ? `v${record.version}` : `t${record.updatedAt ?? record.createdAt}`);
 /** The error code of a write the Brain's own screen refused. */
 export const BOT_WRITE_REFUSED = "bot_write_refused";
+/** The words a session sees for that refusal: the tool error keeps the message, not the code, so the prompts quote this. */
+export const BOT_WRITE_REFUSAL = "The Brain refused this text";
 
 const refuse = (message = BOT_SLICE_REFUSAL) => Object.assign(new Error(message), { code: "invalid-request" });
 
@@ -234,7 +236,7 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     } catch (error) {
       // The route's own checks have passed by now: the Brain rejecting the write (the extension's `cloud_brain_rejected`, or `invalid-request` from an older one or an in-process route) is the write refused.
       const code = errorCodeOf(error);
-      if (code === "cloud_brain_rejected" || code === "invalid-request" || /^memory_/.test(code)) throw Object.assign(new Error((error as Error).message), { code: BOT_WRITE_REFUSED, cause: error });
+      if (code === "cloud_brain_rejected" || code === "invalid-request" || /^memory_/.test(code)) throw Object.assign(new Error(`${BOT_WRITE_REFUSAL}: ${(error as Error).message}`), { code: BOT_WRITE_REFUSED, cause: error });
       throw error;
     }
   };

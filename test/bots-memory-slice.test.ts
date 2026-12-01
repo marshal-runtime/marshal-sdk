@@ -6,6 +6,7 @@ import {
   BOT_LINK_REFUSAL,
   BOT_ROLE_REFUSAL,
   BOT_SLICE_REFUSAL,
+  BOT_WRITE_REFUSAL,
   BOT_WRITE_REFUSED,
   botMemoryStore,
   botMemoryStores,
@@ -249,7 +250,8 @@ test("a not-found knowledge.context in the host's real error shape is a missing 
 test("a Brain rejection of the write (cloud_brain_rejected, in the host's real error shape) maps to a fixed code on create and update, with the cause kept", async () => {
   const refused = hostError("cloud_brain_rejected", "memory.create failed: this Brain does not keep that text");
   const { store } = rig({ createError: refused, updateError: refused, records: mixed() });
-  const mapped = (error: unknown) => (error as { code?: string }).code === BOT_WRITE_REFUSED && (error as { cause?: unknown }).cause === refused;
+  // The message leads with the words the prompts quote: the tool error the model reads keeps the message, not the code.
+  const mapped = (error: unknown) => (error as { code?: string }).code === BOT_WRITE_REFUSED && (error as { cause?: unknown }).cause === refused && (error as Error).message.startsWith(`${BOT_WRITE_REFUSAL}: `);
   await assert.rejects(() => store().route.create(create()), mapped);
   await assert.rejects(() => store().route.update({ id: "episode", scopes: [], content: "x" }), mapped);
   // An older extension's invalid-request, a plain `code` (an in-process route) and a memory_* code are the same; any other failure keeps its own error.

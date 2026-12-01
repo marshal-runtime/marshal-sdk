@@ -152,13 +152,26 @@ export function botKitPlugin(options: { schedule?: string; root?: string } = {})
   /** `shape` is what makes the unit a different one (its schedule, its target); `enabled` is not part of it, or a pause would recreate it. */
   const unit = (source: string, shape: string, input: PluginUnit["input"]): PluginUnit => ({ source, triggerIndex: 0, signature: sha(source, KIT_VERSION, shape), input, role: "consolidator" });
   const units = (bot: LoadedBot, enabled: boolean): PluginUnit[] => {
-    if (!enabledFor(bot)) return [];
+    if (bot.entry.memory?.slice === false) return [];
     const name = bot.entry.identity?.displayName ?? bot.entry.id;
+    // The playbook switch stops consolidation and the page; the promotion poll stays, so an approved or expiring question still settles.
+    const promotion = unit("promotion", PROMOTION_POLL_SCHEDULE, { name: `${name} promotion`, job: { id: KIT_JOBS.promotion, input: { bot: bot.entry.id } }, triggerType: "schedule", schedule: PROMOTION_POLL_SCHEDULE, timezone: "UTC", enabled });
+    if (!enabledFor(bot)) return [promotion];
     return [
       unit("consolidate", schedule, { name: `${name} consolidate`, job: { id: KIT_JOBS.consolidate, input: { bot: bot.entry.id } }, triggerType: "schedule", schedule, timezone: "UTC", enabled }),
       unit("consolidateRun", KIT_EVENT, { name: `${name} consolidator`, extension: { id: BOT_KIT_IDENTITY, agent: "consolidator", input: { target: bot.entry.id } }, triggerType: "event", event: KIT_EVENT, eventMatch: { bot: bot.entry.id }, enabled }),
-      unit("promotion", PROMOTION_POLL_SCHEDULE, { name: `${name} promotion`, job: { id: KIT_JOBS.promotion, input: { bot: bot.entry.id } }, triggerType: "schedule", schedule: PROMOTION_POLL_SCHEDULE, timezone: "UTC", enabled }),
+      promotion,
     ];
+  };
+  /** An owner operation names its bot (the schema says so; this holds when a path does not validate input). */
+  const botOf = (call: { bot?: string }): string => {
+    if (!call.bot) throw new Error("bot is required.");
+    return call.bot;
+  };
+  /** The consolidator's operations stop once the owner turns the playbook off, also for a run already going. */
+  const consolidating = (context: BotHostContext, bot: string) => {
+    const loaded = context.bots.get(bot);
+    if (!loaded || !enabledFor(loaded)) throw Object.assign(new Error(`${bot}'s playbook is off; nothing is consolidated.`), { code: "playbook_off" });
   };
 
   const runRow = (context: BotHostContext, request: JobRequest, bot: string, state: "finished" | "failed", reason: string, outcome: "skipped" | "error"): RunRow => {
@@ -250,9 +263,11 @@ export function botKitPlugin(options: { schedule?: string; root?: string } = {})
       input: json({ additionalProperties: false, required: ["bot"], properties: { bot: BOT_NAME } }),
       output: PAGE_OUTPUT,
       run: async (call, context) => {
-        const loaded = context.bots.get(call.bot!)!;
+        const bot = botOf(call);
+        const loaded = context.bots.get(bot);
+        if (!loaded) throw new Error(`No bot ${bot} on this host.`);
         const playbook = enabledFor(loaded);
-        const page = await storeFor(context)(call.bot!).page();
+        const page = await storeFor(context)(bot).page();
         if (page.state === "none") return { playbook, state: "none" };
         if (page.state === "bad") return { playbook, state: "bad", problem: page.problem };
         const age = context.now().getTime() - Date.parse(page.page.compiledAt);
@@ -268,13 +283,16 @@ export function botKitPlugin(options: { schedule?: string; root?: string } = {})
       input: json({ additionalProperties: false, required: ["bot", "id"], properties: { bot: BOT_NAME, id: ID } }),
       output: RESTORE_OUTPUT,
       run: async (call, context) => {
-        const bot = call.bot!;
+        const bot = botOf(call);
+        const loaded = context.bots.get(bot);
+        if (!loaded) throw new Error(`No bot ${bot} on this host.`);
         const id = String(call.input.id ?? "");
         const store = storeFor(context)(bot);
         if (!store.route.restore) throw new Error("This Brain does not offer restore.");
         const restored = await store.route.restore({ id });
         // The id and version only, never the row's text.
-        await recordConsolidation(context, { bot, phase: "restore", by: call.by === "host" ? context.bots.get(bot)!.entry.owner : call.by, reason: `restored ${restored.id}${restored.version === undefined ? "" : ` (version ${restored.version})`}` });
+        // An owner operation acts as the owner, from the link or from a session on the host; the session is named beside it.
+        await recordConsolidation(context, { bot, phase: "restore", by: loaded.entry.owner, ...(call.sessionId ? { sessionId: call.sessionId } : {}), reason: `restored ${restored.id}${restored.version === undefined ? "" : ` (version ${restored.version})`}` });
         return { id: restored.id, ...(restored.version === undefined ? {} : { version: restored.version }) };
       },
     },
@@ -288,8 +306,9 @@ export function botKitPlugin(options: { schedule?: string; root?: string } = {})
       run: async (call, context) => {
         if (typeof call.input.enabled !== "boolean") throw new Error("enabled must be true or false.");
         if (!context.setPlaybook) throw new Error("This host cannot change the playbook switch while running.");
-        await context.setPlaybook(call.bot!, call.input.enabled);
-        return { bot: call.bot!, playbook: call.input.enabled };
+        const bot = botOf(call);
+        await context.setPlaybook(bot, call.input.enabled);
+        return { bot, playbook: call.input.enabled };
       },
     },
     "marshal.bots.memory.list": {
@@ -302,6 +321,7 @@ export function botKitPlugin(options: { schedule?: string; root?: string } = {})
       output: LIST_OUTPUT,
       run: async (call, context) => {
         if (!call.sessionId) throw new Error("memory.list needs a calling session.");
+        consolidating(context, call.bot!);
         return listForConsolidator(context, { bot: call.bot!, sessionId: call.sessionId }, describeOf(context), runs, (bot, reason, text) => gapOnce(context, bot, reason, text));
       },
     },
@@ -316,6 +336,7 @@ export function botKitPlugin(options: { schedule?: string; root?: string } = {})
       output: APPLY_OUTPUT,
       run: async (call, context) => {
         if (!call.sessionId) throw new Error("memory.apply needs a calling session.");
+        consolidating(context, call.bot!);
         return applyForConsolidator(context, { bot: call.bot!, sessionId: call.sessionId, plan: call.input.plan }, describeOf(context), runs);
       },
     },

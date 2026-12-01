@@ -48,7 +48,9 @@ export const linkPorts: MemoryCliPorts = {
 };
 
 /** Writes `bots.json` with one bot's `memory.<bot>.playbook`, atomically (a temp file in the same folder, then rename). Other keys and their order stay. */
-export function writePlaybookSwitch(file: string, bot: string, enabled: boolean): void {
+export function writePlaybookSwitch(given: string, bot: string, enabled: boolean): void {
+  // A symlinked bots.json (kept in a repo or a mounted folder) is edited where it really lives, so the link stays a link.
+  const file = fs.realpathSync(given);
   // A file that is not a valid config is the owner's to fix first; the edit does not repair it.
   readBotsConfig(file);
   const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
@@ -112,6 +114,11 @@ export async function memoryCommand(args: readonly string[], configFile: string,
       await ports.invoke(config, "marshal.bots.memory.playbook", { bot, enabled });
       out.write(`The running host applied it: ${bot}'s consolidation and playbook page are ${enabled ? "on" : "off"} now.\n`);
     } catch (error) {
+      // A host that took the call but answered late may have applied it: say so instead of "next start".
+      if (error instanceof LinkError && error.code === "timeout") {
+        out.write(`The host did not answer in time; bots.json is written, and the running host may or may not have applied it (\`bots memory ${bot} page\` shows the playbook flag).\n`);
+        return 0;
+      }
       // Only a host that cannot be reached means "next start"; a host that answered and refused is an error the owner must see.
       const unreached = error instanceof LinkError ? error.status === 0 : !(error instanceof HostRefused);
       if (!unreached) throw new Error(`bots.json was written, but the running host refused the change: ${(error as Error).message}`);

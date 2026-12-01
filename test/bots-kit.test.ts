@@ -943,6 +943,27 @@ test("restore is refused outside the bot's slice, for another bot's row and for 
   await assert.rejects(() => owner(r, "restore", { id: "nothing" }), /No memory nothing/);
 });
 
+test("a consolidator already running when the owner turns the playbook off writes nothing more", async () => {
+  const r = rig();
+  const a = r.seed(EPISODE, "older");
+  const b = r.seed(EPISODE, "newer");
+  await r.list();
+  (r.context.bots.get("databot")!.entry as { memory?: { playbook?: boolean } }).memory = { playbook: false };
+  await assert.rejects(() => r.apply(plan([{ op: "retire", id: a.id, newerId: b.id }])), (error: unknown) => (error as { code?: string }).code === "playbook_off");
+  await assert.rejects(() => r.list("s2"), (error: unknown) => (error as { code?: string }).code === "playbook_off");
+  assert.equal(r.writes().length, 0);
+});
+
+test("an owner operation without a bot is refused plainly, and a restore from a host session is recorded as the owner with the session beside it", async () => {
+  const r = rig();
+  await assert.rejects(() => r.plugin.operations!["marshal.bots.memory.page"]!.run({ by: "host", input: {} } as never, r.context), /bot is required/);
+  const row = r.seed(EPISODE, "an episode", { retiredAt: "2026-12-01T00:00:00.000Z" });
+  await r.plugin.operations!["marshal.bots.memory.restore"]!.run({ bot: "databot", by: "sess-desk", sessionId: "sess-desk", input: { bot: "databot", id: row.id } } as never, r.context);
+  const ledger = r.ledgerRows.find((each) => each.kind === "consolidation") as { by?: string; sessionId?: string };
+  assert.equal(ledger.by, OWNER);
+  assert.equal(ledger.sessionId, "sess-desk");
+});
+
 test("playbook off and on go to the host's switch; a host without one, or a value that is not a boolean, is an error", async () => {
   const r = rig();
   const set: [string, boolean][] = [];
@@ -1013,7 +1034,7 @@ test("each bot gets a consolidate job (02:30 UTC by default, or the config's), t
   assert.notEqual(custom.signature, units[0]!.signature, "a new schedule is a different unit");
   assert.ok(declaredUnits(loaded(), false, [plugin]).filter((unit) => unit.source.startsWith("consolidate")).every((unit) => unit.input.enabled === false));
   assert.equal(declaredUnits(loaded(), false, [plugin]).find((unit) => unit.source === "consolidate")!.signature, units[0]!.signature, "a pause does not change a unit's signature");
-  assert.equal(declaredUnits(loaded({ memory: { playbook: false } }), true, [plugin]).filter((unit) => ["consolidate", "consolidateRun", "promotion"].includes(unit.source)).length, 0);
+  assert.deepEqual(declaredUnits(loaded({ memory: { playbook: false } }), true, [plugin]).filter((unit) => ["consolidate", "consolidateRun", "promotion"].includes(unit.source)).map((unit) => unit.source), ["promotion"], "the playbook switch keeps the promotion poll");
   assert.equal(declaredUnits(loaded({ memory: { slice: false } }), true, [plugin]).filter((unit) => ["consolidate", "consolidateRun", "promotion"].includes(unit.source)).length, 0, "no slice, no consolidation");
   assert.deepEqual(run.eventMatch, { bot: "databot" }, "the consolidator's event starts this bot's only");
 });

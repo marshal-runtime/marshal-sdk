@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { BOT_LAYER_MAX_CHARS, botPromptLayer } from "../src/bots/host/prompt-layer.js";
 import { slackFrontPlugin } from "../src/bots/host/slack/front.js";
 import { botKitPlugin, PLAYBOOK_LINE } from "../src/bots/kit/index.js";
-import { BOT_LINK_REFUSAL } from "../src/bots/core/memory-slice.js";
+import { BOT_FENCE_REFUSAL, BOT_LINK_REFUSAL, BOT_WRITE_REFUSAL } from "../src/bots/core/memory-slice.js";
 import { loadedBot, tmpDir, tokenFile } from "./slack-fakes.js";
 
 const prompts = (name: string) => fs.readFileSync(path.join("extensions", "databot", "prompts", `${name}.md`), "utf8");
@@ -22,10 +22,14 @@ test("the investigator saves an episode only after linking it: a search with kin
 });
 
 test("the investigator and the watcher say what to do on each refusal the slice route gives", () => {
-  assert.match(BOT_LINK_REFUSAL, /^Link it to what it is about/);
+  // The prompts quote the words the model sees in the tool error: a code (bot_write_refused) never reaches it.
+  const link = BOT_LINK_REFUSAL.split(":")[0]!;
+  const fence = BOT_FENCE_REFUSAL.replace(/\.$/, "");
   const investigator = prompts("investigator");
-  for (const refusal of ["Link it to what it is about", "A bot changes only its own slice", "bot_write_refused"]) assert.ok(investigator.includes(refusal), refusal);
-  assert.match(prompts("watcher"), /Link it to what it is about/);
+  for (const refusal of [link, fence, BOT_WRITE_REFUSAL]) assert.ok(investigator.includes(`"${refusal}"`), refusal);
+  assert.ok(!investigator.includes("bot_write_refused"));
+  const watcher = prompts("watcher");
+  for (const refusal of [link, BOT_WRITE_REFUSAL]) assert.ok(watcher.includes(`"${refusal}"`), refusal);
 });
 
 test("the watcher saves an episode only for a new incident or a new failure signature, never one per tick", () => {

@@ -575,7 +575,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
               roleOf,
               ownerOf: (name) => bots.get(name)!.entry.owner,
               describe: describeCapability,
-              playbookOf: (name) => bots.get(name)?.entry.memory?.playbook !== false,
+              playbookOf: (name) => bots.get(name)?.entry.memory?.slice !== false && bots.get(name)?.entry.memory?.playbook !== false,
               onOpeningProblem: (name, reason) => {
                 log(`bot ${name}: playbook page not used (${reason})`);
                 // The work and chat stores each notice a bad page: the desk hears it once per bot and host start.

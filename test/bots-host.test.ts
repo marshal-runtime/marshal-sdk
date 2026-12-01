@@ -905,7 +905,7 @@ test("bot host: the playbook line reaches a work session; bots.json memory.<bot>
   const config = parseBotsConfig({ ...off.config, memory: { fx: { playbook: false } } });
   const seenOff = backend();
   const hostOff = await createBotHost({ config, query: seenOff.query, now: clock().now, kit: false, startScheduler: false, env: {} });
-  assert.equal(kitUnits(hostOff).length, 0, "no consolidate, consolidator or promotion unit");
+  assert.deepEqual(kitUnits(hostOff).map((automation) => automation.labels?.botSource), ["promotion"], "no consolidate or consolidator unit; the promotion poll stays");
   const [sessionOff] = (await hostOff.api.runNow("fx", { routine: "r1" })).sessionIds;
   await idle(hostOff, sessionOff!);
   assert.doesNotMatch(JSON.stringify(seenOff.seen.options[0]!.systemPrompt ?? ""), /Your playbook/);
@@ -928,7 +928,7 @@ test("bot host: the owner's live playbook switch removes and restores the consol
   assert.equal(kitUnits(botHost).length, 3);
   const off = (await botHost.host.invoke("marshal.bots.memory.playbook", { bot: "fx", enabled: false })) as { success: boolean; playbook?: boolean };
   assert.deepEqual(off, { success: true, bot: "fx", playbook: false });
-  assert.equal(kitUnits(botHost).length, 0);
+  assert.deepEqual(kitUnits(botHost).map((automation) => automation.labels?.botSource), ["promotion"]);
   assert.equal(botHost.bots.get("fx")!.entry.memory?.playbook, false);
   const on = (await botHost.host.invoke("marshal.bots.memory.playbook", { bot: "fx", enabled: true })) as { success: boolean };
   assert.equal(on.success, true);

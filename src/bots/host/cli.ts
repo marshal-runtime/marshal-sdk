@@ -23,10 +23,14 @@ export async function botsCommand(args: readonly string[]): Promise<number> {
   try {
     if (command === "check") {
       const config = readBotsConfig(configPath(rest));
+      const ids = new Set<string>();
       for (const packageRoot of config.packages) {
         const declared = readExtensionBots(packageRoot);
+        for (const bot of declared.bots) ids.add(bot.id);
         log(`${declared.identity}@${declared.version}: ${declared.bots.map((bot) => bot.id).join(", ") || "no bots"}`);
       }
+      // The same rule `serve` applies: a memory key names a bot the packages declare.
+      for (const name of Object.keys(config.memory ?? {})) if (!ids.has(name)) throw new Error(`bots.json: memory.${name}: no bot "${name}" in the packages.`);
       return 0;
     }
     if (command === "serve") {
