@@ -35,7 +35,7 @@ export interface BotsApi {
    * Runs one of the bot's routines, or one of its host jobs (`kpi:<id>`, `reportCard`, `budgetDaily`), now; refused
    * while the bot is paused (Fable r2 M8).
    */
-  runNow(bot: string, target: { routine: string } | { job: string }): Promise<{ sessionIds: string[] }>;
+  runNow(bot: string, target: { routine: string } | { job: string }): Promise<{ sessionIds: string[]; job?: string }>;
   state: {
     get(bot: string, key: string): Promise<unknown>;
     put(bot: string, key: string, value: unknown): Promise<void>;
@@ -107,13 +107,13 @@ const OPERATIONS: Record<string, { title: string; description: string; caller: C
     output: result({ bot: { type: "string" }, paused: { type: "boolean" } }),
   },
   "marshal.bots.runNow": {
-    title: "Run a bot routine now",
+    title: "Run a bot routine or job now",
     description:
-      "Starts one of the bot's routines now (its first trigger's automation), or one of its host jobs (job: kpi:<id>, reportCard or budgetDaily). Give exactly one of routine and job. Refused while the bot is paused. Host and owner only.",
+      "Starts one of the bot's routines now (its first trigger's automation; answers the session id), or runs one of its host jobs to the end (job: kpi:<id>, reportCard or budgetDaily; answers the job's automation id and no session, and fails when the job fails). Give exactly one of routine and job. Refused while the bot is paused. Host and owner only.",
     caller: "owner",
     risk: "medium",
-    input: input({ bot: BOT, routine: { type: "string", minLength: 1, maxLength: 64 }, job: { type: "string", minLength: 1, maxLength: 96 } }, ["bot"]),
-    output: result({ sessionIds: { type: "array", items: { type: "string" } } }),
+    input: input({ bot: BOT, routine: { type: "string", minLength: 1, maxLength: 64 }, job: { type: "string", pattern: "^(kpi:[a-z0-9][a-z0-9_.-]{0,63}|reportCard|budgetDaily)$" } }, ["bot"]),
+    output: result({ sessionIds: { type: "array", items: { type: "string" } }, job: { type: "string" } }),
   },
   "marshal.bots.self": {
     title: "This bot's standing",

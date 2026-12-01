@@ -9,7 +9,7 @@ import type { SessionRecord } from "../src/session-store.js";
 import { createBotHost, type BotHost } from "../src/bots/host/bot-host.js";
 import { claudeLaunchOptions, ClaudeTokenError } from "../src/bots/host/claude-launch.js";
 import { parseBotsConfig, type BotsConfig } from "../src/bots/host/config.js";
-import { stateKeyProblem } from "../src/bots/host/capabilities.js";
+import { createBotsProvider, stateKeyProblem } from "../src/bots/host/capabilities.js";
 import { botCanUseTool, botPreToolUseHook, decideBotCall, prepareBotEnvironment, type BotSessionInfo } from "../src/bots/host/guards.js";
 import { botPromptLayer, BOT_LAYER_MAX_CHARS } from "../src/bots/host/prompt-layer.js";
 import type { CostRow, KpiRow, RunRow } from "../src/bots/types.js";
@@ -309,6 +309,7 @@ test("bot host: reconcile is idempotent across a restart, and a pause survives i
   assert.equal(result.created.length, 0);
   assert.equal(result.deleted.length, 0);
   await assert.rejects(second.api.runNow("fx", { routine: "r1" }), /paused/);
+  await assert.rejects(second.api.runNow("fx", { job: "kpi:k1" }), /paused/, "a paused bot's jobs are refused too");
   await second.api.resume("fx", "test");
   assert.ok(second.host.automations.list().filter((automation) => automation.labels?.bot === "fx").every((automation) => automation.enabled));
   const list = await second.api.list();
@@ -388,7 +389,13 @@ test("bot host: a missing token fails the run and raises one gap on the bot's de
 test("bot host: the KPI job writes a kpi row; self reports it", async () => {
   const { config } = setup();
   const botHost = await start(config, backend().query);
-  await botHost.api.runNow("fx", { job: "kpi:k1" });
+  assert.deepEqual(await botHost.api.runNow("fx", { job: "kpi:k1" }), { sessionIds: [], job: botHost.host.automations.list().find((automation) => automation.labels?.botSource === "kpi:k1")!.id });
+  await assert.rejects(botHost.api.runNow("fx", { job: "routine:r1" }), /not a bot job/);
+  await assert.rejects(botHost.api.runNow("fx", { job: "kpi:nope" }), /has no job kpi:nope/);
+  const provider = createBotsProvider(botHost.api);
+  const call = async (input: unknown) => ((await provider.invoke("marshal.bots.runNow", input, {} as never)) as { output: { success: boolean; error?: string } }).output;
+  assert.match((await call({ bot: "fx", routine: "r1", job: "kpi:k1" })).error ?? "", /exactly one/);
+  assert.match((await call({ bot: "fx" })).error ?? "", /exactly one/);
   await settle();
   const kpis = (await botHost.ledger.query({ kinds: ["kpi"] })) as KpiRow[];
   assert.equal(kpis.length, 1);

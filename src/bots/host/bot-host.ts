@@ -358,13 +358,19 @@ export async function createBotHost(options: BotHostOptions): Promise<BotHost> {
     runNow: async (name, target) => {
       requireBot(name);
       if (paused.get(name)) throw new Error(`Bot ${name} is paused; resume it first.`);
+      if ("job" in target && !/^(kpi:[a-z0-9][a-z0-9_.-]{0,63}|reportCard|budgetDaily)$/.test(target.job)) throw new Error(`${target.job} is not a bot job (kpi:<id>, reportCard or budgetDaily).`);
       const source = "routine" in target ? `routine:${target.routine}` : target.job;
       const automation = host!.automations
         .list()
         .filter((each) => each.labels?.bot === name && each.labels?.botSource === source)
         .sort((left, right) => Number(left.labels?.botTrigger ?? 0) - Number(right.labels?.botTrigger ?? 0))[0];
       if (!automation) throw new Error(`Bot ${name} has no ${"routine" in target ? `routine ${target.routine}` : `job ${target.job}`}.`);
-      return { sessionIds: [await host!.automations.runNow(automation.id)] };
+      const started = await host!.automations.runNow(automation.id);
+      if ("routine" in target) return { sessionIds: [started] };
+      // A job runs to the end inside runNow; its failure is only the automation's lastError, so pass it on.
+      const failure = host!.automations.get(automation.id)?.lastError;
+      if (failure) throw new Error(`Job ${target.job} of ${name} failed: ${failure}`);
+      return { sessionIds: [], job: automation.id };
     },
     state: {
       get: (bot, key) => runState.get(bot, key),
