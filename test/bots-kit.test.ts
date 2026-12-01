@@ -954,6 +954,19 @@ test("a consolidator already running when the owner turns the playbook off write
   assert.equal(r.writes().length, 0);
 });
 
+test("a playbook turned off during the nightly run is recorded, with no failure gap on the desk", async () => {
+  const r = rig();
+  r.seed(EPISODE, "an episode");
+  const automations = r.context.host.automations as { runNow: (id: string) => Promise<string> };
+  automations.runNow = async () => {
+    (r.context.bots.get("databot")!.entry as { memory?: { playbook?: boolean } }).memory = { playbook: false };
+    return "sess-consolidator";
+  };
+  await r.job("bot.consolidate");
+  assert.equal(r.gaps.length, 0);
+  assert.ok(r.ledgerRows.some((row) => row.kind === "consolidation" && row.phase === "noplan" && /turned off/.test(String((row as { reason?: string }).reason))));
+});
+
 test("an owner operation without a bot is refused plainly, and a restore from a host session is recorded as the owner with the session beside it", async () => {
   const r = rig();
   await assert.rejects(() => r.plugin.operations!["marshal.bots.memory.page"]!.run({ by: "host", input: {} } as never, r.context), /bot is required/);

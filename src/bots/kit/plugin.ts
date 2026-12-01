@@ -248,6 +248,12 @@ export function botKitPlugin(options: { schedule?: string; root?: string } = {})
     const record = runs.get(sessionId);
     runs.delete(sessionId);
     if (!record?.closed) {
+      const now = context.bots.get(bot);
+      // The owner turned the playbook off while it ran: the refused plan is what they asked for, not a failure for the desk.
+      if (!now || !enabledFor(now)) {
+        await recordConsolidation(context, { bot, phase: "noplan", sessionId, reason: "the playbook was turned off during the run" });
+        return;
+      }
       const reason = outcome === "timeout" ? "the consolidator did not finish in time" : "the consolidator ended without applying a plan";
       await recordConsolidation(context, { bot, phase: "noplan", sessionId, reason });
       await context.gap(bot, `${bot}'s nightly consolidation: ${reason}; nothing was written.`);
