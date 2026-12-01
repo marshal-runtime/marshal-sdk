@@ -124,7 +124,7 @@ export function declaredUnits(bot: LoadedBot, enabled: boolean, plugins: readonl
         source: unit.source,
         triggerIndex: unit.triggerIndex,
         signature: unit.signature,
-        input: { ...unit.input, labels: { ...botLabels(bot, unit.source, unit.triggerIndex), [BOT_ROLE_LABEL]: unit.role } } as AutomationInput,
+        input: { ...unit.input, labels: { ...botLabels(bot, unit.source, unit.triggerIndex), [BOT_ROLE_LABEL]: unit.role } },
       });
     }
   }

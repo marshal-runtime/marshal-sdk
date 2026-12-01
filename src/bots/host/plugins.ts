@@ -1,4 +1,4 @@
-import type { JobRequest } from "../../automations.js";
+import type { AutomationInput, JobRequest } from "../../automations.js";
 import type { MarshalHost } from "../../host.js";
 import type { SessionRecord } from "../../session-store.js";
 import type { BotRole, LedgerStore, RunStateStore } from "../types.js";
@@ -32,8 +32,8 @@ export interface PluginUnit {
   source: string;
   triggerIndex: number;
   signature: string;
-  /** `AutomationInput` without labels: reconcile adds the bot's labels plus `botRole`. */
-  input: Record<string, unknown>;
+  /** Without labels: reconcile adds the bot's labels plus `botRole`. */
+  input: Omit<AutomationInput, "labels">;
   role: BotRole;
 }
 
