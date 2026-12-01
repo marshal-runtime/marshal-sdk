@@ -459,8 +459,8 @@ test("bot host: reconcile is idempotent across a restart, and a pause survives i
   const { config } = setup();
   const first = await start(config, backend().query);
   const ids = first.host.automations.list().filter((automation) => automation.labels?.bot === "fx").map((automation) => automation.id).sort();
-  // r1: one schedule trigger; k1; reportCard; budgetDaily.
-  assert.equal(ids.length, 4);
+  // r1: one schedule trigger; k1; reportCard; budgetDaily; and the memory kit's consolidate, consolidateRun and promotion.
+  assert.equal(ids.length, 7);
   await first.api.pause("fx", "test");
   assert.ok(first.host.automations.list().filter((automation) => automation.labels?.bot === "fx").every((automation) => !automation.enabled));
   await assert.rejects(start(config, backend().query), /Another bot host/, "a second host on the same state root is refused");
