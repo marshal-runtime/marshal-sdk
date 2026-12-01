@@ -27,6 +27,8 @@ test("databot: the watcher posts the opened line and the investigator the closed
   assert.match(prompt("watcher"), /marshal\.bots\.channel\.post \{text: "Opened incident/);
   assert.match(prompt("investigator"), /marshal\.bots\.channel\.post \{text: "Closed incident/);
   assert.doesNotMatch(prompt("investigator"), /no messages,/);
+  for (const name of ["watcher", "investigator"]) assert.match(prompt(name), /If your rules say you speak in Slack/, `${name} posts only as a Slack bot`);
+  assert.match(prompt("watcher"), /other than `marshal\.bots\.channel\.post` fails/, "a failed post doesn't stop the watcher");
 });
 
 test("bot prompt: a chat session keeps its reply-only line whether or not the bot speaks in Slack", () => {
