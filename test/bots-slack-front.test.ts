@@ -227,6 +227,16 @@ test("while the bot is paused a mention gets 'paused' and starts nothing", async
   await deliver(dm("UOWN"));
   assert.equal(context.emitted.length, 0);
   assert.match(slack.of("chat.postMessage").at(-1)!.body.text, /Fixture is paused/);
+  // E22 live: a top-level mention's notice must not go into the mention's own empty thread, where Slack doesn't show it.
+  await deliver(mention("UOWN", "<@UBOT> how are the tests?", { ts: "7.7" }));
+  const topLevel = slack.of("chat.postEphemeral").at(-1)!.body;
+  assert.match(String(topLevel.text), /Fixture is paused/);
+  assert.equal(topLevel.thread_ts, undefined, "top-level mention: the ephemeral goes to the channel");
+  assert.equal(topLevel.channel, "CWORK");
+  await deliver(mention("UOWN", "<@UBOT> and now?", { ts: "8.8", thread_ts: "7.7" }), "EvThreaded");
+  const threaded = slack.of("chat.postEphemeral").at(-1)!.body;
+  assert.equal(threaded.thread_ts, "7.7", "a mention inside a thread keeps its notice in that thread");
+  assert.equal(context.emitted.length, 0);
 });
 
 test("one session at a time per thread; the second gets 'Still on your last message'", async () => {

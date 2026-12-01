@@ -372,7 +372,7 @@ export class BotSlackFront {
       const destination = this.destinationOf(eventId, record);
       // A refusal in a channel is visible only to the sender; in a DM or a slash response it is already private.
       return this.sender
-        .send(destination, text, { origin: "host", ...(kind === "mention" ? { ephemeralTo: input.user } : {}) })
+        .send(destination, text, { origin: "host", ...(kind === "mention" ? { ephemeralTo: input.user, ...(input.threadTs === input.messageTs ? { unthreaded: true } : {}) } : {}) })
         .catch((error: unknown) => this.context.log(`slack ${this.bot.entry.id}: notice failed (${error instanceof SlackSendError ? error.code : String(error)})`));
     };
     if (!verdict.ok) {

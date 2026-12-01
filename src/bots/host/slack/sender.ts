@@ -44,6 +44,8 @@ export interface SendOptions {
   blocks?: unknown[];
   /** Post visible only to this user (channel and event destinations). */
   ephemeralTo?: string;
+  /** An ephemeral notice about a top-level message goes to the channel, not into the message's own empty thread, where Slack doesn't show it. */
+  unthreaded?: boolean;
 }
 
 /** Slack's own escaping: `&`, `<` and `>` become entities, so a model can't write a mention, a link or a channel broadcast. */
@@ -119,7 +121,8 @@ export class SlackSender {
   private async post(target: Record<string, unknown>, text: string, options: SendOptions, ephemeralUser?: string): Promise<{ channel?: string; ts?: string }> {
     const common = { ...target, text, unfurl_links: false, unfurl_media: false, ...(options.blocks ? { blocks: options.blocks } : {}) };
     if (options.ephemeralTo) {
-      await this.api.call("chat.postEphemeral", { ...common, user: options.ephemeralTo || ephemeralUser });
+      const { thread_ts: _thread, ...channelOnly } = common as typeof common & { thread_ts?: unknown };
+      await this.api.call("chat.postEphemeral", { ...(options.unthreaded ? channelOnly : common), user: options.ephemeralTo || ephemeralUser });
       return {};
     }
     const response = await this.api.call<{ channel?: string; ts?: string }>("chat.postMessage", common);
