@@ -42,12 +42,14 @@ export function botBroker(
   rules: Readonly<Record<string, BotToolRule>> = {},
   /** A bot whose memory writes are off (r4 N9.2: the Brain caller is not its owner). */
   blocked?: (bot: string) => boolean,
+  /** Plugin operations and rules that write memory (`writesMemory`), refused with remember and forget while `blocked`. */
+  memoryWriters: ReadonlySet<string> = new Set(),
 ): PermissionBroker {
   return {
     decide(check) {
       const info = botOf(callerSessionId(check.context as never));
       if (!info) return { decision: "allow" };
-      if (MEMORY_WRITE_TOOLS.has(check.capability.name) && blocked?.(info.bot)) {
+      if ((MEMORY_WRITE_TOOLS.has(check.capability.name) || memoryWriters.has(check.capability.name)) && blocked?.(info.bot)) {
         log?.(`bot ${info.bot}: denied ${check.capability.name} (bot_owner_mismatch)`);
         return { decision: "deny", reason: "This bot's memory writes are off: the Brain's signed-in person is not the bot's owner.", code: "bot_owner_mismatch" };
       }
