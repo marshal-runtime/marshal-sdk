@@ -3,6 +3,8 @@ import path from "node:path";
 
 import { z } from "zod";
 
+import { realPathOf } from "./guards.js";
+
 const absolute = z.string().min(1).refine((value) => path.isAbsolute(value), "must be an absolute path");
 
 /** `bots.json` (DESIGN C1). Unknown keys fail; the token itself is never in config, only the file that holds it. */
@@ -76,4 +78,35 @@ export function parseBotsConfig(raw: unknown, where = "bots.json"): BotsConfig {
     throw new Error(`${where}: ${issue?.path.join(".") || "(root)"}: ${issue?.message ?? "invalid"}`);
   }
   return parsed.data;
+}
+
+/** One bot's `slack` entry (v3 C8). */
+export type SlackBotConfig = NonNullable<BotsConfig["slack"]>[string];
+
+/**
+ * N6 (Fable r4): what the host keeps secret or writes (`stateRoot`, the token files, the Brain credentials) must not sit
+ * under a root a bot session's native `Read` can reach. Links are resolved where the path exists. One sentence per problem.
+ */
+export function configPathProblems(config: BotsConfig, readRoots: readonly string[]): string[] {
+  const guarded: [string, string | undefined][] = [
+    ["stateRoot", config.stateRoot],
+    ["claude.tokenFile", config.claude.tokenFile],
+    ["link.tokenFile", config.link?.tokenFile],
+    ["brain.credentialsFile", config.brain?.credentialsFile],
+    ...Object.entries(config.slack ?? {}).flatMap(([bot, slack]): [string, string][] => [
+      [`slack.${bot}.botTokenFile`, slack.botTokenFile],
+      [`slack.${bot}.appTokenFile`, slack.appTokenFile],
+    ]),
+  ];
+  const problems: string[] = [];
+  for (const [label, value] of guarded) {
+    if (!value) continue;
+    const real = realPathOf(value);
+    const root = readRoots.find((candidate) => {
+      const base = realPathOf(candidate);
+      return real === base || real.startsWith(`${base}${path.sep}`);
+    });
+    if (root) problems.push(`${label} (${value}) is under the read root ${root}; a bot session could read it.`);
+  }
+  return problems;
 }
