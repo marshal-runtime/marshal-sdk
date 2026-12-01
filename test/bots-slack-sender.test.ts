@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
-import { SlackApi, SlackError } from "../src/bots/host/slack/api.js";
+import { formBody, requestShape, SlackApi, SlackError } from "../src/bots/host/slack/api.js";
 import { Destination, escapeForSlack, MAX_POST_CHARS, SlackSender, SlackSendError } from "../src/bots/host/slack/sender.js";
 import { tokenProblem } from "../src/bots/host/slack/scan.js";
 import { HostSlackStore } from "../src/bots/host/slack/store.js";
@@ -135,4 +135,16 @@ test("reserved prefixes keep sessions out of the host store: read, write and lis
   for (const prefix of ["host", "host/", "host/slack", "slack", "slack/"]) assert.match(stateKeyProblem(prefix, "prefix", reserved) ?? "", /belong to the bot host/, `list ${prefix}`);
   assert.equal(stateKeyProblem("ext/incidents/a", "read", reserved), undefined);
   assert.equal(stateKeyProblem("hosting/x", "read", reserved), undefined);
+});
+
+test("every Web API call goes as a form, so read methods such as bots.info and users.info see their arguments", async () => {
+  const seen: { method: string; form?: boolean }[] = [];
+  const api = new SlackApi({ botToken: "t", appToken: "a", transport: async (request) => (seen.push({ method: request.method, form: request.form }), { status: 200, json: { ok: true } }) });
+  for (const method of ["bots.info", "users.info", "conversations.replies", "chat.postMessage", "auth.test"]) await api.call(method, { bot: "B1" });
+  assert.deepEqual(seen.map((call) => call.form), [true, true, true, true, true]);
+  const body = new URLSearchParams(formBody({ bot: "B1", unfurl_links: false, blocks: [{ type: "section" }], skipped: undefined, empty: null }));
+  assert.deepEqual(Object.fromEntries(body), { bot: "B1", unfurl_links: "false", blocks: '[{"type":"section"}]' });
+  // What the https transport sends: a form for a Web API call, JSON for a response_url.
+  assert.deepEqual(requestShape({ form: true, body: { bot: "B1" } }), { contentType: "application/x-www-form-urlencoded", body: "bot=B1" });
+  assert.deepEqual(requestShape({ body: { text: "hi" } }), { contentType: "application/json; charset=utf-8", body: '{"text":"hi"}' });
 });
