@@ -224,7 +224,7 @@ test("a Slack turn: chat reads with low-risk capabilities only, replies once, an
 test("N9.2: when the Brain's caller is not the bot's owner, a gap is raised and memory writes are refused", async () => {
   const { config } = setup({ caller: "stranger@example.com" });
   const work = backend([{ target: "marshal.tool.remember", input: { fact: "x" } }, { target: "marshal.bots.fxmem.apply" }]);
-  const SCHEMA = { type: "object", additionalProperties: true };
+  const SCHEMA = { type: "object", properties: { wrote: { type: "boolean" } }, additionalProperties: false };
   const memoryPlugin = {
     id: "fxmem",
     operations: { "marshal.bots.fxmem.apply": { title: "Apply", description: "Writes memory.", caller: "bot", risk: "low", roles: ["work"], writesMemory: true, input: SCHEMA, output: SCHEMA, run: async () => ({ wrote: true }) } },
