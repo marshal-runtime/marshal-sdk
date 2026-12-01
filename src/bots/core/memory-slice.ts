@@ -28,6 +28,8 @@ export const BOT_LINK_REFUSAL = "Link it to what it is about: knowledge.search w
 export const BOT_ROLE_REFUSAL = "This session may read memory but not change it.";
 /** The error code of a promotion whose pattern changed after the owner was asked. */
 export const PATTERN_CHANGED = "pattern_changed";
+/** The code of a promotion refused because none of the pattern's links can be opened by the Brain. */
+export const PROMOTION_UNLINKED = "promotion_unlinked";
 /** What a promotion is bound to: the pattern's version, or its last change when the Brain returns no version. */
 export const promotionToken = (record: Pick<BrainMemory, "version" | "updatedAt" | "createdAt">): string => (record.version !== undefined ? `v${record.version}` : `t${record.updatedAt ?? record.createdAt}`);
 /** The error code of a write the Brain's own screen refused. */
@@ -205,6 +207,40 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     links
       ?.map((link) => (typeof link.nodeId === "string" ? { ...link, nodeId: normalizeNodeId(link.nodeId) } : link))
       .filter((link) => link.nodeId !== "");
+  const pathCache = new Set<string>();
+  /** Whether the Brain opens a path link as indexed code: a traverse starts from a link's path the way it does from a node id. */
+  const pathResolves = async (path: string): Promise<boolean> => {
+    if (pathCache.has(path)) return true;
+    let answer: unknown;
+    try {
+      answer = await context.call("knowledge.context", { target: { kind: "code", path } });
+    } catch (error) {
+      if (NOT_FOUND_CODES.has(errorCodeOf(error))) return false;
+      throw error;
+    }
+    const found = answerNode(answer) === "node";
+    if (found) pathCache.add(path);
+    return found;
+  };
+  /**
+   * The links a traverse can start from: a node or path link that does not resolve (a memory id, a node gone or mistyped, an
+   * unindexed path) fails the whole traverse, so it is left out. Other kinds (a person, a session) are not walked and are kept.
+   * Checked five at a time.
+   */
+  const openableLinks = async (links: readonly BrainMemoryLink[]): Promise<BrainMemoryLink[]> => {
+    const given = storedLinks(links) ?? [];
+    const open: boolean[] = [];
+    for (let at = 0; at < given.length; at += 5) {
+      open.push(
+        ...(await Promise.all(
+          given.slice(at, at + 5).map((link) =>
+            typeof link.nodeId === "string" && link.nodeId ? resolves(link.nodeId) : typeof link.path === "string" && link.path ? pathResolves(link.path) : Promise.resolve(true),
+          ),
+        )),
+      );
+    }
+    return given.filter((_, index) => open[index]);
+  };
   const requireLink = async (links: readonly BrainMemoryLink[] | undefined) => {
     for (const link of links ?? []) if (typeof link.nodeId === "string" && link.nodeId && (await resolves(link.nodeId))) return;
     throw refuse(BOT_LINK_REFUSAL);
@@ -271,6 +307,9 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     const pattern = (await fenced(input.patternId))!;
     if (tierOf(pattern.scope) !== "pattern") throw refuse(BOT_FENCE_REFUSAL);
     if (promotionToken(pattern) !== input.expect) throw Object.assign(new Error("The pattern changed since the question was asked."), { code: PATTERN_CHANGED });
+    // Only links the Brain can open are shared: a team row with one dangling link cannot be opened at all, and one with none hangs off nothing.
+    const links = await openableLinks(input.links);
+    if (!links.some((link) => link.nodeId || link.path)) throw Object.assign(new Error("The pattern has no link the Brain can open, so a team memory of it would hang off nothing."), { code: PROMOTION_UNLINKED });
     const fields = (await inner.createFields?.()) ?? new Set<string>();
     return writeRefused(() =>
       inner.create({
@@ -279,7 +318,7 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
         scope: scopeString(workspaceScope(context.workspace)),
         alwaysOn: false,
         audience: "team",
-        links: [...input.links],
+        links,
         ...(fields.has("statedBy") ? { statedBy: "agent" as const, ...(input.sessionId ? { statedSessionId: input.sessionId } : {}) } : {}),
       }),
     );

@@ -8,6 +8,7 @@ import { PLAYBOOK_CONTRACT, serializePlaybook, sourceHashOf, type PlaybookPage }
 import type { DecisionEntry } from "../src/decisions.js";
 import { botKitPlugin, checkPlan, KEEP_OPTION, PLAYBOOK_LINE, PlanSchema, PROMOTE_OPTION, runIdsIn, unionLinks, type ListedRow, type Plan } from "../src/bots/kit/index.js";
 import { resetDroppedGaps } from "../src/bots/kit/consolidate.js";
+import { pollPromotions } from "../src/bots/kit/promotion.js";
 import { pluginToolRules, type BotHostContext } from "../src/bots/host/plugins.js";
 import { declaredUnits, type LoadedBot } from "../src/bots/host/reconcile.js";
 import type { BotRole, LedgerRow } from "../src/bots/types.js";
@@ -106,7 +107,10 @@ function brain(options: BrainOptions = {}) {
       case "memory.search":
         return { memories: [] };
       case "knowledge.context": {
-        const id = String((input.target as { id?: string }).id);
+        const target = input.target as { kind?: string; id?: string; path?: string };
+        // Indexed code is any path outside missing/; a node resolves when it is a zyg: id.
+        if (target.kind === "code") return target.path && !target.path.startsWith("missing/") ? { node: { id: `code:${target.path}` }, nodes: [] } : { nodes: [] };
+        const id = String(target.id);
         return id.startsWith("zyg:") ? { node: { id }, nodes: [{ id }] } : { nodes: [] };
       }
       case "knowledge.schema":
@@ -774,7 +778,7 @@ test("proposeTeam asks the owner on the bot's desk route, recording the pattern 
   assert.equal(r.entries.size, 1, "the same version is not asked twice");
 });
 
-test("Promote writes the team memory with the pattern's links plus an about link, the pattern id in the text, as a team fact", async () => {
+test("Promote writes the team memory with the pattern's own links (no link to the private pattern), the pattern id in the text, as a team fact", async () => {
   const r = rig();
   r.seed(PATTERN, "load fails on Mondays", { links: [{ nodeId: "zyg:airflow_dag:daily" }, { path: "dags/daily.py" }] });
   const { p1 } = await proposal(r);
@@ -789,7 +793,7 @@ test("Promote writes the team memory with the pattern's links plus an about link
   assert.equal(team.alwaysOn, false);
   assert.equal(team.statedBy, "agent");
   assert.equal(team.actingAs, undefined, "the owner's credential, not the bot's");
-  assert.deepEqual(team.links, [{ nodeId: "zyg:airflow_dag:daily" }, { path: "dags/daily.py" }, { nodeId: p1.id, rel: "about" }]);
+  assert.deepEqual(team.links, [{ nodeId: "zyg:airflow_dag:daily" }, { path: "dags/daily.py" }], "every link is a node the Brain's traverse can start from");
   assert.ok(String(team.content).includes(p1.id) && String(team.content).includes("Monday loads fail"));
   assert.deepEqual(await r.context.runState.list("databot", "kit/promotion/"), [], "the pending record is gone");
   const again = await r.plugin.settlePromotion(r.entries.get(question.id)!);
@@ -814,7 +818,7 @@ test("an answer is bound to the version the owner saw: a pattern that changed fi
   assert.equal(second.status, "open");
 });
 
-test("the route itself refuses a promotion whose pattern changed, and a pattern outside the slice or a non-consolidator caller", async () => {
+test("the route itself refuses a promotion whose pattern changed, one with no link the Brain can open, and a pattern outside the slice or a non-consolidator caller", async () => {
   const b = brain();
   const p = b.seed(PATTERN, "a pattern");
   const outside = b.seed("workspace:zyg", "a team row", { access: ["staff"] });
@@ -824,7 +828,9 @@ test("the route itself refuses a promotion whose pattern changed, and a pattern 
   const worker = botMemoryStore(b.call, { workspace: "zyg", bot: "databot", owner: OWNER, role: "work" });
   await assert.rejects(() => worker.promote({ patternId: p.id, expect: "v1", content: "c", links: [] }), /may read memory but not change it|only its own slice/);
   assert.equal(b.writes("memory.create").length, 0);
-  const done = await consolidator.promote({ patternId: p.id, expect: "v1", content: "c", links: [] });
+  await assert.rejects(() => consolidator.promote({ patternId: p.id, expect: "v1", content: "c", links: [{ nodeId: "mem_abc" }] }), (error: unknown) => (error as { code?: string }).code === "promotion_unlinked");
+  assert.equal(b.writes("memory.create").length, 0, "no link the Brain can open: nothing is written");
+  const done = await consolidator.promote({ patternId: p.id, expect: "v1", content: "c", links: [{ nodeId: "zyg:airflow_dag:daily" }] });
   assert.equal(done.scope, "workspace:zyg");
 });
 
@@ -910,6 +916,66 @@ test("a settled question is remembered: a kept version is not asked again, a pro
   await proposal(promoted, "s3");
   assert.equal(promoted.entries.size, 1, "a promoted pattern is never proposed again");
   assert.equal(teamWrites(promoted), 1);
+});
+
+test("Promote shares only the links the Brain can open: a memory id, a node that is gone and an unindexed path are left out", async () => {
+  const r = rig();
+  r.seed(PATTERN, "load fails on Mondays", { links: [{ nodeId: "zyg:airflow_dag:daily" }, { nodeId: "mem_abc" }, { nodeId: "entity:gone/x" }, { path: "dags/daily.py" }, { path: "missing/old.py" }] });
+  await proposal(r);
+  await r.plugin.start!(r.context);
+  const question = [...r.entries.values()][0]!;
+  await r.context.host.decisions.answer({ questionId: question.id, choice: 0, route: "slack" });
+  const settled = await r.plugin.settlePromotion(r.entries.get(question.id)!);
+  assert.equal(settled.settled && settled.promoted, true);
+  const team = r.writes("memory.create").map((each) => each.input).find((input) => input.scope === "workspace:zyg")!;
+  assert.deepEqual(team.links, [{ nodeId: "zyg:airflow_dag:daily" }, { path: "dags/daily.py" }]);
+});
+
+test("Promote of a pattern with no link the Brain can open writes nothing, settles as kept and tells the owner once", async () => {
+  const r = rig();
+  r.seed(PATTERN, "load fails on Mondays", { links: [{ nodeId: "mem_abc" }] });
+  await proposal(r);
+  await r.plugin.start!(r.context);
+  const question = [...r.entries.values()][0]!;
+  await r.context.host.decisions.answer({ questionId: question.id, choice: 0, route: "slack" });
+  const settled = await r.plugin.settlePromotion(r.entries.get(question.id)!);
+  assert.deepEqual(settled, { settled: true, promoted: false, reason: "no link the Brain can open" });
+  assert.equal(teamWrites(r), 0);
+  assert.deepEqual(await r.context.runState.list("databot", "kit/promotion/"), [], "the pending record is gone");
+  assert.equal(r.gaps.filter((gap) => /no link the Brain can open/.test(gap)).length, 1);
+});
+
+test("an approved pattern that had no openable link is asked about again once it is linked, even at the same version, and not before", async () => {
+  const r = rig();
+  const row = r.seed(PATTERN, "load fails on Mondays", { links: [{ nodeId: "mem_abc" }] });
+  await proposal(r, "s1");
+  await r.plugin.start!(r.context);
+  const first = [...r.entries.values()][0]!;
+  await r.context.host.decisions.answer({ questionId: first.id, choice: 0, route: "slack" });
+  await r.plugin.settlePromotion(r.entries.get(first.id)!);
+  await proposal(r, "s2");
+  assert.equal(r.entries.size, 1, "unchanged links: not asked again");
+  r.records.get(row.id)!.links = [{ nodeId: "zyg:airflow_dag:daily" }];
+  await proposal(r, "s3");
+  assert.equal(r.entries.size, 2, "linked, same version: asked again");
+});
+
+test("an answer the poll cannot settle does not hold up the next one, and the owner is told once", async () => {
+  const r = rig();
+  r.seed(PATTERN, "load fails on Mondays");
+  await proposal(r, "s1");
+  await r.plugin.start!(r.context);
+  const question = [...r.entries.values()][0]!;
+  await r.context.host.decisions.answer({ questionId: question.id, choice: 0, route: "slack" });
+  let broken = true;
+  const own = botMemoryStore(r.call, { workspace: "zyg", bot: "databot", owner: OWNER, role: "consolidator" });
+  const failing = { ...own, route: { ...own.route, get: async () => { if (broken) throw Object.assign(new Error("the Brain is down"), { code: "operation-failed" }); return own.route.get!({ id: "" }); } } };
+  for (let poll = 0; poll < 2; poll++) await pollPromotions(r.context, "databot", () => failing as never);
+  assert.equal(r.gaps.filter((gap) => /could not be settled/.test(gap)).length, 1);
+  assert.equal(teamWrites(r), 0);
+  broken = false;
+  assert.equal(await pollPromotions(r.context, "databot", () => own), 1);
+  assert.equal(teamWrites(r), 1);
 });
 
 test("asking about a newer version closes the open question about the older one on the desk", async () => {

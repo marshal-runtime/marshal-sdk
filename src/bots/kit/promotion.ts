@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import type { DecisionEntry } from "../../decisions.js";
 import { scopeString, type BrainMemoryLink } from "../../memory.js";
-import { PATTERN_CHANGED, promotionToken, workspaceScope, type BotMemoryStore } from "../core/memory-slice.js";
+import { PATTERN_CHANGED, PROMOTION_UNLINKED, promotionToken, workspaceScope, type BotMemoryStore } from "../core/memory-slice.js";
 import type { BotHostContext } from "../host/plugins.js";
 import type { ListedRow } from "./plan.js";
 
@@ -32,25 +32,37 @@ export interface PendingPromotion {
   askedAt: string;
   /** A desk gap was raised for an approved promotion that waits on blocked memory writes (once, not on every poll). */
   blockedTold?: boolean;
+  /** A settle failed and the owner was told; later failures of this question are not told again. */
+  failTold?: boolean;
 }
 
 /** Run-state prefix of the settled promotions of a bot: what each pattern's last question ended as, so it is not asked again. */
 export const SETTLED_STATE_PREFIX = "kit/promotion-settled/";
 
-/** How a pattern's promotion question ended. A promoted pattern is never proposed again; a kept or expired one only at a new version. */
+/**
+ * How a pattern's promotion question ended. A promoted pattern is never proposed again; a kept or expired one only at a new
+ * version; an unlinked one (approved, but no link the Brain could open) also when its links change, since a link may leave the
+ * version as it was.
+ */
 export interface SettledPromotion {
   patternId: string;
   token: string;
-  outcome: "promoted" | "kept" | "expired";
+  outcome: "promoted" | "kept" | "expired" | "unlinked";
+  /** For `unlinked`: the pattern's links when it was settled. */
+  links?: string;
   at: string;
 }
+
+/** What a pattern links to, the same whether it was read by `get` or by a listing (targets only, in a fixed order). */
+const linksOf = (links: readonly BrainMemoryLink[] | undefined): string =>
+  createHash("sha256").update(JSON.stringify((links ?? []).map((link) => link.nodeId ?? link.path ?? "").filter(Boolean).sort())).digest("hex").slice(0, 24);
 
 const hashOf = (patternId: string) => createHash("sha256").update(patternId).digest("hex").slice(0, 24);
 const stateKey = (patternId: string): string => `${PROMOTION_STATE_PREFIX}${hashOf(patternId)}`;
 const settledKey = (patternId: string): string => `${SETTLED_STATE_PREFIX}${hashOf(patternId)}`;
 
-const markSettled = (context: BotHostContext, bot: string, pending: Pick<PendingPromotion, "patternId" | "token">, outcome: SettledPromotion["outcome"]) =>
-  context.runState.put(bot, settledKey(pending.patternId), { patternId: pending.patternId, token: pending.token, outcome, at: context.now().toISOString() } satisfies SettledPromotion);
+const markSettled = (context: BotHostContext, bot: string, pending: Pick<PendingPromotion, "patternId" | "token">, outcome: SettledPromotion["outcome"], links?: string) =>
+  context.runState.put(bot, settledKey(pending.patternId), { patternId: pending.patternId, token: pending.token, outcome, ...(links === undefined ? {} : { links }), at: context.now().toISOString() } satisfies SettledPromotion);
 
 const settledOf = async (context: BotHostContext, bot: string, patternId: string): Promise<SettledPromotion | undefined> => {
   const value = (await context.runState.get(bot, settledKey(patternId))) as Partial<SettledPromotion> | undefined;
@@ -74,13 +86,14 @@ const isPending = (value: unknown): value is PendingPromotion => {
 export async function proposeTeam(
   context: BotHostContext,
   store: BotMemoryStore,
-  input: { bot: string; patternId: string; fact: string; why: string; row: Pick<ListedRow, "version" | "updatedAt" | "createdAt"> },
+  input: { bot: string; patternId: string; fact: string; why: string; row: Pick<ListedRow, "version" | "updatedAt" | "createdAt"> & { links?: readonly BrainMemoryLink[] } },
 ): Promise<string | undefined> {
   const { bot, patternId, fact, why } = input;
   const token = promotionToken(input.row);
   const key = stateKey(patternId);
   const settled = await settledOf(context, bot, patternId);
-  if (settled && (settled.outcome === "promoted" || settled.token === token)) return undefined;
+  const relinked = settled?.outcome === "unlinked" && settled.links !== linksOf(input.row.links);
+  if (settled && (settled.outcome === "promoted" || (settled.token === token && !relinked))) return undefined;
   const held = await context.runState.get(bot, key);
   if (isPending(held)) {
     const entry = context.host.decisions.get(held.questionId);
@@ -139,7 +152,7 @@ export async function pendingPromotions(context: BotHostContext, bot: string): P
  * What an answer to a promotion question does. `Promote` re-reads the pattern: when its version is not the one the owner saw,
  * the question is asked again (with the pattern as it is now) and nothing is written; otherwise the team memory is written
  * with the owner's credential through the slice route's one outside write (scope `workspace:<ws>`, `audience: "team"`,
- * category `fact`, the pattern's links plus an `about` link to the pattern, the pattern id in the text). Anything else keeps the
+ * category `fact`, those of the pattern's links the Brain can open, the pattern id in the text; a pattern with none is kept in the bot and the owner is told). Anything else keeps the
  * pattern where it is. The Slack front calls this with the desk entry of an answer it received; the host's poll calls it for
  * answers that came another way. Safe to call twice, also at once: a question being settled is skipped by a second call
  * (the host is one process under its lock), and a settled question has no pending record left.
@@ -189,7 +202,9 @@ async function settleHeld(context: BotHostContext, store: (bot: string) => BotMe
     return { settled: true, promoted: false, reason: "changed", ...(reasked ? { reasked } : {}) };
   };
   if (promotionToken(pattern) !== pending.token) return reask();
-  const links: BrainMemoryLink[] = [...pattern.links, { nodeId: pending.patternId, rel: "about" }];
+  // The pattern's own links only: the Brain's traverse starts from a memory's links, and a link to the private pattern is no
+  // node it can start from, so the team row could not be opened (E19, finding 16). The pattern's id stays in the text.
+  const links: BrainMemoryLink[] = [...pattern.links];
   try {
     const team = await own.promote({ patternId: pending.patternId, expect: pending.token, content: `${pending.fact}\n\n(From the bot ${bot}, pattern ${pending.patternId}.)`.slice(0, 7_900), links });
     // Written over the bot's route, not the host's memory tools: the team scope's cached rows are read again on the next turn.
@@ -199,6 +214,12 @@ async function settleHeld(context: BotHostContext, store: (bot: string) => BotMe
     return { settled: true, promoted: true, teamMemoryId: team.id };
   } catch (error) {
     if ((error as { code?: unknown }).code === PATTERN_CHANGED) return reask();
+    if ((error as { code?: unknown }).code === PROMOTION_UNLINKED) {
+      await markSettled(context, bot, pending, "unlinked", linksOf(pattern.links));
+      await context.runState.delete(bot, key);
+      await context.gap(bot, `A promotion for ${bot} was approved, but pattern ${pending.patternId} has no link the Brain can open, so nothing was shared. Link it to the DAG, table or file it is about; the next consolidation can propose it again.`);
+      return { settled: true, promoted: false, reason: "no link the Brain can open" };
+    }
     throw error;
   }
 }
@@ -216,8 +237,16 @@ export async function pollPromotions(context: BotHostContext, bot: string, store
       continue;
     }
     if (entry.status === "answered") {
-      const result = await settlePromotion(context, store, entry);
-      if (result.settled) settled += 1;
+      // One answer that cannot be settled (the Brain down, a write refused) does not hold up the others; the owner hears of it once.
+      try {
+        const result = await settlePromotion(context, store, entry);
+        if (result.settled) settled += 1;
+      } catch (error) {
+        if (!pending.failTold) {
+          await context.gap(bot, `An approved promotion for ${bot} (pattern ${pending.patternId}) could not be settled: ${error instanceof Error ? error.message : String(error)}. It is tried again on the next poll.`);
+          await context.runState.put(bot, key, { ...pending, failTold: true } satisfies PendingPromotion);
+        }
+      }
       continue;
     }
     if (context.now().getTime() - Date.parse(pending.askedAt) >= PROMOTION_EXPIRY_MS) {
