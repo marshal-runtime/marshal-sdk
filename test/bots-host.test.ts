@@ -350,7 +350,7 @@ test("bot host: the bot's own slice reads (marshal.bots.memory.*) skip the knowl
         risk: "low",
         roles: ["work"],
         input: { type: "object", additionalProperties: false, properties: {} },
-        output: { type: "object", additionalProperties: false, properties: { rows: { type: "array" } } },
+        output: { type: "object", additionalProperties: false, properties: { success: { type: "boolean" }, rows: { type: "array" } } },
         run: async () => ({ rows }),
       },
     },
