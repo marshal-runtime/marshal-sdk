@@ -387,7 +387,7 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
       const record = (await fenced(input.id))!;
       const links = storedLinks(input.links) ?? [];
       for (const link of links) if (typeof link.nodeId === "string" && !(await resolves(link.nodeId))) throw refuse(BOT_LINK_REFUSAL);
-      if (!links.length) return record;
+      if (!links.length && input.links.length) return record;
       return inner.link({ ...input, links, id: record.id, scopes: [slice] });
     },
     delete: async (input) => {

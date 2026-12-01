@@ -236,13 +236,13 @@ test("edges the Brain sets on a bot's row (written_by_bot, bot_wrote, on_behalf_
   await assert.rejects(() => route.create(create({ scope: PATTERN, links: serverSet })), refusal(BOT_LINK_REFUSAL), "the bot's own node is not what a row is about");
   await assert.rejects(() => route.update({ id: created.id, scopes: [], links: serverSet }), refusal(BOT_LINK_REFUSAL));
   const linked = await route.link({ id: created.id, scopes: [], links: serverSet });
-  assert.equal(linked.id, created.id, "a link call left with nothing to add writes nothing");
+  assert.equal(linked.id, created.id, "a link call whose every link is server-set writes nothing");
   assert.equal(writes().length, before);
 });
 
 test("a promotion carries the pattern's links to the team row without the edges the Brain set on the bot's row", async () => {
   const { store, writes } = rig({ nodes: ["zyg:airflow_dag:daily", "zyg:bot:databot"], records: [row("p1", PATTERN, MINE, { version: 1 })] });
-  await store("consolidator").route.promote({
+  await store("consolidator").promote({
     patternId: "p1",
     expect: "v1",
     content: "c",
