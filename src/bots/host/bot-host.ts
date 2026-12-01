@@ -31,18 +31,24 @@ import { BASE_BOT_TOOLS, botBroker, botCanUseTool, prepareBotEnvironment, type B
 import { acquireHostLock } from "./host-lock.js";
 import { botPromptLayer } from "./prompt-layer.js";
 import { hostCommandPorts } from "./slack/ports.js";
-import { slackFrontPlugin, type SlackFrontPlugin } from "./slack/front.js";
+import { slackFrontPlugin, type SlackFrontOptions, type SlackFrontPlugin } from "./slack/front.js";
 import { mergePluginMaps, pluginMemoryWriters, pluginToolRules, type BotHostContext, type BotHostPlugin } from "./plugins.js";
 import { BOT_JOBS, reconcileBots, setBotEnabled, type LoadedBot, type ReconcileResult } from "./reconcile.js";
+
+/** The Slack front's options in the default plugin list (exported so a test can see `memoryFilter`). */
+export function defaultSlackFrontOptions(config: BotsConfig): SlackFrontOptions {
+  return { settingsOf: (bot) => config.slack?.[bot], ports: hostCommandPorts, memoryFilter: true };
+}
 
 /**
  * The plugins every bot host runs (v3 §6): one line per lane. Each brings its automations, jobs, operations, broker
  * rules and reserved state through `BotHostPlugin`, so the shared host files stay as they are.
  */
 export const DEFAULT_BOT_HOST_PLUGINS: readonly ((options: BotHostOptions) => BotHostPlugin | undefined)[] = [
-  // The Slack front (lane S): on only when bots.json has a `slack` entry. It ignores `slack.<bot>.allow` (with a gap)
-  // until the memory filter keeps the owner's private rows and nested knowledge calls from a colleague's session (r4 N5).
-  (options) => (options.config.slack ? slackFrontPlugin({ settingsOf: (bot) => options.config.slack?.[bot], ports: hostCommandPorts }) : undefined),
+  // The Slack front (lane S): on only when bots.json has a `slack` entry. `memoryFilter`: every bot session reads Brain
+  // memories only as team rows or its own slice (recall, the memory block and top-level knowledge.* answers), and nested
+  // knowledge.* calls are refused, so a colleague on `slack.<bot>.allow` never sees the owner's private rows (r4 N5).
+  (options) => (options.config.slack ? slackFrontPlugin(defaultSlackFrontOptions(options.config)) : undefined),
 ];
 
 /** One bot as this host runs it. */

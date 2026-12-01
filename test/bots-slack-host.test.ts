@@ -4,7 +4,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import type { QueryFn } from "../src/agent-port.js";
-import { createBotHost, DEFAULT_BOT_HOST_PLUGINS } from "../src/bots/host/bot-host.js";
+import { createBotHost, DEFAULT_BOT_HOST_PLUGINS, defaultSlackFrontOptions } from "../src/bots/host/bot-host.js";
 import { configPathProblems, parseBotsConfig, type BotsConfig } from "../src/bots/host/config.js";
 import type { BotHostPlugin } from "../src/bots/host/plugins.js";
 import { botPromptLayer } from "../src/bots/host/prompt-layer.js";
@@ -137,6 +137,8 @@ test("the default plugin list brings the Slack front only for a config with a sl
   const make = (cfg: BotsConfig) => DEFAULT_BOT_HOST_PLUGINS.map((factory) => factory({ config: cfg })).filter(Boolean);
   assert.deepEqual(make(config).map((plugin) => plugin!.id), ["slack-front"]);
   assert.deepEqual(make({ ...config, slack: undefined }), []);
+  // r4 N5: this host filters every bot session's memory reads, so the default front honours slack.<bot>.allow.
+  assert.equal(defaultSlackFrontOptions(config).memoryFilter, true);
 });
 
 test("N6: a token file, the state root or the credentials under a read root stop the host", async () => {
