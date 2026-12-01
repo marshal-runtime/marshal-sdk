@@ -262,7 +262,7 @@ export interface ReportCardDay {
   accountable?: { value: number | null; target?: number };
   context: Record<string, number | null>;
   /** `failed` counts every run that ended failed; `cancelled` and `error` split those by outcome (a subset of failed). */
-  runs: { finished: number; failed: number; cancelled: number; error: number };
+  runs: { finished: number; skipped: number; failed: number; cancelled: number; error: number };
   costUsd: number;
   costPerCompletedRunUsd: number | null;
   costUnknownTurns: number;

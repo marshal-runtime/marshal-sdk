@@ -629,6 +629,8 @@ export class HostMemory {
   private planner: MemoryQueryPlanner | undefined;
   /** `memoryStart`: each session's start entries, fetched once before its first turn; a failed fetch is retried after a minute. */
   private readonly starts = new Map<string, PromptMemoryEntry[]>();
+  /** `MemoryStore.opening`: each session's opening entries, read once before its first turn; a failed read renders nothing and is retried next turn. */
+  private readonly openings = new Map<string, PromptMemoryEntry[]>();
   private readonly startFailedAt = new Map<string, number>();
 
   constructor(
@@ -840,6 +842,7 @@ export class HostMemory {
       log?.(`memory: ${error instanceof Error ? error.message : String(error)}`);
       return;
     }
+    await this.fetchOpening(session, log);
     // A personal home whose sign-in is no longer this host's person holds nothing and is not asked (neither for its start answer nor its rows).
     const personal = session ? this.storesOf(session).find((store) => store.home === "personal") : undefined;
     let viewerConfirmed = true;
@@ -875,6 +878,30 @@ export class HostMemory {
         }
       }),
     );
+  }
+
+  /** `MemoryStore.opening`: the entries that open the block, asked once per session and held. A store that fails or has none adds nothing; the turn goes on. */
+  private async fetchOpening(session: SessionRecord | undefined, log?: (line: string) => void): Promise<void> {
+    if (!session || this.openings.has(session.id)) return;
+    const entries: PromptMemoryEntry[] = [];
+    let failed = false;
+    for (const store of this.storesOf(session)) {
+      if (!store.opening) continue;
+      try {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const held = await Promise.race([
+          store.opening(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("the opening read timed out")), START_TIMEOUT_MS);
+          }),
+        ]).finally(() => clearTimeout(timer));
+        for (const item of held) entries.push({ fact: `${item.text} (memory ${item.id})`, category: "fact", createdAt: new Date().toISOString(), source: "brain" });
+      } catch (error) {
+        failed = true;
+        log?.(`memory: no opening entries for session ${session.id}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (!failed) this.openings.set(session.id, entries);
   }
 
   /** `memoryStart`: the session's start answer, asked once and held; unavailable or unusable leaves the session on its own home. */
@@ -998,6 +1025,13 @@ export class HostMemory {
   }
 
   private render(session: SessionRecord | undefined, withPersonal: boolean): SessionPromptContext["memories"] | undefined {
+    const block = this.renderBlock(session, withPersonal);
+    const opening = session ? this.openings.get(session.id) : undefined;
+    if (!opening?.length) return block;
+    return { ...(block ?? {}), entries: [...opening, ...(block?.entries ?? [])] };
+  }
+
+  private renderBlock(session: SessionRecord | undefined, withPersonal: boolean): SessionPromptContext["memories"] | undefined {
     let scopes: ReturnType<HostMemory["scopesOf"]>;
     try {
       scopes = this.scopesOf(session);
