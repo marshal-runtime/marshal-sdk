@@ -14,6 +14,7 @@ import {
 import { agentLaunchFields, fillTask, resolveAgent, type ContextValues } from "./agent-entries.js";
 import type { ClaudeAgentPort, TurnOutcome } from "./agent-port.js";
 import { callerSessionId } from "./agent-provider.js";
+import { isTenantZone } from "./tenant-zone.js";
 import type { LedgerRow, LedgerStore, RunRow } from "./bots/types.js";
 import type { SessionStore } from "./session-store.js";
 
@@ -1571,7 +1572,4 @@ export function createAutomationsProvider(automations: HostAutomations): Capabil
   } as unknown as CapabilityProvider;
 }
 
-/** A trigger zone that means "the tenant's own": absent, "tenant", or "brand" (the routine file's wording for Marley). */
-export function isTenantZone(zone: string | undefined): boolean {
-  return zone === undefined || zone === "" || zone === "tenant" || zone === "brand";
-}
+export { isTenantZone };

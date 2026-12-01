@@ -1,4 +1,4 @@
-import type { AnswerResult, DecisionEntry, InboundAnswer, PersonRoute } from "../../decisions.js";
+import type { AnswerResult, DecisionEntry, InboundAnswer, PersonRoute } from "../../decision-types.js";
 
 /**
  * One bot's decision route (`bot:<id>`) over an inner route (a FilePersonRoute at `<out>/<bot>/desk/`). It delivers an
