@@ -48,6 +48,9 @@ export const OWN_CAPABILITIES: Readonly<Record<BotRole, boolean>> = { work: true
 
 export type BotCallDecision = { decision: "allow" } | { decision: "deny"; reason: string; code: string };
 
+/** knowledge.context, impact and path answer with every memory the owner's credential reads; the host filters that answer only when the call is its own tool call (v3 r4 N5). */
+const NESTED_KNOWLEDGE_REASON = "Call knowledge.context, impact and path directly (runtime_exec operation), not inside TypeScript, so their answer can be filtered.";
+
 const deny = (reason: string, code = "bot_not_allowed"): BotCallDecision => ({ decision: "deny", reason, code });
 
 /**
@@ -68,7 +71,14 @@ export function isMemoryNode(target: unknown): boolean {
  * The decision for one capability call from a bot session; `undefined` input fields are treated as absent. `rules` are
  * the plugins' (capabilities outside the base role tables).
  */
-export function decideBotCall(info: BotSessionInfo, name: string, input: Record<string, unknown>, rules: Readonly<Record<string, BotToolRule>> = {}): BotCallDecision {
+export function decideBotCall(
+  info: BotSessionInfo,
+  name: string,
+  input: Record<string, unknown>,
+  rules: Readonly<Record<string, BotToolRule>> = {},
+  /** `nested`: the call is made from inside a TypeScript block, where the host cannot filter its answer. */
+  where: { nested?: boolean } = {},
+): BotCallDecision {
   const rule = rules[name];
   if (rule) {
     if (!rule.roles.includes(info.role)) return deny(`${name} is not a tool of a ${info.role} session.`, "bot_role");
@@ -90,7 +100,6 @@ export function decideBotCall(info: BotSessionInfo, name: string, input: Record<
       if (input.category === "preference" || input.alwaysOn === true) {
         return deny("Bots keep facts in their slice; preferences belong to people.", "bot_preference");
       }
-      if (input.replaces !== undefined) return deny("A bot may not supersede a memory; write a new one in its slice.", "bot_replaces");
       if (input.appliesTo !== undefined && input.appliesTo !== "bot") return deny("A bot writes memories only to its own slice (appliesTo \"bot\").", "bot_scope");
       return { decision: "allow" };
     case "knowledge.search": {
@@ -103,9 +112,11 @@ export function decideBotCall(info: BotSessionInfo, name: string, input: Record<
     }
     case "knowledge.context":
     case "knowledge.impact":
+      if (where.nested) return deny(NESTED_KNOWLEDGE_REASON, "bot_nested");
       if (isMemoryNode(input.target)) return deny("Bots read memories only through marshal.tool.recall.", "bot_memory_node");
       return { decision: "allow" };
     case "knowledge.path":
+      if (where.nested) return deny(NESTED_KNOWLEDGE_REASON, "bot_nested");
       if (isMemoryNode(input.from) || isMemoryNode(input.to)) return deny("Bots read memories only through marshal.tool.recall.", "bot_memory_node");
       return { decision: "allow" };
     default:

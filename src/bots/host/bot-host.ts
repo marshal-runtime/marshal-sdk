@@ -6,13 +6,16 @@ import type { JobHandler, JobRequest } from "../../automations.js";
 import { readExtensionAgents } from "../../agent-entries.js";
 import { FilePersonRoute, type PersonRoute } from "../../decisions.js";
 import { createMarshalHost, type MarshalHost, type MarshalHostOptions } from "../../host.js";
+import type { BrainDescribe } from "../../memory.js";
 import { readPackageManifest } from "../../onboarding.js";
 import type { SessionRecord } from "../../session-store.js";
 import {
   BotRoute,
+  type BotMemoryStore,
   botMemoryStores,
   buildReportCard,
   evaluateBudget,
+  filterKnowledgeResult,
   FileLedgerStore,
   FileRunStateStore,
   ledgerMonth,
@@ -20,7 +23,7 @@ import {
   parseKpiMeasurement,
   readExtensionBots,
 } from "../core/index.js";
-import { BOT_ROLE_LABEL, BOT_ROLES, type BotEntry, type BotRole, type BudgetRow, type ControlRow, type CostRow, type KpiRow, type LedgerRow, type LedgerStore, type MonthToDate, type ReportCard, type RunStateStore } from "../types.js";
+import { BOT_LABEL, BOT_ROLE_LABEL, BOT_ROLES, type BotEntry, type BotRole, type BudgetRow, type ControlRow, type CostRow, type KpiRow, type LedgerRow, type LedgerStore, type MonthToDate, type ReportCard, type RunStateStore } from "../types.js";
 import { configPathProblems, type BotsConfig } from "./config.js";
 import { createBotsProvider, type BotsApi } from "./capabilities.js";
 import { claudeLaunchOptions } from "./claude-launch.js";
@@ -64,6 +67,8 @@ export interface BotHostOptions {
   env?: NodeJS.ProcessEnv;
   /** Replaces `DEFAULT_BOT_HOST_PLUGINS` (tests). */
   plugins?: readonly BotHostPlugin[];
+  /** More capability providers on the host (tests: a stand-in Brain). */
+  providerSources?: MarshalHostOptions["providerSources"];
 }
 
 export interface BotHost {
@@ -477,6 +482,13 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     return name && agent ? bots.get(name)!.timeouts.get(agent) : undefined;
   };
 
+  /** A capability's full descriptor, for the Brain extension's `memory.create` fields (which authorship step it offers). */
+  const describeCapability: BrainDescribe = async (name) => {
+    const found = (await host!.search(name, 5, undefined, { name, detail: "full" })) as { matches?: { capability?: { name?: string; inputSchema?: { properties?: Record<string, unknown> } } }[] } | undefined;
+    return found?.matches?.find((match) => match.capability?.name === name)?.capability;
+  };
+
+  let memoryStores: ReturnType<typeof botMemoryStores> | undefined;
   const hostOptions: MarshalHostOptions = {
     workspacePath: config.workspace.root,
     workspaceName: config.workspace.name,
@@ -512,17 +524,31 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
             },
           },
           memory: {
-            store: botMemoryStores((capability, input) => host!.invoke(capability, input), { workspace: config.workspace.name, botOf: botNameOf }),
+            store: (memoryStores = botMemoryStores((capability, input) => host!.invoke(capability, input), {
+              workspace: config.workspace.name,
+              botOf: botNameOf,
+              ownerOf: (name) => bots.get(name)!.entry.owner,
+              describe: describeCapability,
+            })),
           },
         }),
     browser: false,
     repoRules: false,
     ...(options.query ? { query: options.query } : { provider: { id: "claude", engine: "agent-sdk" } }),
+    // A bot session's runtime answers lose the memories it may not see (a `knowledge.*` answer carries every memory the owner's credential reads).
+    toolCall: async (session, call, next) => {
+      const result = await next();
+      const name = botNameOf(session);
+      if (!name || call.tool !== "runtime_exec") return result;
+      const workspaceScope = `workspace:${config.workspace.name}`;
+      return filterKnowledgeResult(result, { workspaceScope, slice: `${workspaceScope}/bot=${name}`, owner: bots.get(name)!.entry.owner });
+    },
     permissions: {
       broker: botBroker(botOfSessionId, log, toolRules, (name) => ownerMismatch.has(name)),
       canUseTool: botCanUseTool(botOfSessionId, config.workspace.root, log),
     },
     providerSources: [
+      ...(options.providerSources ?? []),
       () =>
         createBotsProvider(api, pluginOperations, {
           reserved,
@@ -656,6 +682,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       botOfSession: (id) => botNameOf(sessionOf(id)),
       roleOfSession: (id) => roleOf(sessionOf(id)),
       isPaused: (name) => paused.get(name) === true,
+      memoryWritesBlocked: (name) => ownerMismatch.has(name),
     };
     reconcileRef = reconcile;
     await reconcile();
@@ -674,6 +701,16 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     // Without a Brain (no kit, no `knowledge.schema`) a bot makes no memory writes anyway, so there is no caller to compare.
     if (options.kit !== false || created.extensions.some((extension) => extension.capabilities.includes("knowledge.schema"))) await checkOwners(created);
     else ownerMismatch.clear();
+    // Which step of the authorship ladder each bot's memory writes reach (P9), once at start; a failure only means it is not known.
+    if (memoryStores) {
+      for (const bot of bots.values()) {
+        const [store] = memoryStores({ labels: { [BOT_LABEL]: bot.entry.id } } as unknown as SessionRecord) as BotMemoryStore[];
+        void store!.step().then(
+          (step) => log(`bot ${bot.entry.id}: memory authorship step ${step}`),
+          (error: unknown) => log(`bot ${bot.entry.id}: memory authorship step unknown (${error instanceof Error ? error.message : String(error)})`),
+        );
+      }
+    }
   } catch (error) {
     contextFailed(error);
     // A half-started host still runs its scheduler and link: stop it before the lock is released.
