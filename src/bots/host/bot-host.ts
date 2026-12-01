@@ -643,22 +643,26 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
   /** The Slack mirror wraps a bot's desk route (the route keeps its id); other plugins see the file route as is. */
   const wrapDeskRoute = (bot: string, inner: PersonRoute): PersonRoute =>
     plugins.reduce<PersonRoute>((route, plugin) => ("wrapDeskRoute" in plugin ? (plugin as SlackFrontPlugin).wrapDeskRoute(bot, route, log) : route), inner);
-  /** N9.2: the Brain caller (knowledge.schema's `caller`) must be the bot's owner; otherwise one desk gap and no memory writes. */
+  /** N9.2: the Brain caller (knowledge.schema's `cloud.caller`) must be the bot's owner; otherwise one desk gap and no memory writes. */
   const checkOwners = async (running: MarshalHost) => {
     const pending = ownerPending();
     if (!pending.length) return;
     let caller: string | undefined;
     try {
-      const schema = (await running.invoke("knowledge.schema", {})) as { caller?: unknown };
-      caller = typeof schema.caller === "string" ? schema.caller.trim().toLowerCase() : undefined;
+      // The Brain extension reports the signed-in person in its cloud report ({ cloud: { status, caller }, result }), not at the top level.
+      const schema = (await running.invoke("knowledge.schema", {})) as { cloud?: { caller?: unknown } } | undefined;
+      const reported = schema?.cloud?.caller;
+      caller = typeof reported === "string" && reported.trim() ? reported.trim().toLowerCase() : undefined;
     } catch (error) {
       log(`owner check: knowledge.schema failed (${error instanceof Error ? error.message : String(error)})`);
     }
     for (const bot of pending) {
       if (caller === bot.entry.owner.trim().toLowerCase()) {
         ownerMismatch.delete(bot.entry.id);
+        log(`owner check: ${bot.entry.id} matched`);
         continue;
       }
+      log(`owner check: ${bot.entry.id} mismatched (caller ${caller === undefined ? "unknown" : "other"}); memory writes blocked`);
       await gap(bot.entry.id, `The Brain signs in as ${caller ?? "an unknown caller"}, not as the owner ${bot.entry.owner}; ${bot.entry.title} makes no memory writes until they match.`);
     }
   };
