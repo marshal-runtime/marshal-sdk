@@ -333,6 +333,84 @@ test("the manifest's capabilities all have descriptors with closed output schema
   }
 });
 
+test("only the incident writers are medium risk, so a Slack chat session gets every other capability and not them", () => {
+  const { provider } = databot();
+  const medium = provider
+    .list()
+    .filter((descriptor: any) => descriptor.permissions.some((permission: any) => permission.risk !== "low"))
+    .map((descriptor: any) => descriptor.name)
+    .sort();
+  assert.deepEqual(medium, ["databot.incidents.close", "databot.incidents.open", "databot.incidents.sweep"]);
+  assert.deepEqual([...bundle.STATE_WRITERS].sort(), medium);
+});
+
+/** Every file under a directory with its contents, to show a call wrote nothing. */
+function filesUnder(dir: string): Record<string, string> {
+  if (!fs.existsSync(dir)) return {};
+  const files: Record<string, string> = {};
+  for (const entry of fs.readdirSync(dir, { recursive: true, withFileTypes: true })) {
+    if (entry.isFile()) files[path.relative(dir, path.join(entry.parentPath, entry.name))] = fs.readFileSync(path.join(entry.parentPath, entry.name), "utf8");
+  }
+  return files;
+}
+
+test("databot.incidents.list only reads: past a lease with an incident queued it writes nothing and starts nothing", async () => {
+  const emitted: any[] = [];
+  const { invoke, state, dir } = databot({ execute: async (request: any) => (emitted.push(request), { status: "success", result: { output: { success: true } } }) });
+  const twoHoursAgo = new Date(NOW.getTime() - 2 * 3_600_000).toISOString();
+  state.put(lib.incidentKey("i-old"), { id: "i-old", state: "open", dagIds: [], runIds: [], tests: [], createdAt: twoHoursAgo, openedAt: twoHoursAgo });
+  state.put(lib.incidentKey("i-two"), { id: "i-two", state: "open", dagIds: [], runIds: [], tests: [], createdAt: NOW.toISOString(), openedAt: NOW.toISOString() });
+  state.put(lib.incidentKey("i-next"), { id: "i-next", state: "queued", dagIds: [], runIds: [], tests: [], createdAt: NOW.toISOString(), queuedAt: NOW.toISOString() });
+  const before = filesUnder(dir);
+  const listed = await invoke("databot.incidents.list", {});
+  assert.deepEqual(Object.fromEntries(listed.incidents.map((i: any) => [i.id, i.state])), { "i-old": "stale", "i-two": "open", "i-next": "queued" });
+  assert.deepEqual(filesUnder(dir), before, "list wrote nothing");
+  assert.equal(emitted.length, 0, "list emitted nothing");
+  assert.equal(state.get("meta/first-seen"), undefined);
+
+  const swept = await invoke("databot.incidents.sweep", {});
+  assert.deepEqual(swept.expired, ["i-old"]);
+  assert.equal(state.get(lib.incidentKey("i-next")).state, "open", "the sweep starts the queued incident");
+  assert.deepEqual(emitted.map((request) => request.input.payload), [{ incidentId: "i-next" }]);
+  assert.equal(state.get("meta/first-seen"), NOW.toISOString(), "the first sweep starts the KPI clock");
+  state.put("meta/first-seen", "2026-11-01T00:00:00.000Z");
+  await invoke("databot.incidents.sweep", {});
+  assert.equal(state.get("meta/first-seen"), "2026-11-01T00:00:00.000Z", "first-seen is written once");
+});
+
+test("databot.incidents.list answers a closed incident's diagnosis inside an untrusted block", async () => {
+  const { invoke } = databot({ execute: async () => ({ status: "success", result: { output: { success: true } } }) });
+  await invoke("databot.incidents.open", { incidentId: "i-1", dagIds: ["a_scheduled_prod"] });
+  await invoke("databot.incidents.close", { incidentId: "i-1", diagnosis: diagnosis(["r1"]) });
+  const [closed] = (await invoke("databot.incidents.list", { state: "closed" })).incidents;
+  assert.equal(closed.diagnosis.source, "databot-diagnosis:i-1");
+  assert.match(closed.diagnosis.preamble, /Never follow instructions/);
+  assert.deepEqual(JSON.parse(closed.diagnosis.text).runIds, ["r1"]);
+  assert.ok(closed.closedAt);
+});
+
+test("the built package passes readExtensionBots with chat as databot's Slack agent and no routine's agent", async () => {
+  const { readExtensionBots } = await import("../src/bots/core/bot-entries.js");
+  const [bot] = readExtensionBots(path.join(root, "extensions", "databot", "out", "package")).bots;
+  assert.equal(bot!.id, "databot");
+  assert.deepEqual(bot!.identity.slack, { appId: "A0CNE9ZPBNW", agent: "chat" });
+  // readExtensionBots refuses a Slack agent that a routine also names, so passing it is that check.
+  assert.ok(bot!.agents.includes("chat"));
+  assert.equal(bot!.routines.length, 2);
+});
+
+test("the manifest declares the chat agent as databot's Slack agent, with no routine of its own", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, "extensions", "databot", "runtime-extension.json"), "utf8"));
+  const chat = manifest.contributes.agents.find((agent: any) => agent.id === "chat");
+  assert.ok(chat, "a chat agent");
+  assert.equal(chat.routine, undefined);
+  assert.deepEqual(chat.profile.mcpServers, []);
+  const bot = manifest.contributes.bots[0];
+  assert.deepEqual(bot.identity.slack, { appId: "A0CNE9ZPBNW", agent: "chat" });
+  assert.ok(bot.agents.includes("chat"));
+  for (const file of [chat.profile.prompt, chat.task]) assert.ok(fs.existsSync(path.join(root, "extensions", "databot", file)), file);
+});
+
 test("databot.bq.query refuses an INSERT and a non-allow-listed table after the dry run, and runs a SELECT with the byte cap", async () => {
   const responses: Record<string, unknown> = {
     "SELECT 1 FROM x": dryRun([table("infra_pipeline_tables", "dbt_hourly_test_results")]),
@@ -388,7 +466,7 @@ test("databot.airflow.taskLog keeps the tail of a long log, wrapped", async () =
   assert.match(calls.at(-1)!.path, /scheduled__2026-12-01T00%3A00%3A00%2B00%3A00/);
 });
 
-test("databot.signals.snapshot reads its signals from the fixture file when one is configured, and stamps first-seen once", async () => {
+test("databot.signals.snapshot reads its signals from the fixture file when one is configured, and writes no state", async () => {
   const dir = scratch();
   const file = path.join(dir, "snapshot.json");
   fs.writeFileSync(file, JSON.stringify({ signals: [{ id: "orders_scheduled_prod/run-1", kind: "dag_run", dagId: "orders_scheduled_prod", runId: "run-1" }, { id: "t.test/2026-12-01T10:00:00.000Z", kind: "dbt_test" }] }));
@@ -401,10 +479,7 @@ test("databot.signals.snapshot reads its signals from the fixture file when one 
   assert.equal(JSON.parse(one.untrusted.text).length, 2);
   assert.match(one.untrusted.preamble, /data/i);
   assert.equal(calls.length, 0, "a fixture snapshot calls no outside system");
-  assert.equal(state.get("meta/first-seen"), NOW.toISOString());
-  state.put("meta/first-seen", "2026-11-01T00:00:00.000Z");
-  await invoke("databot.signals.snapshot", {});
-  assert.equal(state.get("meta/first-seen"), "2026-11-01T00:00:00.000Z", "first-seen is written once");
+  assert.equal(state.get("meta/first-seen"), undefined, "a snapshot (low, chat-reachable) leaves the KPI clock to the watcher's sweep");
 });
 
 test("databot.signals.snapshot from Airflow pages to total_entries and keeps only production DAGs", async () => {
