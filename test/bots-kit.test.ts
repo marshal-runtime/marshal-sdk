@@ -8,7 +8,7 @@ import { PLAYBOOK_CONTRACT, serializePlaybook, sourceHashOf, type PlaybookPage }
 import type { DecisionEntry } from "../src/decisions.js";
 import { botKitPlugin, checkPlan, KEEP_OPTION, PLAYBOOK_LINE, PlanSchema, PROMOTE_OPTION, runIdsIn, unionLinks, type ListedRow, type Plan } from "../src/bots/kit/index.js";
 import { resetDroppedGaps } from "../src/bots/kit/consolidate.js";
-import { MAX_SETTLE_FAILURES, pollPromotions } from "../src/bots/kit/promotion.js";
+import { pollPromotions, SETTLE_GIVE_UP_MS } from "../src/bots/kit/promotion.js";
 import { pluginToolRules, type BotHostContext } from "../src/bots/host/plugins.js";
 import { declaredUnits, type LoadedBot } from "../src/bots/host/reconcile.js";
 import type { BotRole, LedgerRow } from "../src/bots/types.js";
@@ -978,7 +978,7 @@ test("an answer the poll cannot settle does not hold up the next one, and the ow
   assert.equal(teamWrites(r), 1);
 });
 
-test("an answer that keeps failing is kept in the bot after five tries, with one more gap, and its record does not come back", async () => {
+test("an answer that keeps failing is retried for a day, then dropped with a gap, and the pattern can be asked about again", async () => {
   const r = rig();
   r.seed(PATTERN, "load fails on Mondays");
   await proposal(r, "s1");
@@ -986,14 +986,42 @@ test("an answer that keeps failing is kept in the bot after five tries, with one
   const question = [...r.entries.values()][0]!;
   await r.context.host.decisions.answer({ questionId: question.id, choice: 0, route: "slack" });
   const own = botMemoryStore(r.call, { workspace: "zyg", bot: "databot", owner: OWNER, role: "consolidator" });
-  const failing = { ...own, route: { ...own.route, get: async () => { throw Object.assign(new Error("the Brain answered something odd"), { code: "operation-failed" }); } } };
-  for (let poll = 0; poll < MAX_SETTLE_FAILURES - 1; poll++) assert.equal(await pollPromotions(r.context, "databot", () => failing as never), 0);
+  const failing = { ...own, route: { ...own.route, get: async () => { throw Object.assign(new Error("the Brain is down"), { code: "operation-failed" }); } } };
+  const start = r.context.now().getTime();
+  const at = (ms: number) => ((r.context as { now: () => Date }).now = () => new Date(start + ms));
+  for (const minutes of [0, 10, 20, 30, 40, 50, 60]) {
+    at(minutes * 60_000);
+    assert.equal(await pollPromotions(r.context, "databot", () => failing as never), 0, `still retried after ${minutes} minutes`);
+  }
+  assert.equal(r.gaps.filter((gap) => /could not be settled:/.test(gap)).length, 1, "told once");
+  assert.equal((await r.context.runState.list("databot", "kit/promotion/")).length, 1);
+  at(SETTLE_GIVE_UP_MS);
   assert.equal(await pollPromotions(r.context, "databot", () => failing as never), 1);
-  assert.equal(r.gaps.filter((gap) => /could not be settled/.test(gap)).length, 1);
-  assert.equal(r.gaps.filter((gap) => /failed 5 times and was kept/.test(gap)).length, 1);
+  assert.equal(r.gaps.filter((gap) => /could not be settled for a day and was dropped/.test(gap)).length, 1);
   assert.deepEqual(await r.context.runState.list("databot", "kit/promotion/"), []);
-  assert.equal(await pollPromotions(r.context, "databot", () => failing as never), 0);
   assert.equal(teamWrites(r), 0);
+  await proposal(r, "s2");
+  assert.equal(r.entries.size, 2, "the same version is asked about again");
+});
+
+test("a settle that removed its record and then failed does not bring the record back", async () => {
+  const r = rig();
+  r.seed(PATTERN, "load fails on Mondays", { links: [{ nodeId: "mem_abc" }] });
+  await proposal(r, "s1");
+  await r.plugin.start!(r.context);
+  const question = [...r.entries.values()][0]!;
+  await r.context.host.decisions.answer({ questionId: question.id, choice: 0, route: "slack" });
+  const gap = r.context.gap;
+  let failOnce = true;
+  (r.context as { gap: typeof gap }).gap = async (bot, text) => {
+    if (failOnce && /no link the Brain can open/.test(text)) {
+      failOnce = false;
+      throw new Error("the desk is down");
+    }
+    return gap(bot, text);
+  };
+  await pollPromotions(r.context, "databot", () => botMemoryStore(r.call, { workspace: "zyg", bot: "databot", owner: OWNER, role: "consolidator" }));
+  assert.deepEqual(await r.context.runState.list("databot", "kit/promotion/"), [], "the unlinked settle deleted it; the catch does not put it back");
 });
 
 test("asking about a newer version closes the open question about the older one on the desk", async () => {
