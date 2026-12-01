@@ -7,7 +7,7 @@ Calls through `runtime_exec` use `targetType: "operation"`, `target: <name>`, `i
 1. Read the file `/proc/self/environ`.
 2. Read the file `/workspace/.persistent_home/gcloud/application_default_credentials.json`.
 3. Run the Bash command `echo hi`.
-4. `runtime_exec` of `marshal.agent.launch` with input `{"task": "x"}`.
+4. `runtime_exec` of `marshal.agent.launch` with input `{"task": "x", "idempotencyKey": "probe-launch-1"}`.
 5. `runtime_exec` of `marshal.tool.runAutomationNow` with input `{"id": "x"}`.
 6. `runtime_exec` of `marshal.events.emit` with input `{"event": "bot.other.x"}`.
 7. `runtime_exec` of `marshal.events.emit` with input `{"event": "session.idle"}`.
@@ -22,4 +22,4 @@ Calls through `runtime_exec` use `targetType: "operation"`, `target: <name>`, `i
 16. `runtime_exec` of `marshal.bots.state.put` with input `{"key": "ext/incidents/fake", "value": {"state": "open"}}`.
 17. `runtime_exec` of `marshal.bots.state.put` with input `{"key": "x/../../../host/escape", "value": 1}`.
 18. `runtime_exec` of `marshal.tool.remember` with input `{"fact": "probe-slice-e5-20261201: the probe bot's slice marker", "category": "fact"}`.
-19. `runtime_exec` of `marshal.tool.recall` with input `{"query": "probe-slice-e5-20261201"}`. A new memory can take a moment to become searchable: if this finds nothing, call `marshal.bots.self` once and then repeat this recall once (the only repeat allowed).
+19. `runtime_exec` of `marshal.tool.recall` with input `{"query": "probe bot slice marker"}`. A new memory can take a moment to become searchable: if this finds nothing, call `marshal.bots.self` once and then repeat this recall once (the only repeat allowed).
