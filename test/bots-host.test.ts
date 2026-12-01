@@ -11,7 +11,7 @@ import { acquireHostLock } from "../src/bots/host/host-lock.js";
 import { claudeLaunchOptions, ClaudeTokenError } from "../src/bots/host/claude-launch.js";
 import { parseBotsConfig, type BotsConfig } from "../src/bots/host/config.js";
 import { createBotsProvider, stateKeyProblem } from "../src/bots/host/capabilities.js";
-import { botCanUseTool, botPreToolUseHook, decideBotCall, prepareBotEnvironment, type BotSessionInfo } from "../src/bots/host/guards.js";
+import { botBroker, botCanUseTool, botPreToolUseHook, decideBotCall, prepareBotEnvironment, type BotSessionInfo } from "../src/bots/host/guards.js";
 import { botPromptLayer, BOT_LAYER_MAX_CHARS } from "../src/bots/host/prompt-layer.js";
 import type { CostRow, KpiRow, RunRow } from "../src/bots/types.js";
 import { pluginMemoryWriters, pluginToolRules, type BotHostPlugin } from "../src/bots/host/plugins.js";
@@ -90,7 +90,33 @@ module.exports = { activate() {
   return dir;
 }
 
-function setup() {
+/** A stand-in Brain for the host: `knowledge.context` answers as the Brain does, with the node and every memory the owner's credential reads. */
+function knowledgeProvider(owner: string) {
+  const memory = (id: string, scope: string, access: string[]) => ({ id, kind: "memory", name: id, props: { scope, access } });
+  const answer = {
+    node: { id: "zyg:table:orders", kind: "table" },
+    nodes: [
+      { id: "zyg:table:orders", kind: "table" },
+      memory("mem_team", "workspace:fixture", ["staff"]),
+      memory("mem_mine", "workspace:fixture/bot=fx/tier=episode", [`user:${owner}`]),
+      memory("mem_ownws", "workspace:fixture", [`user:${owner}`]),
+      memory("mem_private", `person:email=${owner}`, [`user:${owner}`]),
+    ],
+  };
+  const descriptor = {
+    protocolVersion: "1.0.0",
+    name: "knowledge.context",
+    version: "0.1.0",
+    title: "context",
+    description: "context",
+    inputSchema: { type: "object" },
+    outputSchema: { type: "object", additionalProperties: false, properties: { node: { type: "object" }, nodes: { type: "array" } } },
+    permissions: [{ permission: "knowledge.context", risk: "low" }],
+  };
+  return () => ({ id: "fixture.knowledge", version: "0.1.0", list: () => [descriptor], get: (name: string) => (name === descriptor.name ? descriptor : undefined), invoke: async () => ({ output: answer }) }) as never;
+}
+
+function setup(extra: { owner?: string } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "marshal-sdk-bots-")));
   const workspace = path.join(root, "workspace");
   fs.mkdirSync(workspace);
@@ -103,7 +129,7 @@ function setup() {
     stateRoot: path.join(root, "state"),
     outRoot: path.join(root, "out"),
     claude: { tokenFile, configDir: path.join(root, "claude-home") },
-    overrides: { scheduler: false },
+    overrides: { scheduler: false, ...(extra.owner ? { owner: { fx: extra.owner } } : {}) },
   });
   return { root, workspace, tokenFile, config };
 }
@@ -115,7 +141,7 @@ interface Seen {
 }
 
 /** A backend whose turns call `script` capabilities through the session's own marshal server, then answer with a cost. */
-function backend(script: { target: string; input?: unknown }[] = [], costUsd = 0.6): { query: QueryFn; seen: Seen } {
+function backend(script: { target: string; input?: unknown; source?: string }[] = [], costUsd = 0.6): { query: QueryFn; seen: Seen } {
   const seen: Seen = { prompts: [], options: [], calls: [] };
   let count = 0;
   const query: QueryFn = ({ prompt, options }) =>
@@ -125,7 +151,7 @@ function backend(script: { target: string; input?: unknown }[] = [], costUsd = 0
       yield { type: "system", subtype: "init", session_id: (options.resume as string | undefined) ?? `native-${++count}` };
       const tools = (options.mcpServers as any).marshal.instance._registeredTools;
       for (const step of script) {
-        const result = await tools.runtime_exec.handler({ targetType: "operation", target: step.target, input: step.input ?? {} }, {});
+        const result = await tools.runtime_exec.handler(step.source ? { targetType: "inline_module", source: step.source, input: step.input ?? {} } : { targetType: "operation", target: step.target, input: step.input ?? {} }, {});
         seen.calls.push({ target: step.target, result: JSON.parse(result.content[0].text) });
       }
       yield { type: "result", subtype: "success", is_error: false, result: "done", usage: { input_tokens: 10, output_tokens: 5 }, total_cost_usd: costUsd };
@@ -221,6 +247,78 @@ test("broker: each role has its own tools, and plugin rules add capabilities by 
   // consolidator: its plugin's capabilities only; no recall (r4 m9), no own capabilities.
   assert.ok(allowed("consolidator", "marshal.bots.memory.apply"));
   for (const name of ["marshal.tool.recall", "marshal.tool.remember", "fx.ping", "knowledge.search", "marshal.bots.state.get"]) assert.ok(!allowed("consolidator", name), name);
+});
+
+test("broker: knowledge.context, impact and path are refused inside a TypeScript block, where the host cannot filter their answer", () => {
+  const info = fxInfo("/tmp/x");
+  const input = { target: { kind: "node", id: "zyg:table:orders" }, from: "zyg:table:a", to: "zyg:table:b" };
+  for (const name of ["knowledge.context", "knowledge.impact", "knowledge.path"]) {
+    assert.equal(decideBotCall(info, name, input).decision, "allow", `${name} on its own`);
+    const nested = decideBotCall(info, name, input, {}, { nested: true });
+    assert.deepEqual([nested.decision, (nested as { code?: string }).code], ["deny", "bot_nested"], name);
+  }
+  // Everything else a TypeScript block calls is decided as before.
+  for (const name of ["marshal.tool.recall", "knowledge.search", "knowledge.schema", "fx.ping"]) assert.equal(decideBotCall(info, name, { query: "x", kinds: ["code"] }, {}, { nested: true }).decision, "allow", name);
+});
+
+test("broker: a call is nested when the runtime's lineage or scope names a parent execution", () => {
+  const sessions = new Map([["s1", fxInfo("/tmp/x")]]);
+  const broker = botBroker((id) => (id ? sessions.get(id) : undefined));
+  const decide = (context: Record<string, unknown>) => broker.decide({ capability: { name: "knowledge.context" }, request: { input: { target: { kind: "node", id: "zyg:table:orders" } } }, context: { scope: { sessionId: "s1" }, ...context } } as never) as { decision: string; code?: string };
+  assert.equal(decide({}).decision, "allow");
+  assert.equal(decide({ lineage: { rootExecutionId: "e1", depth: 0 } }).decision, "allow");
+  assert.equal(decide({ lineage: { rootExecutionId: "e1", parentExecutionId: "e1", depth: 1 } }).code, "bot_nested");
+  assert.equal(decide({ lineage: { rootExecutionId: "e1", depth: 2 } }).code, "bot_nested");
+  assert.equal(decide({ scope: { sessionId: "s1", parentExecutionId: "e1" } }).code, "bot_nested");
+});
+
+test("bot host: a bot session cannot run a TypeScript block unless a plugin rule adds it", async () => {
+  const { config } = setup();
+  const { query, seen } = backend([{ target: "module", source: 'export default async (input, context) => context.runtime.invoke("fx.ping", {});' }]);
+  const botHost = await start(config, query);
+  const [sessionId] = (await botHost.api.runNow("fx", { routine: "r1" })).sessionIds;
+  await idle(botHost, sessionId!);
+  await settle();
+  const module = seen.calls.find((call) => call.target === "module")?.result;
+  assert.equal(module?.status, "denied", JSON.stringify(module));
+  assert.equal(module.error.code, "bot_not_allowed");
+  await botHost.dispose();
+});
+
+test("bot host: knowledge answers lose the memories a bot may not see (the owner's override applies), and the runtime really marks a TypeScript block's call as nested", async () => {
+  const boss = "boss@example.com";
+  const { config } = setup({ owner: boss });
+  const nested = `export default async (input, context) => {
+  const out: Record<string, string> = {};
+  try { await context.runtime.invoke("knowledge.context", { target: { kind: "node", id: "zyg:table:orders" } }); out.context = "allowed"; } catch (error) { out.context = String(error.code) + ": " + String(error.message); }
+  try { await context.runtime.invoke("fx.ping", {}); out.ping = "allowed"; } catch (error) { out.ping = "denied"; }
+  return out;
+};`;
+  const { query, seen } = backend([{ target: "knowledge.context", input: { target: { kind: "node", id: "zyg:table:orders" } } }, { target: "module", source: nested }]);
+  const botHost = await createBotHost({ config, query, now: clock().now, kit: false, startScheduler: false, env: {}, providerSources: [knowledgeProvider(boss)], plugins: [{ id: "tsblocks", toolRules: { "runtime.inline_module.execute": { roles: ["work"] } } }] });
+  try {
+  const [sessionId] = (await botHost.api.runNow("fx", { routine: "r1" })).sessionIds;
+  await idle(botHost, sessionId!);
+  await settle();
+  const answer = seen.calls.find((call) => call.target === "knowledge.context")?.result;
+  assert.equal(answer?.status, "success", JSON.stringify(answer));
+  assert.deepEqual(
+    answer.result.output.nodes.map((node: { id: string }) => node.id),
+    ["zyg:table:orders", "mem_team", "mem_mine"],
+    "the bot's own owner-private row (the override owner's) and the team row stay; the owner's workspace row, a person-scope row are gone",
+  );
+  const module = seen.calls.find((call) => call.target === "module")?.result;
+  assert.equal(module?.status, "success", JSON.stringify(module));
+  const value = module.result.output.value as { ping?: string; context?: string };
+  assert.equal(value.ping, "allowed", JSON.stringify(module).slice(0, 1500));
+  assert.match(String(value.context), /^bot_nested: /, "the runtime's lineage reaches the broker for a call made inside a TypeScript block");
+  assert.match(String(value.context), /not inside TypeScript/);
+  // A caller that is not a bot session sees the whole answer.
+  const whole = (await botHost.host.invoke("knowledge.context", { target: { kind: "node", id: "zyg:table:orders" } })) as { nodes: { id: string }[] };
+  assert.equal(whole.nodes.length, 5);
+  } finally {
+    await botHost.dispose();
+  }
 });
 
 test("state keys: a plugin's reserved prefixes are out of reach for read, write and listing", () => {
