@@ -42,7 +42,7 @@ export function botBroker(
   rules: Readonly<Record<string, BotToolRule>> = {},
   /** A bot whose memory writes are off (r4 N9.2: the Brain caller is not its owner). */
   blocked?: (bot: string) => boolean,
-  /** Plugin operations and rules that write memory (`writesMemory`), refused with remember and forget while `blocked`. */
+  /** Plugin operations and rules that write memory (`writesMemory`): refused, like remember and forget, while the bot's owner check fails. */
   memoryWriters: ReadonlySet<string> = new Set(),
 ): PermissionBroker {
   return {

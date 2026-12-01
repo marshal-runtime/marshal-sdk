@@ -6,6 +6,7 @@ import { test } from "node:test";
 import type { QueryFn } from "../src/agent-port.js";
 import { createBotHost, DEFAULT_BOT_HOST_PLUGINS } from "../src/bots/host/bot-host.js";
 import { configPathProblems, parseBotsConfig, type BotsConfig } from "../src/bots/host/config.js";
+import type { BotHostPlugin } from "../src/bots/host/plugins.js";
 import { botPromptLayer } from "../src/bots/host/prompt-layer.js";
 import { hostCommandPorts } from "../src/bots/host/slack/ports.js";
 import { slackFrontPlugin, type SlackFrontPlugin } from "../src/bots/host/slack/front.js";
@@ -222,11 +223,18 @@ test("a Slack turn: chat reads with low-risk capabilities only, replies once, an
 
 test("N9.2: when the Brain's caller is not the bot's owner, a gap is raised and memory writes are refused", async () => {
   const { config } = setup({ caller: "stranger@example.com" });
-  const work = backend([{ target: "marshal.tool.remember", input: { fact: "x" } }]);
-  const botHost = await createBotHost({ config, query: work.query, kit: false, startScheduler: false, env: {}, plugins: [] });
+  const work = backend([{ target: "marshal.tool.remember", input: { fact: "x" } }, { target: "marshal.bots.fxmem.apply" }]);
+  const SCHEMA = { type: "object", additionalProperties: true };
+  const memoryPlugin = {
+    id: "fxmem",
+    operations: { "marshal.bots.fxmem.apply": { title: "Apply", description: "Writes memory.", caller: "bot", risk: "low", roles: ["work"], writesMemory: true, input: SCHEMA, output: SCHEMA, run: async () => ({ wrote: true }) } },
+  } as unknown as BotHostPlugin;
+  const botHost = await createBotHost({ config, query: work.query, kit: false, startScheduler: false, env: {}, plugins: [memoryPlugin] });
   const [sessionId] = (await botHost.api.runNow("fx", { routine: "r1" })).sessionIds;
   for (let index = 0; index < 100 && botHost.host.sessions.get(sessionId!)?.state === "running"; index += 1) await settle(5);
   assert.match(JSON.stringify(work.seen.calls[0]), /bot_owner_mismatch/);
+  assert.match(JSON.stringify(work.seen.calls[1]), /bot_owner_mismatch/, "the host wires the plugins' memory writers into the block");
+  assert.doesNotMatch(JSON.stringify(work.seen.calls[1]), /"wrote":true/);
   assert.match(readTree(path.join(config.outRoot, "fx", "desk")), /stranger@example\.com, not as the owner/);
   await botHost.dispose();
 

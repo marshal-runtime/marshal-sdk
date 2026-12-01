@@ -39,9 +39,9 @@ import { BOT_JOBS, reconcileBots, setBotEnabled, type LoadedBot, type ReconcileR
  * rules and reserved state through `BotHostPlugin`, so the shared host files stay as they are.
  */
 export const DEFAULT_BOT_HOST_PLUGINS: readonly ((options: BotHostOptions) => BotHostPlugin | undefined)[] = [
-  // The Slack front (lane S): on only when bots.json has a `slack` entry. `memoryFilter`: this host filters every bot
-  // session's knowledge answers by its slice and owner (`toolCall` below), so `slack.<bot>.allow` is honoured (r4 N5).
-  (options) => (options.config.slack ? slackFrontPlugin({ settingsOf: (bot) => options.config.slack?.[bot], ports: hostCommandPorts, memoryFilter: true }) : undefined),
+  // The Slack front (lane S): on only when bots.json has a `slack` entry. It ignores `slack.<bot>.allow` (with a gap)
+  // until the memory filter keeps the owner's private rows and nested knowledge calls from a colleague's session (r4 N5).
+  (options) => (options.config.slack ? slackFrontPlugin({ settingsOf: (bot) => options.config.slack?.[bot], ports: hostCommandPorts }) : undefined),
 ];
 
 /** One bot as this host runs it. */
@@ -553,6 +553,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
           context: contextOf,
           hasBot: (name) => bots.has(name),
           offline: (name) => (offline.has(operationPlugin.get(name) ?? "") ? `${name} is off: its plugin ${operationPlugin.get(name)} did not start.` : undefined),
+          memoryBlocked: (bot) => (bot === undefined ? ownerMismatch.size > 0 : ownerMismatch.has(bot)),
         }),
     ],
     prompt: {
