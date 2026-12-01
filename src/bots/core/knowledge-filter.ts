@@ -35,13 +35,15 @@ function accessOf(value: Record<string, unknown>): string[] | undefined {
 }
 
 /**
- * Whether a bot session may see this memory: the team's workspace scope itself, or a row of its own slice that is not the
- * playbook page and is the owner's alone. A memory whose scope the answer does not carry is not shown (fail closed).
+ * Whether a bot session may see this memory: a team row of the workspace scope itself (its access includes `staff`; the
+ * owner's own `audience: "me"` rows there are not for a session that answers colleagues), or a row of its own slice that
+ * is not the playbook page and is the owner's alone. A memory whose scope or access the answer does not carry is not
+ * shown (fail closed).
  */
 function allowed(value: Record<string, unknown>, rules: KnowledgeFilterRules): boolean {
   const scope = scopeOf(value);
   if (scope === undefined) return false;
-  if (scope === rules.workspaceScope) return true;
+  if (scope === rules.workspaceScope) return accessOf(value)?.includes("staff") === true;
   if (!isBotScope(scope) || !(scope === rules.slice || scope.startsWith(`${rules.slice}/`))) return false;
   if (scope === `${rules.slice}/page` || scope.startsWith(`${rules.slice}/page/`)) return false;
   return ownerOnlyAccess(accessOf(value), rules.owner);
