@@ -51,7 +51,7 @@ function fixturePackage(root: string, caller: string): string {
   fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "@fixture/bots", version: "0.1.0", private: true, type: "commonjs", main: "runtime.cjs" }));
   fs.writeFileSync(
     path.join(dir, "runtime.cjs"),
-    `const OUT = { type: "object", additionalProperties: true };
+    `const OUT = { type: "object", additionalProperties: false, properties: { ok: { type: "boolean" }, caller: { type: "string" } } };
 const risks = { "fx.read": "low", "fx.write": "medium", "knowledge.schema": "low" };
 const handlers = { "fx.read": async () => ({ ok: true }), "fx.write": async () => ({ ok: true }), "knowledge.schema": async () => ({ caller: ${JSON.stringify(caller)} }) };
 module.exports = { activate() {

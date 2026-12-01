@@ -501,10 +501,6 @@ export function slackFrontPlugin(options: SlackFrontOptions): SlackFrontPlugin {
     id: "slack-front",
     fronts,
     operations,
-    toolRules: {
-      "marshal.bots.slack.reply": { roles: ["chat"] },
-      "marshal.bots.channel.post": { roles: ["work"] },
-    },
     reservedStatePrefixes: ["host/", "slack/"],
     roleCapabilities: (bot, role) => (role === "chat" ? (chatCapabilities.get(bot.entry.id) ?? []) : []),
     promptLines: (bot, role) => (!enabledFor(bot) ? [] : role === "chat" ? [CHAT_LINE] : role === "work" ? [WORK_LINE] : []),
