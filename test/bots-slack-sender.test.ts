@@ -38,6 +38,17 @@ test("the sender posts to the bot's channel, a thread, a DM and a response_url, 
   assert.equal(posts[3]!.body.response_type, "ephemeral");
 });
 
+test("unthreaded drops thread_ts only from an ephemeral; a normal reply keeps its thread", async () => {
+  const { slack, sender } = setup();
+  await sender.send(sender.eventReply("e1"), "notice", { origin: "host", ephemeralTo: "UOWN", unthreaded: true });
+  await sender.send(sender.eventReply("e1"), "notice", { origin: "host", ephemeralTo: "UOWN" });
+  await sender.send(sender.eventReply("e1"), "reply", { origin: "host", unthreaded: true });
+  const [toplevel, threaded, reply] = slack.posts();
+  assert.deepEqual([toplevel!.method, toplevel!.body.channel, toplevel!.body.thread_ts, toplevel!.body.user], ["chat.postEphemeral", "CWORK", undefined, "UOWN"]);
+  assert.deepEqual([threaded!.method, threaded!.body.thread_ts], ["chat.postEphemeral", "9.9"]);
+  assert.deepEqual([reply!.method, reply!.body.thread_ts], ["chat.postMessage", "9.9"]);
+});
+
 test("a destination the sender didn't mint is refused on every path", async () => {
   const { slack, sender } = setup();
   for (const kind of ["channel", "event", "response"] as const) {
