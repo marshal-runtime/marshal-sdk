@@ -106,7 +106,10 @@ function brain(options: BrainOptions = {}) {
       case "memory.search":
         return { memories: [] };
       case "knowledge.context": {
-        const id = String((input.target as { id?: string }).id);
+        const target = input.target as { kind?: string; id?: string; path?: string };
+        // Indexed code is any path outside missing/; a node resolves when it is a zyg: id.
+        if (target.kind === "code") return target.path && !target.path.startsWith("missing/") ? { node: { id: `code:${target.path}` }, nodes: [] } : { nodes: [] };
+        const id = String(target.id);
         return id.startsWith("zyg:") ? { node: { id }, nodes: [{ id }] } : { nodes: [] };
       }
       case "knowledge.schema":
@@ -814,7 +817,7 @@ test("an answer is bound to the version the owner saw: a pattern that changed fi
   assert.equal(second.status, "open");
 });
 
-test("the route itself refuses a promotion whose pattern changed, and a pattern outside the slice or a non-consolidator caller", async () => {
+test("the route itself refuses a promotion whose pattern changed, one with no link the Brain can open, and a pattern outside the slice or a non-consolidator caller", async () => {
   const b = brain();
   const p = b.seed(PATTERN, "a pattern");
   const outside = b.seed("workspace:zyg", "a team row", { access: ["staff"] });
@@ -824,7 +827,9 @@ test("the route itself refuses a promotion whose pattern changed, and a pattern 
   const worker = botMemoryStore(b.call, { workspace: "zyg", bot: "databot", owner: OWNER, role: "work" });
   await assert.rejects(() => worker.promote({ patternId: p.id, expect: "v1", content: "c", links: [] }), /may read memory but not change it|only its own slice/);
   assert.equal(b.writes("memory.create").length, 0);
-  const done = await consolidator.promote({ patternId: p.id, expect: "v1", content: "c", links: [] });
+  await assert.rejects(() => consolidator.promote({ patternId: p.id, expect: "v1", content: "c", links: [{ nodeId: "mem_abc" }] }), (error: unknown) => (error as { code?: string }).code === "promotion_unlinked");
+  assert.equal(b.writes("memory.create").length, 0, "no link the Brain can open: nothing is written");
+  const done = await consolidator.promote({ patternId: p.id, expect: "v1", content: "c", links: [{ nodeId: "zyg:airflow_dag:daily" }] });
   assert.equal(done.scope, "workspace:zyg");
 });
 
@@ -910,6 +915,33 @@ test("a settled question is remembered: a kept version is not asked again, a pro
   await proposal(promoted, "s3");
   assert.equal(promoted.entries.size, 1, "a promoted pattern is never proposed again");
   assert.equal(teamWrites(promoted), 1);
+});
+
+test("Promote shares only the links the Brain can open: a memory id, a node that is gone and an unindexed path are left out", async () => {
+  const r = rig();
+  r.seed(PATTERN, "load fails on Mondays", { links: [{ nodeId: "zyg:airflow_dag:daily" }, { nodeId: "mem_abc" }, { nodeId: "entity:gone/x" }, { path: "dags/daily.py" }, { path: "missing/old.py" }] });
+  await proposal(r);
+  await r.plugin.start!(r.context);
+  const question = [...r.entries.values()][0]!;
+  await r.context.host.decisions.answer({ questionId: question.id, choice: 0, route: "slack" });
+  const settled = await r.plugin.settlePromotion(r.entries.get(question.id)!);
+  assert.equal(settled.settled && settled.promoted, true);
+  const team = r.writes("memory.create").map((each) => each.input).find((input) => input.scope === "workspace:zyg")!;
+  assert.deepEqual(team.links, [{ nodeId: "zyg:airflow_dag:daily" }, { path: "dags/daily.py" }]);
+});
+
+test("Promote of a pattern with no link the Brain can open writes nothing, settles as kept and tells the owner once", async () => {
+  const r = rig();
+  r.seed(PATTERN, "load fails on Mondays", { links: [{ nodeId: "mem_abc" }] });
+  await proposal(r);
+  await r.plugin.start!(r.context);
+  const question = [...r.entries.values()][0]!;
+  await r.context.host.decisions.answer({ questionId: question.id, choice: 0, route: "slack" });
+  const settled = await r.plugin.settlePromotion(r.entries.get(question.id)!);
+  assert.deepEqual(settled, { settled: true, promoted: false, reason: "no link the Brain can open" });
+  assert.equal(teamWrites(r), 0);
+  assert.deepEqual(await r.context.runState.list("databot", "kit/promotion/"), [], "the pending record is gone");
+  assert.equal(r.gaps.filter((gap) => /no link the Brain can open/.test(gap)).length, 1);
 });
 
 test("asking about a newer version closes the open question about the older one on the desk", async () => {

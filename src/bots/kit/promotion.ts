@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import type { DecisionEntry } from "../../decisions.js";
 import { scopeString, type BrainMemoryLink } from "../../memory.js";
-import { PATTERN_CHANGED, promotionToken, workspaceScope, type BotMemoryStore } from "../core/memory-slice.js";
+import { PATTERN_CHANGED, PROMOTION_UNLINKED, promotionToken, workspaceScope, type BotMemoryStore } from "../core/memory-slice.js";
 import type { BotHostContext } from "../host/plugins.js";
 import type { ListedRow } from "./plan.js";
 
@@ -139,7 +139,7 @@ export async function pendingPromotions(context: BotHostContext, bot: string): P
  * What an answer to a promotion question does. `Promote` re-reads the pattern: when its version is not the one the owner saw,
  * the question is asked again (with the pattern as it is now) and nothing is written; otherwise the team memory is written
  * with the owner's credential through the slice route's one outside write (scope `workspace:<ws>`, `audience: "team"`,
- * category `fact`, the pattern's links plus an `about` link to the pattern, the pattern id in the text). Anything else keeps the
+ * category `fact`, those of the pattern's links the Brain can open, the pattern id in the text; a pattern with none is kept in the bot and the owner is told). Anything else keeps the
  * pattern where it is. The Slack front calls this with the desk entry of an answer it received; the host's poll calls it for
  * answers that came another way. Safe to call twice, also at once: a question being settled is skipped by a second call
  * (the host is one process under its lock), and a settled question has no pending record left.
@@ -201,6 +201,12 @@ async function settleHeld(context: BotHostContext, store: (bot: string) => BotMe
     return { settled: true, promoted: true, teamMemoryId: team.id };
   } catch (error) {
     if ((error as { code?: unknown }).code === PATTERN_CHANGED) return reask();
+    if ((error as { code?: unknown }).code === PROMOTION_UNLINKED) {
+      await markSettled(context, bot, pending, "kept");
+      await context.runState.delete(bot, key);
+      await context.gap(bot, `A promotion for ${bot} was approved, but pattern ${pending.patternId} has no link the Brain can open, so nothing was shared. Link it to the DAG, table or file it is about; the next consolidation can propose it again.`);
+      return { settled: true, promoted: false, reason: "no link the Brain can open" };
+    }
     throw error;
   }
 }
