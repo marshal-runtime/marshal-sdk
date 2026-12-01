@@ -317,6 +317,22 @@ test("bot host: the plugin context's memoryWritesBlocked is true for a bot whose
   assert.deepEqual(await blockedFor("   "), { fx: true, other: false });
 });
 
+test("bot host: a bot session with an unknown role label gets chat, the narrowest role (the consolidator writes memory since M3)", async () => {
+  const { config } = setup();
+  let context: Parameters<NonNullable<BotHostPlugin["start"]>>[0] | undefined;
+  const botHost = await createBotHost({ config, query: backend().query, now: clock().now, kit: false, startScheduler: false, env: {}, plugins: [{ id: "probe", start: async (given) => void (context = given) }] });
+  try {
+    const roleWith = (labels: Record<string, string>) =>
+      context!.roleOfSession(botHost.host.sessions.create({ title: "t", runtime: "claude", native: { kind: "claude", cwd: config.workspace.root }, labels }).id);
+    assert.equal(roleWith({ bot: "fx", botRole: "nonsense" }), "chat");
+    assert.equal(roleWith({ bot: "fx", botRole: "consolidator" }), "consolidator");
+    assert.equal(roleWith({ bot: "fx" }), "work");
+    assert.equal(roleWith({ bot: "nobody", botRole: "nonsense" }), undefined);
+  } finally {
+    await botHost.dispose();
+  }
+});
+
 test("bot host: knowledge answers lose the memories a bot may not see (the owner's override applies), and the runtime really marks a TypeScript block's call as nested", async () => {
   const boss = "boss@example.com";
   const { config } = setup({ owner: boss });

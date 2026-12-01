@@ -198,8 +198,8 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
   const roleOf = (session: SessionRecord | undefined): BotRole | undefined => {
     if (!botNameOf(session)) return undefined;
     const label = session?.labels?.[BOT_ROLE_LABEL];
-    // An unknown role label gets the narrowest role, never the widest.
-    return label === undefined ? "work" : (BOT_ROLES as readonly string[]).includes(label) ? (label as BotRole) : "consolidator";
+    // An unknown role label gets the narrowest role, never the widest: chat (no writes). Since M3 the consolidator writes patterns and pages, as the memory store's own default already assumes.
+    return label === undefined ? "work" : (BOT_ROLES as readonly string[]).includes(label) ? (label as BotRole) : "chat";
   };
   const infoOf = (session: SessionRecord | undefined): BotSessionInfo | undefined => {
     const name = botNameOf(session);
