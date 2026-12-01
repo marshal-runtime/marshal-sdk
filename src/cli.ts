@@ -20,7 +20,7 @@ const USAGE = `marshal-sdk <command> [options]
   agent-run One run of an agent an extension declares (contributes.agents), from a working folder.
               --cwd <dir> --state <dir> --logs <dir> [--agent @scope/name[:id]] [--prompt <text | @file>] [--fake]
               (agent-run --help for the rest)
-  bots      Run the bots extensions declare: bots serve|check --config <bots.json> (docs/bots.md).
+  bots      Run the bots extensions declare: bots serve|check|memory ... --config <bots.json> (docs/bots.md).
   sessions  List or search the sessions a host wrote.
               --state <dir> [--search <words>] [--run <id>] [--transcript <session id>]
   serve     Serve a host over the link (docs/link.md) so another Marshal can watch and drive it.

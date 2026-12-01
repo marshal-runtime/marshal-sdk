@@ -1,10 +1,12 @@
 import { readExtensionBots } from "../core/index.js";
 import { readBotsConfig } from "./config.js";
+import { MEMORY_USAGE, memoryCommand } from "./memory-cli.js";
 
 const USAGE = `marshal-sdk bots <command>
 
   serve --config <bots.json>   Run the bots of the listed packages until stopped (SIGINT or SIGTERM).
   check --config <bots.json>   Validate the config and every package's bots, then exit.
+  memory <bot> page | restore <id> | playbook on|off --config <bots.json>   Owner controls of a bot's memory.
 `;
 
 function configPath(args: readonly string[]): string {
@@ -21,10 +23,14 @@ export async function botsCommand(args: readonly string[]): Promise<number> {
   try {
     if (command === "check") {
       const config = readBotsConfig(configPath(rest));
+      const ids = new Set<string>();
       for (const packageRoot of config.packages) {
         const declared = readExtensionBots(packageRoot);
+        for (const bot of declared.bots) ids.add(bot.id);
         log(`${declared.identity}@${declared.version}: ${declared.bots.map((bot) => bot.id).join(", ") || "no bots"}`);
       }
+      // The same rule `serve` applies: a memory key names a bot the packages declare.
+      for (const name of Object.keys(config.memory ?? {})) if (!ids.has(name)) throw new Error(`bots.json: memory.${name}: no bot "${name}" in the packages.`);
       return 0;
     }
     if (command === "serve") {
@@ -43,6 +49,13 @@ export async function botsCommand(args: readonly string[]): Promise<number> {
       await botHost.dispose();
       log("stopped");
       return 0;
+    }
+    if (command === "memory") {
+      if (rest.length === 0 || rest[0] === "--help") {
+        process.stdout.write(MEMORY_USAGE);
+        return rest.length === 0 ? 2 : 0;
+      }
+      return await memoryCommand(rest, configPath(rest), process.stdout);
     }
     process.stdout.write(USAGE);
     return command ? 2 : 0;

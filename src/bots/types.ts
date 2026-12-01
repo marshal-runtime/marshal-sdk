@@ -217,7 +217,7 @@ export interface ConsolidationReceipt {
 export interface ConsolidationRow extends LedgerBase {
   kind: "consolidation";
   bot: string;
-  phase: "list" | "apply" | "refused" | "skipped" | "failed" | "noplan" | "promotion";
+  phase: "list" | "apply" | "refused" | "skipped" | "failed" | "noplan" | "promotion" | "restore";
   sessionId?: string;
   /** What the listing showed, and what it dropped (not the owner's alone) or left for another night. */
   listed?: number;
@@ -225,8 +225,10 @@ export interface ConsolidationRow extends LedgerBase {
   deferred?: number;
   sourceHash?: string;
   receipts?: ConsolidationReceipt[];
-  /** A skipped or failed night's reason; a refused plan's check names (never row text). */
+  /** A skipped or failed night's reason; a refused plan's check names (never row text). A `restore` row: the row id and version. */
   reason?: string;
+  /** Who asked, for a `restore` the owner ran by hand. */
+  by?: string;
   diagnostics?: string[];
 }
 

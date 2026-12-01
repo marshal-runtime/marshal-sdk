@@ -926,3 +926,64 @@ test("bot host: the nightly job launches the kit's consolidator as the bot's con
     await botHost.dispose();
   }
 });
+
+const kitUnits = (botHost: BotHost) => botHost.host.automations.list().filter((automation) => automation.labels?.bot === "fx" && ["consolidate", "consolidateRun", "promotion"].includes(automation.labels?.botSource ?? ""));
+
+test("bot host: the playbook line reaches a work session; bots.json memory.<bot>.playbook false removes the consolidation units and the line, and wins over the manifest", async () => {
+  const on = setup();
+  const seenOn = backend();
+  const hostOn = await createBotHost({ config: on.config, query: seenOn.query, now: clock().now, kit: false, startScheduler: false, env: {} });
+  assert.equal(kitUnits(hostOn).length, 3);
+  const [sessionOn] = (await hostOn.api.runNow("fx", { routine: "r1" })).sessionIds;
+  await idle(hostOn, sessionOn!);
+  assert.match(JSON.stringify(seenOn.seen.options[0]!.systemPrompt ?? ""), /Your playbook opens your memory block\. To correct a rule, save an episode that cites its id\./);
+  await hostOn.dispose();
+
+  const off = setup();
+  const config = parseBotsConfig({ ...off.config, memory: { fx: { playbook: false } } });
+  const seenOff = backend();
+  const hostOff = await createBotHost({ config, query: seenOff.query, now: clock().now, kit: false, startScheduler: false, env: {} });
+  assert.deepEqual(kitUnits(hostOff).map((automation) => automation.labels?.botSource), ["promotion"], "no consolidate or consolidator unit; the promotion poll stays");
+  const [sessionOff] = (await hostOff.api.runNow("fx", { routine: "r1" })).sessionIds;
+  await idle(hostOff, sessionOff!);
+  assert.doesNotMatch(JSON.stringify(seenOff.seen.options[0]!.systemPrompt ?? ""), /Your playbook/);
+  await hostOff.dispose();
+
+  const explicitOn = parseBotsConfig({ ...off.config, memory: { fx: { playbook: true } } });
+  const hostExplicit = await createBotHost({ config: explicitOn, query: backend().query, now: clock().now, kit: false, startScheduler: false, env: {} });
+  assert.equal(kitUnits(hostExplicit).length, 3);
+  await hostExplicit.dispose();
+});
+
+test("bot host: a memory.<bot> key for a bot the host does not run stops the start", async () => {
+  const { config } = setup();
+  await assert.rejects(createBotHost({ config: parseBotsConfig({ ...config, memory: { ghost: { playbook: false } } }), query: backend().query, kit: false, startScheduler: false, env: {} }), /memory\.ghost: no bot "ghost"/);
+});
+
+test("bot host: the owner's live playbook switch removes and restores the consolidation units at once, and a refused caller cannot use it", async () => {
+  const { config } = setup();
+  const botHost = await createBotHost({ config, query: backend().query, now: clock().now, kit: false, startScheduler: false, env: {} });
+  assert.equal(kitUnits(botHost).length, 3);
+  const off = (await botHost.host.invoke("marshal.bots.memory.playbook", { bot: "fx", enabled: false })) as { success: boolean; playbook?: boolean };
+  assert.deepEqual(off, { success: true, bot: "fx", playbook: false });
+  assert.deepEqual(kitUnits(botHost).map((automation) => automation.labels?.botSource), ["promotion"]);
+  assert.equal(botHost.bots.get("fx")!.entry.memory?.playbook, false);
+  const on = (await botHost.host.invoke("marshal.bots.memory.playbook", { bot: "fx", enabled: true })) as { success: boolean };
+  assert.equal(on.success, true);
+  assert.equal(kitUnits(botHost).length, 3);
+  const unknown = (await botHost.host.invoke("marshal.bots.memory.playbook", { bot: "ghost", enabled: false })) as { success: boolean; error?: string };
+  assert.equal(unknown.success, false);
+  assert.match(unknown.error ?? "", /No bot ghost/);
+  await botHost.dispose();
+});
+
+test("bot host: a plugin prompt line that does not fit the layer is logged once per bot, role and line at start", async () => {
+  const { config } = setup();
+  const logs: string[] = [];
+  const long = "x".repeat(BOT_LAYER_MAX_CHARS);
+  const botHost = await createBotHost({ config, query: backend().query, now: clock().now, kit: false, startScheduler: false, env: {}, log: (line) => void logs.push(line), plugins: [fxPlugin({}, { promptLines: (_bot, role) => (role === "work" ? [long] : []) })] });
+  const told = logs.filter((line) => /did not fit/.test(line));
+  assert.equal(told.length, 1);
+  assert.match(told[0]!, /bot fx: a prompt line for its work sessions/);
+  await botHost.dispose();
+});

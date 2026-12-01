@@ -28,6 +28,9 @@ const CONSOLIDATOR_TIMEOUT_MS = (12 + 3) * 60_000;
 /** How long the record of a consolidator session nobody waits on is kept after it ends. */
 const RUN_RECORD_GRACE_MS = 60_000;
 
+/** The one prompt line the kit adds to a work session of a bot whose playbook is on (v3 §2.5, "The prompt layer"). */
+export const PLAYBOOK_LINE = "Your playbook opens your memory block. To correct a rule, save an episode that cites its id.";
+
 /** The kit package's folder: `extensions/bot-kit` beside the SDK's own package.json (from `src/` or `dist/src/`). */
 export function botKitRoot(): string {
   let dir = path.dirname(fileURLToPath(import.meta.url));
@@ -52,6 +55,24 @@ const LIST_OUTPUT = json({
     previousPage: {},
   },
 });
+const PAGE_OUTPUT = json({
+  additionalProperties: false,
+  required: ["success"],
+  properties: {
+    success: { type: "boolean" },
+    error: { type: "string" },
+    playbook: { type: "boolean" },
+    state: { type: "string", enum: ["none", "ok", "bad"] },
+    problem: { type: "string" },
+    id: { type: "string" },
+    compiledAt: { type: "string" },
+    ageDays: { type: "number" },
+    rules: { type: "array", items: { type: "object" } },
+  },
+});
+const RESTORE_OUTPUT = json({ additionalProperties: false, required: ["success"], properties: { success: { type: "boolean" }, error: { type: "string" }, id: { type: "string" }, version: { type: "number" } } });
+const PLAYBOOK_OUTPUT = json({ additionalProperties: false, required: ["success"], properties: { success: { type: "boolean" }, error: { type: "string" }, bot: { type: "string" }, playbook: { type: "boolean" } } });
+const BOT_NAME = { type: "string", minLength: 1, maxLength: 64 };
 const APPLY_OUTPUT = json({
   additionalProperties: false,
   required: ["success"],
@@ -131,13 +152,26 @@ export function botKitPlugin(options: { schedule?: string; root?: string } = {})
   /** `shape` is what makes the unit a different one (its schedule, its target); `enabled` is not part of it, or a pause would recreate it. */
   const unit = (source: string, shape: string, input: PluginUnit["input"]): PluginUnit => ({ source, triggerIndex: 0, signature: sha(source, KIT_VERSION, shape), input, role: "consolidator" });
   const units = (bot: LoadedBot, enabled: boolean): PluginUnit[] => {
-    if (!enabledFor(bot)) return [];
+    if (bot.entry.memory?.slice === false) return [];
     const name = bot.entry.identity?.displayName ?? bot.entry.id;
+    // The playbook switch stops consolidation and the page; the promotion poll stays, so an approved or expiring question still settles.
+    const promotion = unit("promotion", PROMOTION_POLL_SCHEDULE, { name: `${name} promotion`, job: { id: KIT_JOBS.promotion, input: { bot: bot.entry.id } }, triggerType: "schedule", schedule: PROMOTION_POLL_SCHEDULE, timezone: "UTC", enabled });
+    if (!enabledFor(bot)) return [promotion];
     return [
       unit("consolidate", schedule, { name: `${name} consolidate`, job: { id: KIT_JOBS.consolidate, input: { bot: bot.entry.id } }, triggerType: "schedule", schedule, timezone: "UTC", enabled }),
       unit("consolidateRun", KIT_EVENT, { name: `${name} consolidator`, extension: { id: BOT_KIT_IDENTITY, agent: "consolidator", input: { target: bot.entry.id } }, triggerType: "event", event: KIT_EVENT, eventMatch: { bot: bot.entry.id }, enabled }),
-      unit("promotion", PROMOTION_POLL_SCHEDULE, { name: `${name} promotion`, job: { id: KIT_JOBS.promotion, input: { bot: bot.entry.id } }, triggerType: "schedule", schedule: PROMOTION_POLL_SCHEDULE, timezone: "UTC", enabled }),
+      promotion,
     ];
+  };
+  /** An owner operation names its bot (the schema says so; this holds when a path does not validate input). */
+  const botOf = (call: { bot?: string }): string => {
+    if (!call.bot) throw new Error("bot is required.");
+    return call.bot;
+  };
+  /** The consolidator's operations stop once the owner turns the playbook off, also for a run already going. */
+  const consolidating = (context: BotHostContext, bot: string) => {
+    const loaded = context.bots.get(bot);
+    if (!loaded || !enabledFor(loaded)) throw Object.assign(new Error(`${bot}'s playbook is off; nothing is consolidated.`), { code: "playbook_off" });
   };
 
   const runRow = (context: BotHostContext, request: JobRequest, bot: string, state: "finished" | "failed", reason: string, outcome: "skipped" | "error"): RunRow => {
@@ -214,6 +248,12 @@ export function botKitPlugin(options: { schedule?: string; root?: string } = {})
     const record = runs.get(sessionId);
     runs.delete(sessionId);
     if (!record?.closed) {
+      const now = context.bots.get(bot);
+      // The owner turned the playbook off while it ran: the refused plan is what they asked for, not a failure for the desk.
+      if (!now || !enabledFor(now)) {
+        await recordConsolidation(context, { bot, phase: "noplan", sessionId, reason: "the playbook was turned off during the run" });
+        return;
+      }
       const reason = outcome === "timeout" ? "the consolidator did not finish in time" : "the consolidator ended without applying a plan";
       await recordConsolidation(context, { bot, phase: "noplan", sessionId, reason });
       await context.gap(bot, `${bot}'s nightly consolidation: ${reason}; nothing was written.`);
@@ -221,6 +261,62 @@ export function botKitPlugin(options: { schedule?: string; root?: string } = {})
   };
 
   const operations: Record<string, BotOperation> = {
+    "marshal.bots.memory.page": {
+      title: "Show a bot's playbook page",
+      description: "The bot's current bot-playbook/v1 page (rules with their ids and cites, when it was compiled, its age), or why there is none the sessions can use. Host and owner only.",
+      caller: "owner",
+      risk: "low",
+      input: json({ additionalProperties: false, required: ["bot"], properties: { bot: BOT_NAME } }),
+      output: PAGE_OUTPUT,
+      run: async (call, context) => {
+        const bot = botOf(call);
+        const loaded = context.bots.get(bot);
+        if (!loaded) throw new Error(`No bot ${bot} on this host.`);
+        const playbook = enabledFor(loaded);
+        const page = await storeFor(context)(bot).page();
+        if (page.state === "none") return { playbook, state: "none" };
+        if (page.state === "bad") return { playbook, state: "bad", problem: page.problem };
+        const age = context.now().getTime() - Date.parse(page.page.compiledAt);
+        return { playbook, state: "ok", id: page.row.id, compiledAt: page.page.compiledAt, ...(Number.isFinite(age) ? { ageDays: Math.max(0, Math.round((age / 86_400_000) * 10) / 10) } : {}), rules: page.page.rules };
+      },
+    },
+    "marshal.bots.memory.restore": {
+      title: "Restore a retired memory of a bot",
+      description: "Brings a retired row of the bot's own slice (an episode, a pattern or the page) back, through the slice route's fence: a row outside the slice, or not the owner's alone, is refused. Writes a ledger row naming who asked. Host and owner only.",
+      caller: "owner",
+      risk: "medium",
+      writesMemory: true,
+      input: json({ additionalProperties: false, required: ["bot", "id"], properties: { bot: BOT_NAME, id: ID } }),
+      output: RESTORE_OUTPUT,
+      run: async (call, context) => {
+        const bot = botOf(call);
+        const loaded = context.bots.get(bot);
+        if (!loaded) throw new Error(`No bot ${bot} on this host.`);
+        const id = String(call.input.id ?? "");
+        const store = storeFor(context)(bot);
+        if (!store.route.restore) throw new Error("This Brain does not offer restore.");
+        const restored = await store.route.restore({ id });
+        // The id and version only, never the row's text.
+        // An owner operation acts as the owner, from the link or from a session on the host; the session is named beside it.
+        await recordConsolidation(context, { bot, phase: "restore", by: loaded.entry.owner, ...(call.sessionId ? { sessionId: call.sessionId } : {}), reason: `restored ${restored.id}${restored.version === undefined ? "" : ` (version ${restored.version})`}` });
+        return { id: restored.id, ...(restored.version === undefined ? {} : { version: restored.version }) };
+      },
+    },
+    "marshal.bots.memory.playbook": {
+      title: "Turn a bot's playbook on or off",
+      description: "Live switch for `memory.<bot>.playbook`: off removes the bot's consolidation automations and stops its sessions from seeing the page; on restores them. It lasts until the host restarts: the CLI also writes bots.json. Host and owner only.",
+      caller: "owner",
+      risk: "medium",
+      input: json({ additionalProperties: false, required: ["bot", "enabled"], properties: { bot: BOT_NAME, enabled: { type: "boolean" } } }),
+      output: PLAYBOOK_OUTPUT,
+      run: async (call, context) => {
+        if (typeof call.input.enabled !== "boolean") throw new Error("enabled must be true or false.");
+        if (!context.setPlaybook) throw new Error("This host cannot change the playbook switch while running.");
+        const bot = botOf(call);
+        await context.setPlaybook(bot, call.input.enabled);
+        return { bot, playbook: call.input.enabled };
+      },
+    },
     "marshal.bots.memory.list": {
       title: "List the bot's memory for consolidation",
       description: "The consolidator's only read: the bot's live patterns, then its episodes oldest first (at most 150, each cut and wrapped as untrusted), the previous playbook page and what was left for another night.",
@@ -231,6 +327,7 @@ export function botKitPlugin(options: { schedule?: string; root?: string } = {})
       output: LIST_OUTPUT,
       run: async (call, context) => {
         if (!call.sessionId) throw new Error("memory.list needs a calling session.");
+        consolidating(context, call.bot!);
         return listForConsolidator(context, { bot: call.bot!, sessionId: call.sessionId }, describeOf(context), runs, (bot, reason, text) => gapOnce(context, bot, reason, text));
       },
     },
@@ -245,6 +342,7 @@ export function botKitPlugin(options: { schedule?: string; root?: string } = {})
       output: APPLY_OUTPUT,
       run: async (call, context) => {
         if (!call.sessionId) throw new Error("memory.apply needs a calling session.");
+        consolidating(context, call.bot!);
         return applyForConsolidator(context, { bot: call.bot!, sessionId: call.sessionId, plan: call.input.plan }, describeOf(context), runs);
       },
     },
@@ -264,6 +362,7 @@ export function botKitPlugin(options: { schedule?: string; root?: string } = {})
     },
     operations,
     reservedStatePrefixes: ["kit/"],
+    promptLines: (bot, role) => (role === "work" && bot.entry.memory?.slice !== false && enabledFor(bot) ? [PLAYBOOK_LINE] : []),
     onSessionEvent(type: "session.idle" | "session.failed", _payload: Record<string, unknown>, session: SessionRecord) {
       const waiter = waiters.get(session.id);
       waiter?.(type === "session.failed" ? "failed" : "idle");

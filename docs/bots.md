@@ -23,6 +23,7 @@ Every bot agent must set `mcpServers` (databot sets `[]`). A bot that needs the 
 ```bash
 marshal-sdk bots check --config bots.json   # validate the config and every package's bots, then exit
 marshal-sdk bots serve --config bots.json   # run until SIGINT or SIGTERM
+marshal-sdk bots memory <bot> page|restore <id>|playbook on|off --config bots.json   # the owner's memory controls (see "Memory kit")
 ```
 
 `serve`:
@@ -63,6 +64,7 @@ Every path is absolute. Unknown keys fail.
 | `claude.configDir` | The `CLAUDE_CONFIG_DIR` every Claude process gets, kept apart from the machine's own `~/.claude`. |
 | `link` | Optional. Serves the host over HTTP (`POST /v1/invoke`) with the bearer token in `tokenFile`. |
 | `slack.<bot>` | Optional, one entry per Slack-enabled bot (see "Slack front"): `botTokenFile`, `appTokenFile`, `allow` (emails besides the owner), `channel` (`private` default or `public`). |
+| `memory.<bot>.playbook` | Optional boolean per bot. `false` turns off the bot's nightly consolidation and its playbook page; it overrides the manifest's `memory.playbook`. |
 | `overrides` | Test-only. `budgetUsd` replaces a bot's monthly budget; `fixtures` passes fixture files to a bot's capabilities; `scheduler: false` keeps schedules from firing. The host logs every override it applies. |
 
 ### Claude: the token file
@@ -97,7 +99,7 @@ A bot session is any session labelled `bot`. The host enforces read-only behavio
 - capabilities contributed by its own package;
 - `marshal.bots.state.get | put | delete | list` and `marshal.bots.self`;
 - `marshal.tool.recordDecision` and `marshal.tool.askUser`, without `to` (they go to the bot's owner route);
-- `marshal.tool.remember` (not `preference`, `alwaysOn` or `replaces`, and `appliesTo` only `"bot"`) and `marshal.tool.recall`, both through the bot's memory slice;
+- `marshal.tool.remember` (not `preference` or `alwaysOn`; `appliesTo` only `"bot"`; `replaces` only a row of its own slice) and `marshal.tool.recall`, both through the bot's memory slice;
 - `knowledge.search` with an explicit `kinds` list that leaves out `memory`, and `knowledge.context`, `knowledge.impact`, `knowledge.path` and `knowledge.schema` on non-memory nodes (ids as strings or `{kind, id}`, with or without the `cloud:` prefix; an unreadable id is refused).
 
 Everything else is refused with "Bot sessions may call only their own capabilities and the bot tools; <name> is not one." That includes launching agents, lanes or automations, emitting events, the schedule and session tools, the link, raw `memory.*`, and the owner's bot controls. A bot's own extension emits its events (databot's `bot.databot.incident`) with the host as caller, so it keeps its own limits; a bot session cannot go around them.
@@ -158,6 +160,12 @@ A bot host always runs the memory kit (`src/bots/kit/`, a `BotHostPlugin`) and l
 - **The playbook opens every non-consolidator session's memory block** (`MemoryStore.opening`), only when the page scope, read to its end, holds exactly one live row, readable by the owner alone, that parses as `bot-playbook/v1` within its size limits; otherwise nothing is shown and the owner's desk gets one gap per host start.
 - **Promotion.** `proposeTeam` asks the owner on the bot's desk route (`Promote` or `Keep in the bot`, default Keep), bound to the pattern's id and version. `Promote` re-reads the pattern: a changed version asks again and writes nothing; otherwise the slice route's one outside write creates a team memory (`workspace:<workspace>`, `audience: "team"`, category `fact`, the pattern's links plus an `about` link to it, the pattern id in the text). After 14 days an open question closes as Keep. How each question ended is kept (`kit/promotion-settled/`): a kept or expired pattern is asked about again only at a new version, a promoted one never, and an answer still waiting is settled before the pattern is proposed again. A front hands an answer over with `botKitPlugin(...).settlePromotion(entry)`; the poll settles the rest; two settles of one answer at once write once. An approved promotion waiting on blocked memory writes raises one gap.
 - **Report card.** A `skipped` run is counted in its own column, not as finished.
+- **The prompt line.** A work session of a bot whose playbook is on gets one line in its bot layer: "Your playbook opens your memory block. To correct a rule, save an episode that cites its id." A chat or consolidator session, and a bot with the playbook off, get none. The layer keeps 1,200 characters and adds a plugin line only while it fits whole; the host logs one line per bot, role and line at start when one is left out, and a test fails if the base text plus the playbook line plus the Slack line of a Slack-enabled work bot no longer fit.
+- **Owner controls** (`marshal-sdk bots memory <bot> …`, always `--config <bots.json>`). They run as the owner and reach the running host through the config's `link` (it needs a fixed `link.port`):
+  - `page` prints the current `bot-playbook/v1` page: the page id, `compiledAt`, its age, and each rule with its id and cites. With no usable page it says why: none yet, two rows in the page scope, a row readable by more than the owner, or a row that is not a `bot-playbook/v1` page.
+  - `restore <id>` brings back a retired row through the slice route's fence: the row must be in the bot's own slice, readable by the owner alone, in the episode, pattern or page tier, or a pre-tier row in the bare slice. It prints the id and version and appends a `consolidation` ledger row (`phase: "restore"`, `by` the bot's owner, plus the session id when a host session asked, the id and version, no text).
+  - `playbook off|on` edits `bots.json` (a temp file in the same folder, checked as a config, then renamed over it: `memory.<bot>.playbook`), then asks the running host to apply it. The host removes (or re-creates) the bot's consolidation units at once, a consolidator already running is refused from then on (`playbook_off`), and its sessions stop (start) seeing the page. The promotion poll stays, so a question already asked still settles. With no host reachable, the file is changed and the change applies at the next start; a host that answers too late may or may not have applied it (`page` shows the flag). A symlinked `bots.json` is edited where it really lives. `bots check` refuses a `memory.<bot>` key for a bot the packages don't declare, as `serve` does. **Precedence:** the `bots.json` key overrides the manifest's `memory.playbook`; with neither, the playbook is on.
+  Over the link the same three are the owner operations `marshal.bots.memory.page`, `marshal.bots.memory.restore {bot, id}` and `marshal.bots.memory.playbook {bot, enabled}`; a bot session cannot call them. The live switch lasts until the host restarts: the file is what keeps it.
 
 ## Delivery
 

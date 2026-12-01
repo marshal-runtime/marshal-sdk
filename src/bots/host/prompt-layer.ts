@@ -12,6 +12,8 @@ export interface BotPromptFacts {
   speaks?: boolean;
   /** Lines the host's plugins add for this session's role (the playbook line, the Slack line). */
   lines?: readonly string[];
+  /** Called with each plugin line that did not fit {@link BOT_LAYER_MAX_CHARS} and was left out. */
+  onDropped?: (line: string) => void;
 }
 
 export const BOT_LAYER_MAX_CHARS = 1_200;
@@ -44,7 +46,10 @@ export function botPromptLayer(facts: BotPromptFacts): PromptLayer {
   // Plugin lines are added whole while they fit, so a long one never cuts the rules above it.
   let length = text.join("\n").length;
   for (const line of facts.lines ?? []) {
-    if (length + 1 + line.length > BOT_LAYER_MAX_CHARS) continue;
+    if (length + 1 + line.length > BOT_LAYER_MAX_CHARS) {
+      facts.onDropped?.(line);
+      continue;
+    }
     text.push(line);
     length += 1 + line.length;
   }
