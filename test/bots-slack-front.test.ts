@@ -183,6 +183,7 @@ test("a sender who is not the owner or on the allow-list gets one refusal line a
   assert.ok(posts.every((post) => post.body.text === "Fixture answers its owner and an allow-list for now."));
   await deliver(mention("UCOL", "<@UBOT> hi"));
   assert.equal(slack.of("chat.postEphemeral").length, 1, "in a channel the refusal is ephemeral");
+  assert.equal(slack.of("chat.postEphemeral").at(-1)!.body.thread_ts, undefined, "a top-level mention's refusal goes to the channel, not an empty thread");
 });
 
 test("an allow-listed colleague may start a session, and is not the owner", async () => {

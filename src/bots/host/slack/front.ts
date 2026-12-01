@@ -371,6 +371,7 @@ export class BotSlackFront {
     const tell = (text: string) => {
       const destination = this.destinationOf(eventId, record);
       // A refusal in a channel is visible only to the sender; in a DM or a slash response it is already private.
+      // For a top-level mention it goes to the channel: Slack hides an ephemeral in a thread with no replies yet.
       return this.sender
         .send(destination, text, { origin: "host", ...(kind === "mention" ? { ephemeralTo: input.user, ...(input.threadTs === input.messageTs ? { unthreaded: true } : {}) } : {}) })
         .catch((error: unknown) => this.context.log(`slack ${this.bot.entry.id}: notice failed (${error instanceof SlackSendError ? error.code : String(error)})`));
