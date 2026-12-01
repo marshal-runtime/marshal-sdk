@@ -621,6 +621,10 @@ export class HostMemory {
   private readonly cache = new Map<string, Held>();
   private readonly readAt = new Map<string, number>();
   private readonly refreshing = new Map<string, Promise<void>>();
+  /** Bumped by `invalidate` for a key: a read that started under an older count saw the scope before the change. */
+  private readonly epoch = new Map<string, number>();
+  /** Keys with a read in flight (a first read as well as a background one), so `invalidate` reaches them before they are cached. */
+  private readonly reading = new Map<string, number>();
   /** Ids this host deleted: a background list that started before the delete must not bring them back. */
   private readonly forgotten = new Set<string>();
   /** `relevant` mode: the memories chosen for each session on its first turn. */
@@ -783,14 +787,25 @@ export class HostMemory {
   private async read(store: MemoryStore, scope: string): Promise<Held> {
     const key = this.cacheKey(store, scope);
     const startedAt = Date.now();
-    const [listedOn, listedRecent] = await this.bound(
-      store,
-      () => Promise.all([
-        store.route.list({ scope, alwaysOn: true, limit: this.options.alwaysOnLimit ?? 50 }),
-        store.route.list({ scope, alwaysOn: false, limit: this.options.promptLimit ?? 20 }),
-      ]),
-      ([on, recentList]) => [...on, ...recentList],
-    );
+    const epoch = this.epoch.get(key) ?? 0;
+    this.reading.set(key, (this.reading.get(key) ?? 0) + 1);
+    let listedOn: BrainMemory[];
+    let listedRecent: BrainMemory[];
+    try {
+      [listedOn, listedRecent] = await this.bound(
+        store,
+        () => Promise.all([
+          store.route.list({ scope, alwaysOn: true, limit: this.options.alwaysOnLimit ?? 50 }),
+          store.route.list({ scope, alwaysOn: false, limit: this.options.promptLimit ?? 20 }),
+        ]),
+        ([on, recentList]) => [...on, ...recentList],
+      );
+    } finally {
+      const left = (this.reading.get(key) ?? 1) - 1;
+      if (left > 0) this.reading.set(key, left);
+      else this.reading.delete(key);
+    }
+    if ((this.epoch.get(key) ?? 0) !== epoch) return this.read(store, scope);
     // The personal home keeps only the scope it was asked for: another scope through that route is not this person's block.
     const ofScope = (records: BrainMemory[]) => (store.home === "personal" ? records.filter((record) => record.scope === scope) : records);
     const alwaysOn = ofScope(listedOn);
@@ -1098,16 +1113,18 @@ export class HostMemory {
   }
 
   /**
-   * A writer that does not go through these tools (the bots kit's consolidator, over its own slice route) changed the scopes
-   * at or under `scopePrefix`: their cached rows and read times go, so the next turn reads them again before it renders, and
-   * the ids it removed stay out of a background read that started before.
+   * A writer that does not go through these tools (the bots kit's consolidator, restore and promotion, over the bot's own
+   * routes) changed `scope`, and with `under` the scopes under it too: their cached rows and read times go, so the next turn
+   * reads them again before it renders. A read that was already running when this was called reads again instead of storing
+   * what it saw before the change.
    */
-  invalidate(scopePrefix: string, removed: readonly string[] = []): void {
-    for (const id of removed) this.forgotten.add(id);
-    for (const key of [...this.cache.keys(), ...this.readAt.keys()]) {
-      if (!key.endsWith(`|${scopePrefix}`) && !key.includes(`|${scopePrefix}/`)) continue;
+  invalidate(scope: string, options: { under?: boolean } = {}): void {
+    const matches = (key: string) => key.endsWith(`|${scope}`) || (options.under === true && key.includes(`|${scope}/`));
+    for (const key of new Set([...this.cache.keys(), ...this.readAt.keys(), ...this.reading.keys()])) {
+      if (!matches(key)) continue;
       this.cache.delete(key);
       this.readAt.delete(key);
+      this.epoch.set(key, (this.epoch.get(key) ?? 0) + 1);
     }
   }
 

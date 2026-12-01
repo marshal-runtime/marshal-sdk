@@ -192,6 +192,8 @@ async function settleHeld(context: BotHostContext, store: (bot: string) => BotMe
   const links: BrainMemoryLink[] = [...pattern.links, { nodeId: pending.patternId, rel: "about" }];
   try {
     const team = await own.promote({ patternId: pending.patternId, expect: pending.token, content: `${pending.fact}\n\n(From the bot ${bot}, pattern ${pending.patternId}.)`.slice(0, 7_900), links });
+    // Written over the bot's route, not the host's memory tools: the team scope's cached rows are read again on the next turn.
+    if (team.scope) context.host.memory?.invalidate(team.scope);
     await markSettled(context, bot, pending, "promoted");
     await context.runState.delete(bot, key);
     return { settled: true, promoted: true, teamMemoryId: team.id };

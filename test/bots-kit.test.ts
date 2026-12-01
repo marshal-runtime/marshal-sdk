@@ -1225,6 +1225,53 @@ test("after a consolidation the next bot session reads the slice again: retired 
   const facts = memory.promptContext(next)!.entries.map((entry) => entry.fact);
   assert.ok(!facts.some((fact) => /loader times out|source was late again/.test(fact)), facts.join(" | "));
   assert.ok(facts.some((fact) => /A late source looks like a loader timeout/.test(fact)), facts.join(" | "));
+
+  // The owner restores the retired row: the next session on the same host shows it again.
+  await owner(r, "restore", { id: older.id });
+  const third = { ...SESSION, id: `${SESSION.id}-third` } as SessionRecord;
+  await memory.warm(third, () => undefined, "task");
+  assert.ok(memory.promptContext(third)!.entries.some((entry) => /loader times out/.test(entry.fact)), "a restored row comes back");
+});
+
+test("clearing one bot's slice leaves a sibling bot's cached slice alone, even when one name starts the other", async () => {
+  const r = rig();
+  const sibling = EPISODE.replace("bot=databot", "bot=data");
+  r.seed(sibling, "the sibling's episode");
+  const store = botMemoryStore(r.call, { workspace: "zyg", bot: "data", owner: OWNER, role: "work" });
+  const memory = new HostMemory({ store: () => store }, sessions);
+  await memory.warm(SESSION, () => undefined, "task");
+  const reads = () => r.calls.filter((each) => each.capability === "memory.list" && String(each.input.scope ?? "").includes("bot=data/tier=")).length;
+  const before = reads();
+  assert.ok(before > 0);
+  memory.invalidate(EPISODE.split("/tier=")[0]!, { under: true });
+  await memory.warm({ ...SESSION, id: "s-sib" } as SessionRecord, () => undefined, "task");
+  assert.equal(reads(), before, "the sibling's slice is served from the cache, not read again");
+  memory.invalidate(sibling.split("/tier=")[0]!, { under: true });
+  await memory.warm({ ...SESSION, id: "s-sib2" } as SessionRecord, () => undefined, "task");
+  assert.ok(reads() > before, "its own invalidate does read it again");
+});
+
+test("a read that was running when the slice was cleared reads again instead of storing what it saw before", async () => {
+  const b = brain();
+  b.seed(EPISODE, "before the change");
+  let gate: (() => void) | undefined;
+  let held = true;
+  const slow = (async (capability: string, input: Record<string, unknown>) => {
+    if (held && capability === "memory.list" && input.scope === EPISODE) {
+      held = false;
+      await new Promise<void>((resolve) => (gate = resolve));
+    }
+    return b.call(capability, input);
+  }) as typeof b.call;
+  const store = botMemoryStore(slow, { workspace: "zyg", bot: "databot", owner: OWNER, role: "work" });
+  const memory = new HostMemory({ store: () => store }, sessions);
+  const warming = memory.warm(SESSION, () => undefined, "task");
+  while (!gate) await new Promise((resolve) => setImmediate(resolve));
+  b.seed(EPISODE, "after the change");
+  memory.invalidate(EPISODE.split("/tier=")[0]!, { under: true });
+  gate();
+  await warming;
+  assert.ok(memory.promptContext(SESSION)!.entries.some((entry) => /after the change/.test(entry.fact)));
 });
 
 test("a consolidator session's prompt holds no memory block: only the rows memory.list shows reach it", async () => {
