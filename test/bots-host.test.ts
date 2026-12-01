@@ -313,6 +313,8 @@ test("bot host: the plugin context's memoryWritesBlocked is true for a bot whose
   };
   assert.deepEqual(await blockedFor("someone.else@example.com"), { fx: true, other: false });
   assert.deepEqual(await blockedFor(OWNER), { fx: false, other: false });
+  assert.deepEqual(await blockedFor(`  ${OWNER.toUpperCase()} `), { fx: false, other: false });
+  assert.deepEqual(await blockedFor("   "), { fx: true, other: false });
 });
 
 test("bot host: knowledge answers lose the memories a bot may not see (the owner's override applies), and the runtime really marks a TypeScript block's call as nested", async () => {

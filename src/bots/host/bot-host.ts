@@ -659,8 +659,10 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     for (const bot of pending) {
       if (caller === bot.entry.owner.trim().toLowerCase()) {
         ownerMismatch.delete(bot.entry.id);
+        log(`owner check: ${bot.entry.id} matched`);
         continue;
       }
+      log(`owner check: ${bot.entry.id} mismatched (caller ${caller === undefined ? "unknown" : "other"}); memory writes blocked`);
       await gap(bot.entry.id, `The Brain signs in as ${caller ?? "an unknown caller"}, not as the owner ${bot.entry.owner}; ${bot.entry.title} makes no memory writes until they match.`);
     }
   };
