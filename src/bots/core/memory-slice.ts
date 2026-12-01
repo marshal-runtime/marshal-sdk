@@ -8,12 +8,14 @@ import {
   type BrainMemoryLink,
   type BrainMemoryRoute,
   errorCodeOf,
+  listAll,
   NOT_FOUND_CODES,
   type MemoryOptions,
   type MemoryScope,
   type MemoryStore,
 } from "../../memory.js";
 import type { SessionRecord } from "../../session-store.js";
+import { MAX_RULE_CHARS, parsePlaybook, PLAYBOOK_SHOWN_MAX_BYTES, shownBytes, type PlaybookPage } from "./playbook/index.js";
 import { BOT_LABEL, BOT_MEMORY_TIERS, BOT_ROLE_LABEL, BOT_ROLES, type BotMemoryTier, type BotRole } from "../types.js";
 
 /** The refusal a bot session gets for a preference, a decision, an always-on memory or a write outside its tiers. */
@@ -24,6 +26,10 @@ export const BOT_FENCE_REFUSAL = "A bot changes only its own slice.";
 export const BOT_LINK_REFUSAL = "Link it to what it is about: knowledge.search with kinds [airflow_dag, dbt_model, table], then pass the hit's id.";
 /** The refusal for a write by a session whose role keeps nothing (a Slack chat turn). */
 export const BOT_ROLE_REFUSAL = "This session may read memory but not change it.";
+/** The error code of a promotion whose pattern changed after the owner was asked. */
+export const PATTERN_CHANGED = "pattern_changed";
+/** What a promotion is bound to: the pattern's version, or its last change when the Brain returns no version. */
+export const promotionToken = (record: Pick<BrainMemory, "version" | "updatedAt" | "createdAt">): string => (record.version !== undefined ? `v${record.version}` : `t${record.updatedAt ?? record.createdAt}`);
 /** The error code of a write the Brain's own screen refused. */
 export const BOT_WRITE_REFUSED = "bot_write_refused";
 
@@ -72,6 +78,14 @@ export function normalizeNodeId(id: string): string {
   }
 }
 
+/** What the page scope holds: nothing, exactly one owner-only row that is a valid `bot-playbook/v1`, or something to distrust. */
+export type PageRead = { state: "none" } | { state: "ok"; row: BrainMemory; page: PlaybookPage } | { state: "bad"; problem: string };
+
+/** The playbook as the lines of a session's opening memory entry (the page's rules, each with its id so a correction can cite it). */
+export function renderPlaybook(page: PlaybookPage): string {
+  return [`Your playbook (rules your past runs distilled; to correct one, save an episode that cites its id):`, ...page.rules.map((rule) => `- [${rule.id}] ${rule.text}`)].join("\n");
+}
+
 interface SliceContext {
   call: BrainCall;
   workspace: string;
@@ -79,6 +93,8 @@ interface SliceContext {
   owner: string;
   role: BotRole;
   now: () => number;
+  /** Told once per store (a host start) when the playbook page cannot be trusted. */
+  onOpeningProblem?: (reason: string) => void;
 }
 
 const KNOWN_ROLE = new Set<string>(BOT_ROLES);
@@ -100,9 +116,14 @@ function answerNode(answer: unknown): "node" | "missing" | "memory" {
   return kindOfNode(fields.node) === "memory" || kindOfNode(fields.target) === "memory" ? "memory" : "node";
 }
 
-/** Whether `knowledge.schema` lists the `bot` kind: a string `bot` in a kinds list, or a kind entry named `bot`; a field or an edge named `bot` does not count. */
+/**
+ * Whether `knowledge.schema` lists the `bot` kind: a string `bot` in a kinds list, or a kind entry named `bot`; a field or an edge named `bot` does not count.
+ * The live answer carries the kinds under `result` (`{source, cloud, result: {kinds: [{kind, group, count}]}}`).
+ */
 function listsBotKind(answer: unknown): boolean {
-  const kinds = (answer as { kinds?: unknown; nodeKinds?: unknown; entityKinds?: unknown; entityTypes?: unknown } | null | undefined) ?? {};
+  const outer = (answer as { result?: unknown } | null | undefined) ?? {};
+  const body = outer.result && typeof outer.result === "object" ? outer.result : outer;
+  const kinds = (body as { kinds?: unknown; nodeKinds?: unknown; entityKinds?: unknown; entityTypes?: unknown } | null | undefined) ?? {};
   const lists = [kinds.kinds, kinds.nodeKinds, kinds.entityKinds, kinds.entityTypes].flatMap((list) => (Array.isArray(list) ? list : list && typeof list === "object" ? Object.keys(list).map((name) => name) : []));
   return lists.some((entry) => entry === "bot" || (entry && typeof entry === "object" && ["kind", "name", "id"].some((key) => (entry as Record<string, unknown>)[key] === "bot")));
 }
@@ -154,7 +175,9 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     }
     if (typeof record.scope !== "string" || !inSlice(record.scope) || !visible(record, true)) throw refuse(BOT_FENCE_REFUSAL);
     const tier = tierOf(record.scope);
-    if (!tier || !writable[context.role].includes(tier)) throw refuse(BOT_FENCE_REFUSAL);
+    // A row in the bare slice (written before tiers existed) belongs to no tier; only the consolidator re-homes and retires it.
+    const legacy = !tier && record.scope === slice && context.role === "consolidator";
+    if (!legacy && (!tier || !writable[context.role].includes(tier))) throw refuse(BOT_FENCE_REFUSAL);
     return record;
   };
 
@@ -214,16 +237,74 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     }
   };
 
+  /**
+   * The page scope read raw, before the read filter: it is the page only when it holds exactly one live row, that row is
+   * the owner's alone and it parses as `bot-playbook/v1` (r4 N1: a planted row beside the real one is not silently dropped).
+   * The scope is read to its end (r4 N3: a server page counts stored rows, so retired rows can fill the first one), and a
+   * page larger than the playbook's limits is not rendered.
+   */
+  const pageRead = async (): Promise<PageRead> => {
+    const listed = await listAll(inner, { scope: tierScopes.page, limit: 5 }, { maxPages: 10 });
+    if (!listed.complete) return { state: "bad", problem: "the page scope could not be read to its end" };
+    const rows = listed.memories.filter((row) => !row.retiredAt);
+    if (rows.length === 0) return { state: "none" };
+    if (rows.length > 1) return { state: "bad", problem: `the page scope holds ${rows.length} rows` };
+    const row = rows[0]!;
+    if (!ownerOnlyAccess(row.access, context.owner)) return { state: "bad", problem: "the page row is readable by more than its owner" };
+    const parsed = parsePlaybook(row.content);
+    if (!parsed.ok) return { state: "bad", problem: `the page row is not a bot-playbook/v1 page: ${parsed.reasons[0] ?? "unreadable"}` };
+    if (parsed.page.rules.some((rule) => rule.text.length > MAX_RULE_CHARS)) return { state: "bad", problem: `the page row has a rule longer than ${MAX_RULE_CHARS} characters` };
+    if (shownBytes(parsed.page.rules) > PLAYBOOK_SHOWN_MAX_BYTES) return { state: "bad", problem: `the page row's rules are over ${PLAYBOOK_SHOWN_MAX_BYTES} bytes` };
+    return { state: "ok", row, page: parsed.page };
+  };
+  /**
+   * The one write outside the slice (v3 §2.6): a team memory in the workspace scope, from a pattern the owner approved. It
+   * goes through the same fence (the pattern is read first and must sit in the slice's pattern tier) and is bound to the
+   * pattern's version, so a pattern that changed since the question was asked is not shared.
+   */
+  const promote = async (input: { patternId: string; expect: string; content: string; links: readonly BrainMemoryLink[]; sessionId?: string }): Promise<BrainMemory> => {
+    if (context.role !== "consolidator") throw refuse(BOT_ROLE_REFUSAL);
+    const pattern = (await fenced(input.patternId))!;
+    if (tierOf(pattern.scope) !== "pattern") throw refuse(BOT_FENCE_REFUSAL);
+    if (promotionToken(pattern) !== input.expect) throw Object.assign(new Error("The pattern changed since the question was asked."), { code: PATTERN_CHANGED });
+    const fields = (await inner.createFields?.()) ?? new Set<string>();
+    return writeRefused(() =>
+      inner.create({
+        content: input.content,
+        category: "fact",
+        scope: scopeString(workspaceScope(context.workspace)),
+        alwaysOn: false,
+        audience: "team",
+        links: [...input.links],
+        ...(fields.has("statedBy") ? { statedBy: "agent" as const, ...(input.sessionId ? { statedSessionId: input.sessionId } : {}) } : {}),
+      }),
+    );
+  };
+  let problemTold = false;
+  const opening = async (): Promise<{ id: string; text: string }[]> => {
+    if (context.role === "consolidator") return [];
+    const read = await pageRead();
+    if (read.state === "ok") return [{ id: read.row.id, text: renderPlaybook(read.page) }];
+    if (read.state === "bad" && !problemTold) {
+      problemTold = true;
+      context.onOpeningProblem?.(read.problem);
+    }
+    return [];
+  };
+
   const route: BrainMemoryRoute = {
     ...inner,
     create: async (input) => {
       if (context.role === "chat") throw refuse(BOT_ROLE_REFUSAL);
+      const { rehomed, ...given } = input;
+      input = given;
+      if (rehomed && (context.role !== "consolidator" || input.scope !== tierScopes.pattern)) throw refuse();
       if (input.category === "preference" || input.category === "decision" || input.alwaysOn === true) throw refuse();
       const tier = input.scope === slice ? defaultTier[context.role] : tierOf(input.scope);
       if (!tier || (input.scope !== slice && input.scope !== tierScopes[tier]) || !writable[context.role].includes(tier)) throw refuse();
       let supersedes: string | undefined;
       if (input.supersedes) supersedes = (await fenced(input.supersedes))!.id;
-      if (tier !== "page") await requireLink(input.links);
+      if (tier !== "page" && !rehomed) await requireLink(input.links);
       const reached = await step();
       const fields = (await inner.createFields?.()) ?? new Set<string>();
       return writeRefused(() =>
@@ -281,7 +362,7 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
         }
       : {}),
   };
-  return { route, step, stats };
+  return { route, step, stats, pageRead, opening, promote };
 }
 
 /** What a bot session's memory store adds to `MemoryStore`: the authorship step reached and the foreign rows its reads dropped. */
@@ -290,6 +371,10 @@ export interface BotMemoryStore extends MemoryStore {
   step(): Promise<BotAuthorStep>;
   /** In-slice rows a read dropped because their access is not the owner's alone (r4 N1). */
   foreignRows(): number;
+  /** The playbook page as the page scope holds it, read raw (the consolidator's previous page, and what `opening` shows). */
+  page(): Promise<PageRead>;
+  /** The consolidator's one write outside the slice: a team memory from an approved pattern, bound to the pattern's {@link promotionToken}. */
+  promote(input: { patternId: string; expect: string; content: string; links: readonly BrainMemoryLink[]; sessionId?: string }): Promise<BrainMemory>;
 }
 
 /**
@@ -300,12 +385,12 @@ export interface BotMemoryStore extends MemoryStore {
  */
 export function botMemoryStore(
   call: BrainCall,
-  input: { workspace: string; bot: string; owner: string; role?: BotRole; describe?: BrainDescribe; now?: () => number },
+  input: { workspace: string; bot: string; owner: string; role?: BotRole; describe?: BrainDescribe; now?: () => number; onOpeningProblem?: (reason: string) => void },
 ): BotMemoryStore {
   const role = input.role ?? "work";
-  const { route, step, stats } = sliceRoute(
+  const { route, step, stats, pageRead, opening, promote } = sliceRoute(
     brainCapabilityRoute("brain:workspace", call, { home: "workspace", ...(input.describe ? { describe: input.describe } : {}), ...(input.now ? { now: input.now } : {}) }),
-    { call, workspace: input.workspace, bot: input.bot, owner: input.owner, role, now: input.now ?? Date.now },
+    { call, workspace: input.workspace, bot: input.bot, owner: input.owner, role, now: input.now ?? Date.now, ...(input.onOpeningProblem ? { onOpeningProblem: input.onOpeningProblem } : {}) },
   );
   const writeScope = role === "work" ? "episode" : role === "consolidator" ? "pattern" : undefined;
   return {
@@ -313,8 +398,11 @@ export function botMemoryStore(
     route,
     scopes: [workspaceScope(input.workspace), botSliceScope(input.workspace, input.bot), botTierScope(input.workspace, input.bot, "episode"), botTierScope(input.workspace, input.bot, "pattern")],
     ...(writeScope ? { writeScope } : {}),
+    ...(role === "consolidator" ? { inPrompt: false as const } : { opening }),
     step,
     foreignRows: () => stats.foreign,
+    page: pageRead,
+    promote,
   };
 }
 
@@ -331,6 +419,8 @@ export function botMemoryStores(
     botOf?: (session: SessionRecord | undefined) => string | undefined;
     roleOf?: (session: SessionRecord | undefined) => BotRole | undefined;
     describe?: BrainDescribe;
+    /** The playbook page of a bot cannot be trusted (once per bot and host start). */
+    onOpeningProblem?: (bot: string, reason: string) => void;
   },
 ): NonNullable<MemoryOptions["store"]> {
   const botOf = input.botOf ?? ((session: SessionRecord | undefined) => session?.labels?.[BOT_LABEL]);
@@ -350,7 +440,14 @@ export function botMemoryStores(
     const key = `${bot}\u0000${role}`;
     let store = held.get(key);
     if (!store) {
-      store = botMemoryStore(call, { workspace: input.workspace, bot, owner: input.ownerOf(bot), role, ...(input.describe ? { describe: input.describe } : {}) });
+      store = botMemoryStore(call, {
+        workspace: input.workspace,
+        bot,
+        owner: input.ownerOf(bot),
+        role,
+        ...(input.describe ? { describe: input.describe } : {}),
+        ...(input.onOpeningProblem ? { onOpeningProblem: (reason: string) => input.onOpeningProblem!(bot, reason) } : {}),
+      });
       held.set(key, store);
     }
     return [store];

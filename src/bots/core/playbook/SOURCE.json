@@ -1,0 +1,11 @@
+{
+  "contract": "bot-playbook/v1",
+  "copiedFrom": {
+    "repository": "zyg-agents",
+    "commit": "8a5e7dd3a",
+    "files": ["src/shared/memory-page/contract.ts", "src/shared/memory-page/page.ts"]
+  },
+  "copied": ["PAGE_MAX_BYTES", "MAX_RULE_CHARS", "MAX_ID_CHANGES", "MAX_AGE_MS", "DEFAULT_MAX_ROWS", "ROW_CHARS", "shownBytes", "normal", "sourceHashOf", "pageOf (as buildPlaybook)", "the stable-id, duplicate and size checks of failedChecks"],
+  "notCopied": ["page.ts parse/compact citation chunks", "coverage", "overflow", "compact.ts", "the secretlint credential scan (replaced by the token-format scan below)"],
+  "changes": "Re-typed for bot-playbook/v1: rules cite live pattern ids (cites) instead of person rows (rows); stored size is 7,500 characters; no coverage or overflow. Deleted in Z2 when the bot kit moves to zyg-agents."
+}
