@@ -938,8 +938,8 @@ export class ClaudeAgentPort {
     } finally {
       agent.abort = undefined;
     }
-    if (abort.signal.aborted) return this.cancelTurn(agent, acc);
     if (ended) closeAfterResult(events, abort, (error) => this.options.log?.(`agent ${agent.id}: closing its stream after the result failed: ${errorText(error)}`));
+    if (abort.signal.aborted) return this.cancelTurn(agent, acc);
     return this.finishTurn(agent, acc);
   }
 
@@ -1028,8 +1028,12 @@ export class ClaudeAgentPort {
    * own, so they stand; only a turn without a result is cut off with its cost unknown.
    */
   private cancelTurn(agent: LiveAgent, acc: TurnAccumulator): undefined {
-    if (acc.result) agent.lastOutcome = { outcome: "cancelled" };
-    else this.cutOff(agent, acc, "cancelled");
+    if (acc.result) {
+      agent.lastOutcome = { outcome: "cancelled" };
+      // What the model still said is kept for the reader (it is not the turn's answer: lastResult stays unset).
+      const late = acc.final ?? acc.lastText;
+      if (late) this.options.store.appendMessage(agent.id, { role: "assistant", content: late });
+    } else this.cutOff(agent, acc, "cancelled");
     this.options.store.appendMessage(agent.id, { role: "system", content: "Turn cancelled." });
     return undefined;
   }
