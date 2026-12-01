@@ -15,6 +15,7 @@ import {
   type MemoryStore,
 } from "../../memory.js";
 import type { SessionRecord } from "../../session-store.js";
+import { isServerSetLink } from "./server-links.js";
 import { MAX_RULE_CHARS, parsePlaybook, PLAYBOOK_SHOWN_MAX_BYTES, shownBytes, type PlaybookPage } from "./playbook/index.js";
 import { BOT_LABEL, BOT_MEMORY_TIERS, BOT_ROLE_LABEL, BOT_ROLES, type BotMemoryTier, type BotRole } from "../types.js";
 
@@ -36,14 +37,6 @@ export const promotionToken = (record: Pick<BrainMemory, "version" | "updatedAt"
 export const BOT_WRITE_REFUSED = "bot_write_refused";
 /** The words a session sees for that refusal: the tool error keeps the message, not the code, so the prompts quote this. */
 export const BOT_WRITE_REFUSAL = "The Brain refused this text";
-
-/**
- * Edges the Brain adds to a bot's row itself (who wrote it, for whom). A read hands them back with the row's links, and the
- * Brain refuses a write that names them, so a write that carries a row's links forward leaves them out.
- */
-const SERVER_SET_RELS = new Set(["written_by_bot", "bot_wrote", "on_behalf_of"]);
-/** Whether a link is an edge only the Brain sets, by its relation name. */
-export const isServerSetLink = (link: BrainMemoryLink): boolean => typeof link.rel === "string" && SERVER_SET_RELS.has(link.rel.trim().toLowerCase());
 
 const refuse = (message = BOT_SLICE_REFUSAL) => Object.assign(new Error(message), { code: "invalid-request" });
 

@@ -760,6 +760,29 @@ test("re-homed patterns without graph links can be merged", async () => {
   assert.equal(r.writes("memory.create")[0]!.input.rehomed, undefined, "the flag never reaches the Brain");
 });
 
+const PROVENANCE = [{ nodeId: "zyg:bot:databot", rel: "written_by_bot" }, { personId: "omer@zyg.com", rel: "on_behalf_of" }];
+
+test("re-homed patterns that carry only the Brain's provenance edges are still linkless and can be merged", async () => {
+  const r = rig();
+  const a = r.seed(PATTERN, "[re-homed] note one", { links: PROVENANCE });
+  const b = r.seed(PATTERN, "[re-homed] note two", { links: PROVENANCE });
+  await r.list();
+  const out = await r.apply(plan([{ op: "merge", ids: [a.id, b.id], fact: "one note" }]));
+  assert.equal(out.receipts[0].ok, true, JSON.stringify(out.receipts[0]));
+  assert.deepEqual(r.writes("memory.create")[0]!.input.links, [], "no server-set edge is written back");
+});
+
+test("a merge of rows carrying provenance writes only their own links, and the listing never shows provenance", async () => {
+  const r = rig();
+  const a = r.seed(EPISODE, "load failed run scheduled__2026-11-01T00:00:00+00:00", { links: [...PROVENANCE, { nodeId: "zyg:airflow_dag:daily" }] });
+  const b = r.seed(EPISODE, "load failed incident INC-2", { links: [...PROVENANCE, { nodeId: "zyg:airflow_dag:daily" }, { path: "dags/daily.py" }] });
+  const listed = await r.list();
+  assert.deepEqual(listed.episodes.map((row: any) => row.links), [["zyg:airflow_dag:daily"], ["zyg:airflow_dag:daily", "dags/daily.py"]]);
+  const out = await r.apply(plan([{ op: "merge", ids: [a.id, b.id], fact: "the daily load fails" }]));
+  assert.equal(out.receipts[0].ok, true, JSON.stringify(out.receipts[0]));
+  assert.deepEqual(r.writes("memory.create")[0]!.input.links, [{ nodeId: "zyg:airflow_dag:daily" }, { path: "dags/daily.py" }]);
+});
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Promotion
 

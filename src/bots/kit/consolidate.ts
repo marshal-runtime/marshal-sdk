@@ -1,6 +1,7 @@
 import { listAll, scopeString, type BrainDescribe, type BrainMemory } from "../../memory.js";
 import { untrusted } from "../../kit/call.js";
 import { botMemoryStore, botPageScope, botSliceScope, botTierScope, type BotMemoryStore } from "../core/memory-slice.js";
+import { isServerSetLink } from "../core/server-links.js";
 import { checkPlaybook, DEFAULT_MAX_ROWS, MAX_AGE_MS, playbookKey, ROW_CHARS, serializePlaybook, sourceHashOf, type PlaybookPage } from "../core/playbook/index.js";
 import type { BotHostContext } from "../host/plugins.js";
 import type { ConsolidationReceipt, ConsolidationRow, LedgerRow } from "../types.js";
@@ -192,7 +193,7 @@ export async function listForConsolidator(
     id: each.id,
     text: untrusted("memory", each.content),
     createdAt: each.createdAt,
-    links: each.links.slice(0, LINKS_SHOWN).map((link) => link.nodeId ?? link.path ?? link.sessionId ?? link.personId ?? ""),
+    links: each.links.filter((link) => !isServerSetLink(link)).slice(0, LINKS_SHOWN).map((link) => link.nodeId ?? link.path ?? link.sessionId ?? link.personId ?? ""),
   });
   return {
     patterns: shown.filter((each) => each.tier === "pattern").map(row),
@@ -319,8 +320,8 @@ export async function applyForConsolidator(
       if (op.op === "merge" || op.op === "promote") {
         const taken = op.ids.map((id) => record.rows.get(id)!);
         const { links, dropped } = unionLinks(taken);
-        // Re-homed patterns carry no graph link (they were saved before the link rule): a merge of only such patterns keeps their exemption.
-        const linkless = op.op === "merge" && taken.every((row) => row.tier === "pattern" && !row.links.some((link) => typeof link.nodeId === "string" && link.nodeId));
+        // Re-homed patterns carry no graph link of their own (they were saved before the link rule; the Brain's provenance edges don't count): a merge of only such patterns keeps their exemption.
+        const linkless = op.op === "merge" && taken.every((row) => row.tier === "pattern" && !row.links.some((link) => !isServerSetLink(link) && typeof link.nodeId === "string" && link.nodeId));
         const answer = await store.route.create({
           content: op.fact.trim(),
           category: "fact",
