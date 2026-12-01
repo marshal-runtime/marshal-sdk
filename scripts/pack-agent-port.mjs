@@ -13,8 +13,11 @@
 //
 // A fifth entry, `@marshal/sdk/bots` (bots v3 Z1), holds the bot core (types, manifest parsing, ledger, run state,
 // budget, KPIs, report card, desk route, prompt layer) for a host that runs bot units on its own engine. It is built
-// apart, with everything but the peers bundled in (`yaml`), and the pack fails if it reaches the SDK's host
-// (`createMarshalHost`), the bot host, or `@marshal/runtime` (9 MB of TypeScript and esbuild a host engine does not carry).
+// apart, `yaml` bundled and `zod` its only external, and checked against allow-lists. The pack fails on:
+//   - any other external, including the peers that start Claude;
+//   - any package input but `yaml`;
+//   - any source file outside the pure bot core.
+// So it never reaches the SDK's host (`createMarshalHost`), the bot host, a model, or `@marshal/runtime`.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -33,10 +36,17 @@ const entries = {
   "session-server": "src/session-server.ts",
   "session-prompt": "src/session-prompt.ts",
 };
-// Built in its own pass (no shared chunks with the entries above), every package but the peers bundled.
+// Built in its own pass (no shared chunks with the entries above). Allow-lists, not deny-lists: a new import that
+// reaches anything else fails here (and in test/bots-portable.test.ts), whatever it would have pulled in.
 const portableEntries = { bots: "src/bots/portable.ts" };
-// Modules the bots entry must never reach: they start a host, a scheduler or a model, or load `@marshal/runtime`.
-const hostModules = ["src/host.ts", "src/bots/host/bot-host.ts", "src/bots/host/claude-launch.ts", "src/automations.ts", "src/agent-provider.ts", "src/memory.ts"];
+const portableExternals = ["zod"];
+const portablePackages = new Set(["yaml"]);
+const portableSources = [
+  /^src\/bots\/(portable|types)\.ts$/,
+  /^src\/bots\/core\/(?!memory-slice\.ts$)[^/]+\.ts$/,
+  /^src\/bots\/host\/prompt-layer\.ts$/,
+  /^src\/(agent-entries|prompt-layers|native-tools|routine-file|tenant-zone)\.ts$/,
+];
 // Bundled, not a peer: the session prompt is the text of the SDK's own pin of the prompt package, whatever the host has.
 const bundled = ["@marshal/agent-runtime-prompt"];
 const bundledResolver = {
@@ -90,18 +100,19 @@ const portable = await build({
   metafile: true,
   logLevel: "warning",
 });
-const portableInputs = Object.keys(portable.metafile.inputs).map((input) => path.relative(root, path.resolve(process.cwd(), input)));
-const reachedHost = [...hostModules.filter((module) => portableInputs.includes(module)), ...portableInputs.filter((input) => /node_modules\/(\.pnpm\/[^/]+\/node_modules\/)?@marshal\/(runtime|agent-runtime-)/.test(input)).slice(0, 1)];
-if (reachedHost.length) throw new Error(`@marshal/sdk/bots reaches the host: ${reachedHost.join(", ")}`);
+const packageOf = (input) => input.match(/.*node_modules\/((?:@[^/]+\/)?[^/]+)/)?.[1];
+const portableInputs = Object.keys(portable.metafile.inputs).map((input) => path.relative(root, path.resolve(process.cwd(), input)).split(path.sep).join("/"));
+const outsideCore = portableInputs.filter((input) => (packageOf(input) ? !portablePackages.has(packageOf(input)) : !portableSources.some((allowed) => allowed.test(input))));
+if (outsideCore.length) throw new Error(`@marshal/sdk/bots reaches files outside the bot core: ${outsideCore.join(", ")}`);
 const portableStray = [
   ...new Set(
     Object.values(portable.metafile.outputs)
       .flatMap((output) => output.imports)
-      .filter((entry) => entry.external && !entry.path.startsWith("node:") && !builtins.has(entry.path) && !Object.keys(peers).some((peer) => entry.path === peer || entry.path.startsWith(`${peer}/`)))
+      .filter((entry) => entry.external && !entry.path.startsWith("node:") && !builtins.has(entry.path) && !portableExternals.some((name) => entry.path === name || entry.path.startsWith(`${name}/`)))
       .map((entry) => entry.path),
   ),
 ];
-if (portableStray.length) throw new Error(`@marshal/sdk/bots reaches packages a host does not provide: ${portableStray.join(", ")}`);
+if (portableStray.length) throw new Error(`@marshal/sdk/bots imports packages beyond ${portableExternals.join(", ")}: ${portableStray.join(", ")}`);
 const allEntries = { ...entries, ...portableEntries };
 
 // Declarations: tsc writes every file of the closure (the desktop-only typings of the provider layer report errors but

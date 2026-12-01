@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { builtinModules } from "node:module";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -9,20 +10,35 @@ import * as portable from "../src/bots/portable.js";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const entry = path.resolve(here, "..", "src", "bots", "portable.js");
 
-/** Every module the compiled file reaches through relative value imports (type-only imports are erased by tsc). */
-function closure(start: string): Set<string> {
-  const seen = new Set<string>();
+/**
+ * Every module the compiled file reaches through value imports (type-only imports are erased by tsc): the relative
+ * files, and the bare package specifiers they import.
+ */
+function closure(start: string): { files: Set<string>; packages: Set<string> } {
+  const files = new Set<string>();
+  const packages = new Set<string>();
   const pending = [start];
+  const follow = (file: string, specifier: string) => (specifier.startsWith(".") ? pending.push(path.resolve(path.dirname(file), specifier)) : packages.add(specifier));
   while (pending.length) {
     const file = pending.pop()!;
-    if (seen.has(file) || !fs.existsSync(file)) continue;
-    seen.add(file);
+    if (files.has(file) || !fs.existsSync(file)) continue;
+    files.add(file);
     const text = fs.readFileSync(file, "utf8");
-    for (const match of text.matchAll(/(?:^|\n)\s*(?:import|export)\s[^;]*?from\s*["'](\.{1,2}\/[^"']+)["']/g)) pending.push(path.resolve(path.dirname(file), match[1]!));
-    for (const match of text.matchAll(/(?:^|\n)\s*import\s*["'](\.{1,2}\/[^"']+)["']/g)) pending.push(path.resolve(path.dirname(file), match[1]!));
+    for (const match of text.matchAll(/(?:^|\n)\s*(?:import|export)\s[^;]*?from\s*["']([^"']+)["']/g)) follow(file, match[1]!);
+    for (const match of text.matchAll(/(?:^|\n)\s*import\s*["']([^"']+)["']/g)) follow(file, match[1]!);
+    for (const match of text.matchAll(/\bimport\(\s*["']([^"']+)["']\s*\)/g)) follow(file, match[1]!);
   }
-  return seen;
+  return { files, packages };
 }
+
+// The same allow-lists as scripts/pack-agent-port.mjs, on the compiled files, so CI catches what the pack would.
+const CORE_FILES = [
+  /^src\/bots\/(portable|types)\.js$/,
+  /^src\/bots\/core\/(?!memory-slice\.js$)[^/]+\.js$/,
+  /^src\/bots\/host\/prompt-layer\.js$/,
+  /^src\/(agent-entries|prompt-layers|native-tools|routine-file|tenant-zone)\.js$/,
+];
+const CORE_PACKAGES = (specifier: string) => specifier.startsWith("node:") || builtinModules.includes(specifier) || specifier === "yaml" || specifier === "zod" || specifier.startsWith("zod/");
 
 test("@marshal/sdk/bots exports the bot core and the prompt layer", () => {
   for (const name of ["readExtensionBots", "botPromptLayer", "buildReportCard", "evaluateBudget", "FileLedgerStore", "FileRunStateStore", "BotRoute", "BOT_ROLES", "BOT_LAYER_MAX_CHARS"]) {
@@ -30,15 +46,13 @@ test("@marshal/sdk/bots exports the bot core and the prompt layer", () => {
   }
 });
 
-test("@marshal/sdk/bots never reaches the SDK host or the bot host", () => {
-  const reached = [...closure(entry)].map((file) => path.relative(path.resolve(here, ".."), file));
-  assert.ok(reached.includes(path.join("src", "bots", "core", "bot-entries.js")), "the closure walk follows the core");
-  for (const host of [path.join("src", "host.js"), path.join("src", "bots", "host", "bot-host.js"), path.join("src", "bots", "host", "claude-launch.js")]) {
-    assert.ok(!reached.includes(host), `${host} is not reached`);
-  }
-  // These pull in @marshal/runtime (TypeScript, esbuild and the extension host), which a host engine does not carry.
-  for (const heavy of [path.join("src", "automations.js"), path.join("src", "agent-provider.js"), path.join("src", "memory.js")]) {
-    assert.ok(!reached.includes(heavy), `${heavy} is not reached`);
-  }
+test("@marshal/sdk/bots reaches only the bot core, yaml, zod and Node built-ins", () => {
+  const { files, packages } = closure(entry);
+  const reached = [...files].map((file) => path.relative(path.resolve(here, ".."), file).split(path.sep).join("/"));
+  assert.ok(reached.includes("src/bots/core/bot-entries.js"), "the closure walk follows the core");
+  assert.ok(packages.has("yaml"), "the walk sees package imports");
+  // Outside the core sit the SDK host, the bot host, a model (the Agent SDK, the runtime packs) and @marshal/runtime.
+  assert.deepEqual(reached.filter((file) => !CORE_FILES.some((allowed) => allowed.test(file))), []);
+  assert.deepEqual([...packages].filter((specifier) => !CORE_PACKAGES(specifier)), []);
   assert.ok(!("createBotHost" in portable) && !("createMarshalHost" in portable));
 });
