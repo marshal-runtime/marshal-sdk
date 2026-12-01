@@ -18,7 +18,7 @@ import { createMarshalHost, type MarshalHost } from "../src/host.js";
 const START = Date.parse("2026-11-16T08:00:00.000Z");
 const IDENTITY = "@zyg/probe";
 
-type Script = "ok" | "max-turns" | "max-budget" | "api-error" | "hang" | "throw" | "throw-early" | "no-result";
+type Script = "ok" | "max-turns" | "max-budget" | "api-error" | "hang" | "late-result" | "throw" | "throw-early" | "no-result";
 
 const usage = (input: number, output: number) => ({ input_tokens: input, output_tokens: output, cache_read_input_tokens: 100, cache_creation_input_tokens: 10 });
 
@@ -80,10 +80,14 @@ async function rig(options: { outcomeAware?: boolean; ledger?: boolean } = {}): 
       yield { type: "assistant", message: { id: "m1", content: [{ type: "text", text: "looking" }], usage: usage(1000, 50) } };
       yield { type: "assistant", message: { id: "m1", content: [{ type: "text", text: "looking" }], usage: usage(1000, 50) } };
       yield { type: "assistant", message: { id: "m2", content: [{ type: "text", text: "still looking" }], usage: usage(2000, 70) } };
-      if (mode === "hang") {
+      if (mode === "hang" || mode === "late-result") {
         script.hanging = true;
         if (!abort.signal.aborted) await new Promise<void>((resolve) => abort.signal.addEventListener("abort", () => resolve()));
-        throw Object.assign(new Error("aborted"), { name: "AbortError" });
+        if (mode === "hang") throw Object.assign(new Error("aborted"), { name: "AbortError" });
+        // The SDK's graceful close: after the abort the model still answers and sends its result.
+        yield { type: "assistant", message: { id: "m3", content: [{ type: "text", text: "the tool call was interrupted; here is what I have" }], usage: usage(2500, 90) } };
+        yield { type: "result", subtype: "success", is_error: false, result: "partial answer", num_turns: 3, usage: usage(3000, 120), total_cost_usd: 0.03 };
+        return;
       }
       if (mode === "throw") throw new Error("the backend crashed");
       if (mode === "no-result") return;
@@ -198,6 +202,36 @@ test("an API error (not logged in) is failed, keyed on terminal reason and statu
     assert.equal(end.apiErrorStatus, 401);
     assert.equal(end.costKnown, true, "a result with zero tokens is a known $0");
     assert.equal(out.automation.lastError, "success, api_error, status 401");
+  } finally {
+    await r.host.dispose();
+  }
+});
+
+test("time limit reached, and the model still answers in the SDK's close window: the run is cancelled (time limit), with the result's own cost", async () => {
+  const r = await rig();
+  try {
+    r.script.current = "late-result";
+    const automation = await r.host.automations.create({ name: "Late", extension: { id: IDENTITY, agent: "probe" }, triggerType: "event", event: "probe.never", labels: { bot: "probe-bot" } });
+    mock.timers.enable({ apis: ["setTimeout"] });
+    let sessionId: string;
+    try {
+      sessionId = await r.host.automations.runNow(automation.id);
+      for (let spins = 0; !r.script.hanging && spins < 10_000; spins += 1) await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(r.script.hanging, true);
+      mock.timers.tick(61_000);
+    } finally {
+      mock.timers.reset();
+    }
+    const out = await finished(r, automation.id, sessionId);
+    assert.equal(out.run.outcome, "failed");
+    assert.equal(out.run.turnOutcome, "cancelled");
+    assert.equal(out.automation.lastError, "cancelled (time limit)");
+    const end = out.runRows.at(-1)!;
+    assert.equal(end.state, "failed");
+    assert.equal(end.outcome, "cancelled");
+    assert.equal(end.costKnown, true, "the late result reported its cost");
+    assert.equal(out.usage.costUsd, 0.03);
+    assert.equal(out.usage.costUnknownTurns ?? 0, 0);
   } finally {
     await r.host.dispose();
   }

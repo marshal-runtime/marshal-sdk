@@ -939,11 +939,7 @@ export class ClaudeAgentPort {
       agent.abort = undefined;
     }
     if (ended) closeAfterResult(events, abort, (error) => this.options.log?.(`agent ${agent.id}: closing its stream after the result failed: ${errorText(error)}`));
-    else if (abort.signal.aborted) {
-      this.cutOff(agent, acc, "cancelled");
-      store.appendMessage(agent.id, { role: "system", content: "Turn cancelled." });
-      return undefined;
-    }
+    if (abort.signal.aborted) return this.cancelTurn(agent, acc);
     return this.finishTurn(agent, acc);
   }
 
@@ -1023,6 +1019,23 @@ export class ClaudeAgentPort {
     } catch (error) {
       this.options.log?.(`agent ${agent.id}: recording a cut-off turn's usage failed: ${errorText(error)}`);
     }
+  }
+
+  /**
+   * The turn was aborted (cancel, time limit, an interrupting message). On abort the Agent SDK closes the process
+   * gracefully (stdin ended, ~2 s before SIGTERM), and the model may still answer and send its result in that window
+   * (E6, 2026-12-01): that result answers a cancelled turn, not a finished one. Its usage and cost are the backend's
+   * own, so they stand; only a turn without a result is cut off with its cost unknown.
+   */
+  private cancelTurn(agent: LiveAgent, acc: TurnAccumulator): undefined {
+    if (acc.result) {
+      agent.lastOutcome = { outcome: "cancelled" };
+      // What the model still said is kept for the reader (it is not the turn's answer: lastResult stays unset).
+      const late = acc.final ?? acc.lastText;
+      if (late) this.options.store.appendMessage(agent.id, { role: "assistant", content: late });
+    } else this.cutOff(agent, acc, "cancelled");
+    this.options.store.appendMessage(agent.id, { role: "system", content: "Turn cancelled." });
+    return undefined;
   }
 
   private finishTurn(agent: LiveAgent, acc: TurnAccumulator): string {
@@ -1129,11 +1142,7 @@ export class ClaudeAgentPort {
         proc.idleTimer.unref?.();
       }
     }
-    if (abort.signal.aborted && acc.final === undefined) {
-      this.cutOff(agent, acc, "cancelled");
-      store.appendMessage(agent.id, { role: "system", content: "Turn cancelled." });
-      return undefined;
-    }
+    if (abort.signal.aborted) return this.cancelTurn(agent, acc);
     return this.finishTurn(agent, acc);
   }
 
