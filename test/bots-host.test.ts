@@ -14,7 +14,7 @@ import { createBotsProvider, stateKeyProblem } from "../src/bots/host/capabiliti
 import { botCanUseTool, botPreToolUseHook, decideBotCall, prepareBotEnvironment, type BotSessionInfo } from "../src/bots/host/guards.js";
 import { botPromptLayer, BOT_LAYER_MAX_CHARS } from "../src/bots/host/prompt-layer.js";
 import type { CostRow, KpiRow, RunRow } from "../src/bots/types.js";
-import type { BotHostPlugin } from "../src/bots/host/plugins.js";
+import { pluginMemoryWriters, pluginToolRules, type BotHostPlugin } from "../src/bots/host/plugins.js";
 
 const OWNER = "owner@example.com";
 const START = Date.parse("2026-11-20T08:00:00.000Z");
@@ -551,6 +551,24 @@ test("bot host: a plugin rule may only add a capability, and a plugin whose star
   const gaps = fs.readdirSync(outbox).map((file) => JSON.parse(fs.readFileSync(path.join(outbox, file), "utf8")) as { text: string });
   assert.equal(gaps.filter((entry) => /fxplugin part did not start/.test(entry.text)).length, 1);
   await botHost.dispose();
+});
+
+test("plugins: an operation or rule flagged writesMemory is listed for the owner-mismatch block, and its rule keeps the flag", () => {
+  const run = async () => ({});
+  const plugin: BotHostPlugin = {
+    id: "mem",
+    operations: {
+      "marshal.bots.memory.apply": { title: "a", description: "a", caller: "bot", risk: "low", input: {}, output: {}, roles: ["consolidator"], writesMemory: true, run },
+      "marshal.bots.memory.list": { title: "l", description: "l", caller: "bot", risk: "low", input: {}, output: {}, roles: ["consolidator"], run },
+      "marshal.bots.memory.promote": { title: "p", description: "p", caller: "owner", risk: "medium", input: {}, output: {}, writesMemory: true, run },
+    },
+    toolRules: { "other.write": { roles: ["work"], writesMemory: true }, "other.read": { roles: ["work"] } },
+  };
+  assert.deepEqual([...pluginMemoryWriters([plugin])].sort(), ["marshal.bots.memory.apply", "marshal.bots.memory.promote", "other.write"]);
+  const rules = pluginToolRules([plugin], new Set(), new Set());
+  assert.equal(rules["marshal.bots.memory.apply"]!.writesMemory, true);
+  assert.equal(rules["marshal.bots.memory.list"]!.writesMemory, undefined);
+  assert.equal(pluginMemoryWriters([]).size, 0);
 });
 
 test("prompt layer: plugin lines are added whole while they fit", () => {

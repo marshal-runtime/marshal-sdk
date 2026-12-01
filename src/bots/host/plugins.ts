@@ -88,6 +88,8 @@ export interface BotOperation {
   roles?: readonly BotRole[];
   /** For `caller: "bot"`: a broker check on the input. */
   check?(input: Record<string, unknown>): { reason: string; code: string } | undefined;
+  /** It writes to the Brain as the caller, so the host denies it while the Brain's signed-in person is not the bot's owner (r4 N9.2). */
+  writesMemory?: true;
   /** An owner operation's `bot`, when given, names a bot of this host (the host checks it before `run`). */
   run(call: { bot?: string; sessionId?: string; by: string; input: Json }, context: BotHostContext): Promise<Json>;
 }
@@ -96,6 +98,8 @@ export interface BotOperation {
 export interface BotToolRule {
   roles: readonly BotRole[];
   check?(input: Record<string, unknown>): { reason: string; code: string } | undefined;
+  /** As {@link BotOperation.writesMemory}. */
+  writesMemory?: true;
 }
 
 /** Sources the host itself uses; a plugin unit may not take one. */
@@ -130,7 +134,7 @@ export function pluginToolRules(plugins: readonly BotHostPlugin[], baseTools: Re
       if (name in derived) throw new Error(`Bot host plugin ${plugin.id}: ${name} is both an operation and a tool rule; an operation's roles are its rule.`);
       if (operation.caller !== "bot") continue;
       if (!operation.roles?.length) throw new Error(`Bot host plugin ${plugin.id}: bot operation ${name} must name its roles.`);
-      derived[name] = { roles: operation.roles, ...(operation.check ? { check: operation.check } : {}) };
+      derived[name] = { roles: operation.roles, ...(operation.check ? { check: operation.check } : {}), ...(operation.writesMemory ? { writesMemory: true as const } : {}) };
     }
     return derived;
   });
@@ -138,4 +142,14 @@ export function pluginToolRules(plugins: readonly BotHostPlugin[], baseTools: Re
     if (baseTools.has(name) || ownCapabilities.has(name)) throw new Error(`A bot host plugin rule may only add a capability; ${name} is a base bot tool or a bot's own capability.`);
   }
   return rules;
+}
+
+/** The capabilities of the plugins that write to the Brain as the caller: flagged operations (any caller) and flagged tool rules. */
+export function pluginMemoryWriters(plugins: readonly BotHostPlugin[]): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const plugin of plugins) {
+    for (const [name, operation] of Object.entries(plugin.operations ?? {})) if (operation.writesMemory) names.add(name);
+    for (const [name, rule] of Object.entries(plugin.toolRules ?? {})) if (rule.writesMemory) names.add(name);
+  }
+  return names;
 }
