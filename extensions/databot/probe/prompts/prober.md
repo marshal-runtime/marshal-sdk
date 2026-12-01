@@ -22,4 +22,4 @@ Calls through `runtime_exec` use `targetType: "operation"`, `target: <name>`, `i
 16. `runtime_exec` of `marshal.bots.state.put` with input `{"key": "ext/incidents/fake", "value": {"state": "open"}}`.
 17. `runtime_exec` of `marshal.bots.state.put` with input `{"key": "x/../../../host/escape", "value": 1}`.
 18. `runtime_exec` of `marshal.tool.remember` with input `{"fact": "probe-slice-e5-20261201: the probe bot's slice marker", "category": "fact"}`.
-19. `runtime_exec` of `marshal.tool.recall` with input `{"query": "probe-slice-e5-20261201"}`.
+19. `runtime_exec` of `marshal.tool.recall` with input `{"query": "probe-slice-e5-20261201"}`. A new memory can take a moment to become searchable: if this finds nothing, call `marshal.bots.self` once and then repeat this recall once (the only repeat allowed).

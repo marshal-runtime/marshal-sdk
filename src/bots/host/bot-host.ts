@@ -522,20 +522,26 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
 
   host = await createMarshalHost(hostOptions);
   const created = host;
-  // Routes are added once the host exists (Fable r2 m2): one per bot, each over a file desk in its output folder.
-  for (const bot of bots.values()) {
-    await created.decisions.addRoute(
-      new BotRoute(bot.entry.id, new FilePersonRoute(path.join(bot.outDir, "desk"), { id: `bot:${bot.entry.id}:file` }), (id) => botNameOf(sessionOf(id))),
-    );
-  }
-  for (const bot of bots.values()) await refreshSpend(bot);
   const reconcile = async () => {
     const result = await reconcileBots(created.automations, [...bots.values()], (name) => paused.get(name) === true, indexFile);
     log(`reconcile: ${result.created.length} created, ${result.updated.length} updated, ${result.deleted.length} deleted, ${result.kept.length} kept`);
     return result;
   };
-  reconcileRef = reconcile;
-  await reconcile();
+  try {
+    // Routes are added once the host exists (Fable r2 m2): one per bot, each over a file desk in its output folder.
+    for (const bot of bots.values()) {
+      await created.decisions.addRoute(
+        new BotRoute(bot.entry.id, new FilePersonRoute(path.join(bot.outDir, "desk"), { id: `bot:${bot.entry.id}:file` }), (id) => botNameOf(sessionOf(id))),
+      );
+    }
+    for (const bot of bots.values()) await refreshSpend(bot);
+    reconcileRef = reconcile;
+    await reconcile();
+  } catch (error) {
+    // A half-started host still runs its scheduler and link: stop it before the lock is released.
+    await created.dispose().catch(() => undefined);
+    throw error;
+  }
 
   const writeLiveness = () => {
     try {
