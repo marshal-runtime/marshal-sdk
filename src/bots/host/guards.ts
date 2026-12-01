@@ -5,10 +5,14 @@ import type { PermissionBroker } from "@marshal/runtime";
 
 import { callerSessionId } from "../../agent-provider.js";
 import type { RuntimePermissionHandler, RuntimePermissionRequest } from "../../providers.js";
+import type { BotRole } from "../types.js";
+import type { BotToolRule } from "./plugins.js";
 
-/** What the guards know about a bot session: its bot, the capabilities its package contributes and where it may read. */
+/** What the guards know about a bot session: its bot, its role, the capabilities its package contributes and where it may read. */
 export interface BotSessionInfo {
   bot: string;
+  /** From the session's `botRole` label; `work` when absent. */
+  role: BotRole;
   ownCapabilities: ReadonlySet<string>;
   readRoots: readonly string[];
 }
@@ -56,6 +60,20 @@ const BOT_TOOLS = new Set([
   "knowledge.schema",
 ]);
 
+/** A Slack turn reads and answers; it keeps nothing and asks nothing (v3 C9). Plugins add its reply capability. */
+const CHAT_TOOLS = new Set(["marshal.bots.self", "marshal.tool.recall", "knowledge.search", "knowledge.context", "knowledge.impact", "knowledge.path", "knowledge.schema"]);
+
+/** Every base bot tool of every role: a plugin rule may not name one (it may only add capabilities). */
+export const BASE_BOT_TOOLS: ReadonlySet<string> = new Set([...BOT_TOOLS, ...CHAT_TOOLS]);
+
+/**
+ * The base tools of each role; a plugin's rules add capabilities by role (v3 C9). The consolidator has only its plugin's.
+ * A session's `ownCapabilities` is already narrowed to its role by the host (all of them for `work`).
+ */
+const ROLE_TOOLS: Record<BotRole, ReadonlySet<string>> = { work: BOT_TOOLS, chat: CHAT_TOOLS, consolidator: new Set() };
+/** Whether a role may call its package's own capabilities. */
+const OWN_CAPABILITIES: Record<BotRole, boolean> = { work: true, chat: true, consolidator: false };
+
 type Decision = { decision: "allow" } | { decision: "deny"; reason: string; code: string };
 
 const deny = (reason: string, code = "bot_not_allowed"): Decision => ({ decision: "deny", reason, code });
@@ -74,11 +92,22 @@ function isMemoryNode(target: unknown): boolean {
   return segments[0] === "memory" || segments[1] === "memory";
 }
 
-/** The decision for one capability call from a bot session; `undefined` input fields are treated as absent. */
-export function decideBotCall(info: BotSessionInfo, name: string, input: Record<string, unknown>): Decision {
-  if (info.ownCapabilities.has(name)) return { decision: "allow" };
-  if (!BOT_TOOLS.has(name)) {
-    return deny(`Bot sessions may call only their own capabilities and the bot tools; ${name} is not one.`);
+/**
+ * The decision for one capability call from a bot session; `undefined` input fields are treated as absent. `rules` are
+ * the plugins' (capabilities outside the base role tables).
+ */
+export function decideBotCall(info: BotSessionInfo, name: string, input: Record<string, unknown>, rules: Readonly<Record<string, BotToolRule>> = {}): Decision {
+  const rule = rules[name];
+  if (rule) {
+    if (!rule.roles.includes(info.role)) return deny(`${name} is not a tool of a ${info.role} session.`, "bot_role");
+    const problem = rule.check?.(input);
+    return problem ? deny(problem.reason, problem.code) : { decision: "allow" };
+  }
+  if (info.ownCapabilities.has(name)) {
+    return OWN_CAPABILITIES[info.role] ? { decision: "allow" } : deny(`A ${info.role} session may not call its package's capabilities; ${name} is one.`, "bot_role");
+  }
+  if (!ROLE_TOOLS[info.role].has(name)) {
+    return deny(`Bot sessions may call only their own capabilities and the bot tools of their role (${info.role}); ${name} is not one.`, BOT_TOOLS.has(name) ? "bot_role" : "bot_not_allowed");
   }
   switch (name) {
     case "marshal.tool.recordDecision":
@@ -113,13 +142,13 @@ export function decideBotCall(info: BotSessionInfo, name: string, input: Record<
 }
 
 /** The allow-list broker for bot sessions; calls from the host, the CLI or a link client (no bot label) pass. */
-export function botBroker(botOf: BotOfSession, log?: (line: string) => void): PermissionBroker {
+export function botBroker(botOf: BotOfSession, log?: (line: string) => void, rules: Readonly<Record<string, BotToolRule>> = {}): PermissionBroker {
   return {
     decide(check) {
       const info = botOf(callerSessionId(check.context as never));
       if (!info) return { decision: "allow" };
       const input = (check.request as { input?: unknown }).input;
-      const decision = decideBotCall(info, check.capability.name, input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {});
+      const decision = decideBotCall(info, check.capability.name, input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {}, rules);
       if (decision.decision === "deny") log?.(`bot ${info.bot}: denied ${check.capability.name} (${decision.code})`);
       return decision;
     },

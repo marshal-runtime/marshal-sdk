@@ -1,7 +1,8 @@
 import { RUNTIME_PROTOCOL_VERSION, type CapabilityProvider, type InvocationContext } from "@marshal/runtime";
 
 import { callerSessionId } from "../../agent-provider.js";
-import type { LedgerRow } from "../types.js";
+import type { BotRole, LedgerRow } from "../types.js";
+import type { BotHostContext, BotOperation } from "./plugins.js";
 
 const VERSION = "1.0.0";
 const STATE_KEY = "^[a-z0-9][a-z0-9._/-]{0,127}$";
@@ -12,9 +13,12 @@ export const EXTENSION_STATE_PREFIX = "ext/";
  * Why a state key (or a list prefix) is refused, or undefined. Every segment must be a plain name: an empty, `.` or
  * `..` segment could leave the bot's state folder for the host's own state (automations, sessions).
  */
-export function stateKeyProblem(key: string, use: "read" | "write" | "prefix"): string | undefined {
+export function stateKeyProblem(key: string, use: "read" | "write" | "prefix", reserved: readonly string[] = []): string | undefined {
   const trimmed = use === "prefix" ? key.replace(/\/+$/, "") : key;
   if (use === "prefix" && trimmed === "") return undefined;
+  // A reserved prefix (a plugin's host-only state) is out of reach for read, write and listing alike.
+  const hit = reserved.find((prefix) => `${trimmed}/`.startsWith(prefix.endsWith("/") ? prefix : `${prefix}/`));
+  if (hit) return `keys under ${hit} belong to the bot host; a bot session cannot use them`;
   if (!new RegExp(STATE_KEY).test(trimmed)) return `state key "${key}" must match ${STATE_KEY}`;
   if (trimmed.split("/").some((segment) => segment === "" || segment === "." || segment === "..")) return `state key "${key}" has an empty, "." or ".." segment`;
   if (use === "write" && `${trimmed}/`.startsWith(EXTENSION_STATE_PREFIX)) return `keys under ${EXTENSION_STATE_PREFIX} are written by the bot's extension; a bot session only reads them`;
@@ -109,10 +113,10 @@ const OPERATIONS: Record<string, { title: string; description: string; caller: C
   "marshal.bots.runNow": {
     title: "Run a bot routine or job now",
     description:
-      "Starts one of the bot's routines now (its first trigger's automation; answers the session id), or runs one of its host jobs to the end (job: kpi:<id>, reportCard or budgetDaily; answers the job's automation id and no session, and fails when the job fails). Give exactly one of routine and job. Refused while the bot is paused. Host and owner only.",
+      "Starts one of the bot's routines now (its first trigger's automation; answers the session id), or runs one of its host jobs to the end (job: kpi:<id>, reportCard, budgetDaily or a plugin job such as consolidate; a job answers its automation id and no session, and fails when the job fails). Give exactly one of routine and job. Refused while the bot is paused. Host and owner only.",
     caller: "owner",
     risk: "medium",
-    input: input({ bot: BOT, routine: { type: "string", minLength: 1, maxLength: 64 }, job: { type: "string", pattern: "^(kpi:[a-z0-9][a-z0-9_.-]{0,63}|reportCard|budgetDaily)$" } }, ["bot"]),
+    input: input({ bot: BOT, routine: { type: "string", minLength: 1, maxLength: 64 }, job: { type: "string", pattern: "^(kpi:[a-z0-9][a-z0-9_.-]{0,63}|[a-z][a-zA-Z0-9]{0,63})$" } }, ["bot"]),
     output: result({ sessionIds: { type: "array", items: { type: "string" } }, job: { type: "string" } }),
   },
   "marshal.bots.self": {
@@ -157,9 +161,31 @@ const OPERATIONS: Record<string, { title: string; description: string; caller: C
   },
 };
 
-/** DESIGN C2: `marshal.bots.*`. Owner operations refuse bot sessions; bot operations act only for the caller's own bot. */
-export function createBotsProvider(api: BotsApi): CapabilityProvider {
-  const descriptors = Object.entries(OPERATIONS).map(([name, spec]) => ({
+/**
+ * DESIGN C2: `marshal.bots.*`. Owner operations refuse bot sessions; bot operations act only for the caller's own bot.
+ * `extra`: the plugins' operations; `reserved`: their host-only state prefixes; `roleOf`: a calling session's role.
+ */
+export function createBotsProvider(
+  api: BotsApi,
+  extra: Readonly<Record<string, BotOperation>> = {},
+  options: {
+    reserved?: readonly string[];
+    roleOf?: (sessionId: string | undefined) => BotRole | undefined;
+    /** The running host's context, once it exists (a call before then waits). */
+    context?: () => Promise<BotHostContext>;
+    /** Whether a bot of this host has that id (an owner operation's `bot` is checked before `run`). */
+    hasBot?: (bot: string) => boolean;
+    /** Why a plugin operation is off (its plugin failed to start), or undefined. */
+    offline?: (name: string) => string | undefined;
+  } = {},
+): CapabilityProvider {
+  for (const name of Object.keys(extra)) {
+    if (name in OPERATIONS) throw new Error(`Plugin operation ${name} repeats a built-in one.`);
+    if (!name.startsWith("marshal.bots.")) throw new Error(`Plugin operation ${name} must start with marshal.bots.`);
+  }
+  const reserved = options.reserved ?? [];
+  const all: Record<string, { title: string; description: string; risk: "low" | "medium"; input: Json; output: Json }> = { ...OPERATIONS, ...extra };
+  const descriptors = Object.entries(all).map(([name, spec]) => ({
     protocolVersion: RUNTIME_PROTOCOL_VERSION,
     name,
     version: VERSION,
@@ -177,18 +203,35 @@ export function createBotsProvider(api: BotsApi): CapabilityProvider {
     list: () => descriptors,
     get: (name: string) => byName.get(name),
     invoke: async (name: string, value: unknown, context: InvocationContext) => {
-      const spec = OPERATIONS[name];
+      const plugin = extra[name];
+      const spec = OPERATIONS[name] ?? plugin;
       if (!spec) throw Object.assign(new Error(`Unknown capability ${name}.`), { code: "not-found" });
       const given = (value && typeof value === "object" && !Array.isArray(value) ? value : {}) as Json;
       const caller = callerSessionId(context);
       const callerBot = api.botOfSession(caller);
       try {
+        if (plugin) {
+          const off = options.offline?.(name);
+          if (off) return { output: { success: false, error: off } };
+          if (!options.context) throw new Error(`${name} needs the running bot host.`);
+          if (plugin.caller === "owner") {
+            if (callerBot) return { output: { success: false, error: `${name} is for the host and the bot's owner, not for bot sessions.` } };
+            if (given.bot !== undefined && (typeof given.bot !== "string" || !(options.hasBot?.(given.bot) ?? false))) throw new Error(`No bot ${String(given.bot)} on this host.`);
+            const hostContext = await options.context();
+            return { output: { success: true, ...(await plugin.run({ ...(typeof given.bot === "string" ? { bot: given.bot } : {}), ...(caller ? { sessionId: caller } : {}), by: caller ?? "host", input: given }, hostContext)) } };
+          }
+          if (!callerBot) return { output: { success: false, error: `${name} is for bot sessions only; this caller carries no bot label.` } };
+          const role = options.roleOf?.(caller) ?? "work";
+          if (!plugin.roles?.includes(role)) return { output: { success: false, error: `${name} is not for a ${role} session.` } };
+          const hostContext = await options.context();
+          return { output: { success: true, ...(await plugin.run({ bot: callerBot, ...(caller ? { sessionId: caller } : {}), by: caller ?? callerBot, input: given }, hostContext)) } };
+        }
         if (spec.caller === "owner") {
           if (callerBot) return { output: { success: false, error: `${name} is for the host and the bot's owner, not for bot sessions.` } };
           return { output: { success: true, ...(await owner(api, name, given, caller ?? "host")) } };
         }
         if (!callerBot) return { output: { success: false, error: `${name} is for bot sessions only; this caller carries no bot label.` } };
-        return { output: { success: true, ...(await own(api, name, given, callerBot)) } };
+        return { output: { success: true, ...(await own(api, name, given, callerBot, reserved)) } };
       } catch (error) {
         return { output: { success: false, error: error instanceof Error ? error.message : String(error) } };
       }
@@ -224,10 +267,10 @@ async function owner(api: BotsApi, name: string, given: Json, by: string): Promi
   }
 }
 
-async function own(api: BotsApi, name: string, given: Json, bot: string): Promise<Json> {
+async function own(api: BotsApi, name: string, given: Json, bot: string, reserved: readonly string[]): Promise<Json> {
   const key = String(given.key ?? "");
   const use = name === "marshal.bots.state.list" ? "prefix" : name === "marshal.bots.state.get" ? "read" : name === "marshal.bots.self" ? undefined : "write";
-  const problem = use ? stateKeyProblem(use === "prefix" ? String(given.prefix ?? "") : key, use) : undefined;
+  const problem = use ? stateKeyProblem(use === "prefix" ? String(given.prefix ?? "") : key, use, reserved) : undefined;
   if (problem) throw new Error(problem);
   switch (name) {
     case "marshal.bots.self":
@@ -243,7 +286,7 @@ async function own(api: BotsApi, name: string, given: Json, bot: string): Promis
       await api.state.delete(bot, key);
       return {};
     case "marshal.bots.state.list":
-      return { keys: await api.state.list(bot, typeof given.prefix === "string" ? given.prefix : undefined) };
+      return { keys: (await api.state.list(bot, typeof given.prefix === "string" ? given.prefix : undefined)).filter((each) => stateKeyProblem(each, "read", reserved) === undefined) };
     default:
       throw new Error(`Unknown capability ${name}.`);
   }

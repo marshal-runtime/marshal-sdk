@@ -20,14 +20,21 @@ import {
   parseKpiMeasurement,
   readExtensionBots,
 } from "../core/index.js";
-import type { BotEntry, BudgetRow, ControlRow, CostRow, KpiRow, LedgerRow, LedgerStore, MonthToDate, ReportCard, RunStateStore } from "../types.js";
+import { BOT_ROLE_LABEL, BOT_ROLES, type BotEntry, type BotRole, type BudgetRow, type ControlRow, type CostRow, type KpiRow, type LedgerRow, type LedgerStore, type MonthToDate, type ReportCard, type RunStateStore } from "../types.js";
 import type { BotsConfig } from "./config.js";
 import { createBotsProvider, type BotsApi } from "./capabilities.js";
 import { claudeLaunchOptions } from "./claude-launch.js";
-import { botBroker, botCanUseTool, prepareBotEnvironment, type BotSessionInfo } from "./guards.js";
+import { BASE_BOT_TOOLS, botBroker, botCanUseTool, prepareBotEnvironment, type BotSessionInfo } from "./guards.js";
 import { acquireHostLock } from "./host-lock.js";
 import { botPromptLayer } from "./prompt-layer.js";
+import { mergePluginMaps, pluginToolRules, type BotHostContext, type BotHostPlugin } from "./plugins.js";
 import { BOT_JOBS, reconcileBots, setBotEnabled, type LoadedBot, type ReconcileResult } from "./reconcile.js";
+
+/**
+ * The plugins every bot host runs (v3 §6): one line per lane. Each brings its automations, jobs, operations, broker
+ * rules and reserved state through `BotHostPlugin`, so the shared host files stay as they are.
+ */
+export const DEFAULT_BOT_HOST_PLUGINS: readonly ((options: BotHostOptions) => BotHostPlugin | undefined)[] = [];
 
 /** One bot as this host runs it. */
 export interface HostedBot extends LoadedBot {
@@ -50,6 +57,8 @@ export interface BotHostOptions {
   /** Default: the config's `overrides.scheduler`, else true. */
   startScheduler?: boolean;
   env?: NodeJS.ProcessEnv;
+  /** Replaces `DEFAULT_BOT_HOST_PLUGINS` (tests). */
+  plugins?: readonly BotHostPlugin[];
 }
 
 export interface BotHost {
@@ -59,6 +68,7 @@ export interface BotHost {
   readonly runState: RunStateStore;
   readonly api: BotsApi;
   readonly removedEnv: readonly string[];
+  readonly plugins: readonly BotHostPlugin[];
   reconcile(): Promise<ReconcileResult>;
   dispose(): Promise<void>;
 }
@@ -77,7 +87,9 @@ function loadBots(config: BotsConfig, log: (line: string) => void): Map<string, 
     const declared = readExtensionBots(packageRoot);
     const manifest = readPackageManifest(packageRoot);
     const agents = readExtensionAgents(packageRoot);
-    for (const entry of declared.bots) {
+    for (const declaredEntry of declared.bots) {
+      const owner = config.overrides?.owner?.[declaredEntry.id];
+      const entry = owner ? { ...declaredEntry, owner } : declaredEntry;
       if (bots.has(entry.id)) throw new Error(`Bot id "${entry.id}" is declared by ${bots.get(entry.id)!.identity} and ${declared.identity}; bot ids are unique per host.`);
       const timeouts = new Map(agents.agents.filter((agent) => entry.agents.includes(agent.id)).map((agent) => [agent.id, agent.profile.limits?.timeoutMinutes]));
       bots.set(entry.id, {
@@ -131,6 +143,16 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
   for (const [key, value] of Object.entries(config.overrides ?? {})) log(`WARNING test override ${key} applied: ${JSON.stringify(value)}`);
 
   const bots = loadBots(config, log);
+  const plugins = options.plugins ?? DEFAULT_BOT_HOST_PLUGINS.map((make) => make(options)).filter((plugin): plugin is BotHostPlugin => plugin !== undefined);
+  const toolRules = pluginToolRules(plugins, BASE_BOT_TOOLS, new Set([...bots.values()].flatMap((bot) => [...bot.capabilities])));
+  const reserved = plugins.flatMap((plugin) => plugin.reservedStatePrefixes ?? []);
+  /** Plugins whose start failed: their units are removed and their operations answer that they are off. */
+  const offline = new Set<string>();
+  const active = () => plugins.filter((plugin) => !offline.has(plugin.id));
+  const operationPlugin = new Map(plugins.flatMap((plugin) => Object.keys(plugin.operations ?? {}).map((name) => [name, plugin.id] as const)));
+  /** The bot's own capabilities a session of each role may call: all for `work`, what active plugins grant otherwise. */
+  const capabilitiesFor = (bot: HostedBot, role: BotRole): ReadonlySet<string> =>
+    role === "work" ? bot.capabilities : new Set(active().flatMap((plugin) => plugin.roleCapabilities?.(bot, role) ?? []).filter((name) => bot.capabilities.has(name)));
   for (const directory of [config.stateRoot, config.outRoot]) fs.mkdirSync(directory, { recursive: true });
   fs.mkdirSync(config.claude.configDir, { recursive: true, mode: 0o700 });
   for (const bot of bots.values()) fs.mkdirSync(bot.outDir, { recursive: true });
@@ -153,11 +175,18 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     const name = session?.labels?.bot;
     return name && bots.has(name) ? name : undefined;
   };
+  const roleOf = (session: SessionRecord | undefined): BotRole | undefined => {
+    if (!botNameOf(session)) return undefined;
+    const label = session?.labels?.[BOT_ROLE_LABEL];
+    // An unknown role label gets the narrowest role, never the widest.
+    return label === undefined ? "work" : (BOT_ROLES as readonly string[]).includes(label) ? (label as BotRole) : "consolidator";
+  };
   const infoOf = (session: SessionRecord | undefined): BotSessionInfo | undefined => {
     const name = botNameOf(session);
     if (!name) return undefined;
     const bot = bots.get(name)!;
-    return { bot: name, ownCapabilities: bot.capabilities, readRoots: [config.workspace.root, bot.outDir] };
+    const role = roleOf(session)!;
+    return { bot: name, role, ownCapabilities: capabilitiesFor(bot, role), readRoots: [config.workspace.root, bot.outDir] };
   };
   const botOfSessionId = (id: string | undefined) => infoOf(sessionOf(id));
 
@@ -261,6 +290,15 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       .append([row])
       .then(() => checkBudget(bot))
       .catch((error: unknown) => log(`bot ${name}: ledger or budget: ${error instanceof Error ? error.message : String(error)}`));
+    if (pluginContext) {
+      for (const plugin of active()) {
+        try {
+          plugin.onSessionEvent?.(type, payload, session, pluginContext);
+        } catch (error) {
+          log(`plugin ${plugin.id} session event: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    }
   };
 
   const findKpi = (request: JobRequest) => {
@@ -305,6 +343,24 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     },
     [BOT_JOBS.budgetDaily]: async (request) => checkBudget(findKpi(request).bot),
   };
+
+  let pluginContext: BotHostContext | undefined;
+  // A plugin job or operation called while the host is starting (a schedule due at restart) waits for the context.
+  let contextReady!: (context: BotHostContext) => void;
+  let contextFailed!: (error: unknown) => void;
+  const contextPromise = new Promise<BotHostContext>((resolve, reject) => {
+    contextReady = resolve;
+    contextFailed = reject;
+  });
+  contextPromise.catch(() => undefined);
+  const contextOf = (): Promise<BotHostContext> => contextPromise;
+  for (const plugin of plugins) {
+    for (const [name, handler] of Object.entries(plugin.jobs ?? {})) {
+      if (name in jobs) throw new Error(`Bot host plugin ${plugin.id}: job ${name} repeats.`);
+      jobs[name] = async (request) => handler(request, await contextOf());
+    }
+  }
+  const pluginOperations = mergePluginMaps(plugins, (plugin) => plugin.operations);
 
   const reportCardOf = async (bot: HostedBot, days: number): Promise<ReportCard> => {
     const at = now();
@@ -379,13 +435,15 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     runNow: async (name, target) => {
       requireBot(name);
       if (paused.get(name)) throw new Error(`Bot ${name} is paused; resume it first.`);
-      if ("job" in target && !/^(kpi:[a-z0-9][a-z0-9_.-]{0,63}|reportCard|budgetDaily)$/.test(target.job)) throw new Error(`${target.job} is not a bot job (kpi:<id>, reportCard or budgetDaily).`);
+      if ("job" in target && !/^(kpi:[a-z0-9][a-z0-9_.-]{0,63}|[a-z][a-zA-Z0-9]{0,63})$/.test(target.job)) throw new Error(`${target.job} is not a bot job (kpi:<id>, reportCard, budgetDaily or a plugin job).`);
       const source = "routine" in target ? `routine:${target.routine}` : target.job;
       const automation = host!.automations
         .list()
         .filter((each) => each.labels?.bot === name && each.labels?.botSource === source)
         .sort((left, right) => Number(left.labels?.botTrigger ?? 0) - Number(right.labels?.botTrigger ?? 0))[0];
       if (!automation) throw new Error(`Bot ${name} has no ${"routine" in target ? `routine ${target.routine}` : `job ${target.job}`}.`);
+      // Only job automations run as jobs: an event automation (a Slack turn) needs the event that starts it.
+      if ("job" in target && !automation.job) throw new Error(`${target.job} of ${name} is not a job.`);
       const started = await host!.automations.runNow(automation.id);
       if ("routine" in target) return { sessionIds: [started] };
       // A job runs to the end inside runNow; its failure is only the automation's lastError, so pass it on.
@@ -450,21 +508,32 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     repoRules: false,
     ...(options.query ? { query: options.query } : { provider: { id: "claude", engine: "agent-sdk" } }),
     permissions: {
-      broker: botBroker(botOfSessionId, log),
+      broker: botBroker(botOfSessionId, log, toolRules),
       canUseTool: botCanUseTool(botOfSessionId, config.workspace.root, log),
     },
-    providerSources: [() => createBotsProvider(api)],
+    providerSources: [
+      () =>
+        createBotsProvider(api, pluginOperations, {
+          reserved,
+          roleOf: (id) => roleOf(sessionOf(id)),
+          context: contextOf,
+          hasBot: (name) => bots.has(name),
+          offline: (name) => (offline.has(operationPlugin.get(name) ?? "") ? `${name} is off: its plugin ${operationPlugin.get(name)} did not start.` : undefined),
+        }),
+    ],
     prompt: {
       session: (session: SessionRecord) => {
         const name = botNameOf(session);
         if (!name) return undefined;
         const bot = bots.get(name)!;
         const budgetUsd = budgetOf(bot);
+        const role = roleOf(session)!;
         return botPromptLayer({
           displayName: bot.entry.identity?.displayName ?? bot.entry.title,
           owner: bot.entry.owner,
           monthToDateUsd: spend.get(name)?.spentUsd ?? 0,
           ...(budgetUsd ? { budgetUsd } : {}),
+          lines: active().flatMap((plugin) => plugin.promptLines?.(bot, role) ?? []),
         });
       },
     } as MarshalHostOptions["prompt"],
@@ -523,7 +592,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
   host = await createMarshalHost(hostOptions);
   const created = host;
   const reconcile = async () => {
-    const result = await reconcileBots(created.automations, [...bots.values()], (name) => paused.get(name) === true, indexFile);
+    const result = await reconcileBots(created.automations, [...bots.values()], (name) => paused.get(name) === true, indexFile, active());
     log(`reconcile: ${result.created.length} created, ${result.updated.length} updated, ${result.deleted.length} deleted, ${result.kept.length} kept`);
     return result;
   };
@@ -535,9 +604,38 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       );
     }
     for (const bot of bots.values()) await refreshSpend(bot);
+    pluginContext = {
+      host: created,
+      bots,
+      config,
+      ledger,
+      runState,
+      api,
+      hostId,
+      now,
+      log,
+      gap,
+      session: sessionOf,
+      botOfSession: (id) => botNameOf(sessionOf(id)),
+      roleOfSession: (id) => roleOf(sessionOf(id)),
+      isPaused: (name) => paused.get(name) === true,
+    };
     reconcileRef = reconcile;
     await reconcile();
+    contextReady(pluginContext);
+    for (const plugin of plugins) {
+      try {
+        await plugin.start?.(pluginContext);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        offline.add(plugin.id);
+        log(`plugin ${plugin.id} did not start: ${reason}`);
+        for (const bot of bots.values()) await gap(bot.entry.id, `The bot host's ${plugin.id} part did not start, so it is off until the host restarts: ${reason.slice(0, 300)}`);
+      }
+    }
+    if (offline.size) await reconcile();
   } catch (error) {
+    contextFailed(error);
     // A half-started host still runs its scheduler and link: stop it before the lock is released.
     await created.dispose().catch(() => undefined);
     throw error;
@@ -565,9 +663,17 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     runState,
     api,
     removedEnv,
+    plugins,
     reconcile,
     async dispose() {
       clearInterval(liveness);
+      for (const plugin of active()) {
+        try {
+          await plugin.stop?.();
+        } catch (error) {
+          log(`plugin ${plugin.id} stop: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
       await created.dispose();
     },
   };

@@ -14,6 +14,7 @@ import { createBotsProvider, stateKeyProblem } from "../src/bots/host/capabiliti
 import { botCanUseTool, botPreToolUseHook, decideBotCall, prepareBotEnvironment, type BotSessionInfo } from "../src/bots/host/guards.js";
 import { botPromptLayer, BOT_LAYER_MAX_CHARS } from "../src/bots/host/prompt-layer.js";
 import type { CostRow, KpiRow, RunRow } from "../src/bots/types.js";
+import type { BotHostPlugin } from "../src/bots/host/plugins.js";
 
 const OWNER = "owner@example.com";
 const START = Date.parse("2026-11-20T08:00:00.000Z");
@@ -149,7 +150,7 @@ async function settle(ms = 200) {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-const fxInfo = (root: string): BotSessionInfo => ({ bot: "fx", ownCapabilities: new Set(["fx.ping"]), readRoots: [path.join(root, "workspace"), path.join(root, "out", "fx")] });
+const fxInfo = (root: string, role: BotSessionInfo["role"] = "work"): BotSessionInfo => ({ bot: "fx", role, ownCapabilities: new Set(["fx.ping"]), readRoots: [path.join(root, "workspace"), path.join(root, "out", "fx")] });
 
 test("bots.json: unknown keys and relative paths fail", () => {
   const { config } = setup();
@@ -197,6 +198,39 @@ test("broker: a bot calls only its own capabilities and the bot tools, within th
   assert.ok(allowed("marshal.tool.remember", { fact: "x", appliesTo: "bot" }));
   // The bot's extension emits its own events as the host; a bot session emits nothing.
   for (const event of ["bot.fx.incident", "bot.other.x", "session.idle"]) assert.ok(!allowed("marshal.events.emit", { event }), event);
+});
+
+test("broker: each role has its own tools, and plugin rules add capabilities by role (v3 C9)", () => {
+  const rules = { "marshal.bots.memory.apply": { roles: ["consolidator"] as const }, "marshal.bots.slack.reply": { roles: ["chat"] as const, check: (input: Record<string, unknown>) => (input.channel !== undefined ? { reason: "no channel", code: "bot_destination" } : undefined) } };
+  const decide = (role: BotSessionInfo["role"], name: string, input: Record<string, unknown> = {}) => decideBotCall(fxInfo("/tmp/x", role), name, input, rules);
+  const allowed = (role: BotSessionInfo["role"], name: string, input: Record<string, unknown> = {}) => decide(role, name, input).decision === "allow";
+  // work: unchanged.
+  assert.ok(allowed("work", "marshal.tool.remember", { fact: "x" }));
+  assert.ok(allowed("work", "fx.ping"));
+  assert.ok(!allowed("work", "marshal.bots.memory.apply"));
+  assert.ok(!allowed("work", "marshal.bots.slack.reply", { text: "x" }));
+  // chat: reads and its reply only.
+  for (const name of ["marshal.tool.recall", "knowledge.schema", "marshal.bots.self", "fx.ping"]) assert.ok(allowed("chat", name), name);
+  for (const name of ["marshal.tool.remember", "marshal.tool.forget", "marshal.bots.state.get", "marshal.bots.state.put", "marshal.tool.recordDecision", "marshal.tool.askUser"]) {
+    assert.ok(!allowed("chat", name), name);
+    assert.equal((decide("chat", name) as { code?: string }).code, name === "marshal.tool.forget" ? "bot_not_allowed" : "bot_role", name);
+  }
+  assert.ok(allowed("chat", "marshal.bots.slack.reply", { text: "x" }));
+  assert.ok(!allowed("chat", "marshal.bots.slack.reply", { text: "x", channel: "C1" }), "a rule's check refuses");
+  // consolidator: its plugin's capabilities only; no recall (r4 m9), no own capabilities.
+  assert.ok(allowed("consolidator", "marshal.bots.memory.apply"));
+  for (const name of ["marshal.tool.recall", "marshal.tool.remember", "fx.ping", "knowledge.search", "marshal.bots.state.get"]) assert.ok(!allowed("consolidator", name), name);
+});
+
+test("state keys: a plugin's reserved prefixes are out of reach for read, write and listing", () => {
+  const reserved = ["host/", "slack"];
+  for (const use of ["read", "write", "prefix"] as const) {
+    assert.match(stateKeyProblem("host/slack/channel.json".replace(".json", ""), use, reserved) ?? "", /bot host/, use);
+    assert.match(stateKeyProblem("slack/channel", use, reserved) ?? "", /bot host/, use);
+    assert.match(stateKeyProblem(use === "prefix" ? "slack/" : "slack", use, reserved) ?? "", /bot host/, use);
+  }
+  assert.equal(stateKeyProblem("slackers/x", "read", reserved), undefined);
+  assert.equal(stateKeyProblem("", "prefix", reserved), undefined);
 });
 
 test("state keys: no empty, '.' or '..' segment, and ext/ is read-only for bot sessions", () => {
@@ -406,6 +440,125 @@ test("bot host: the KPI job writes a kpi row; self reports it", async () => {
   const self = await botHost.api.self("fx");
   assert.deepEqual((self.accountableKpi as { value: number }).value, 0.5);
   await botHost.dispose();
+});
+
+const SCHEMA = { type: "object", additionalProperties: false, properties: { success: { type: "boolean" }, error: { type: "string" }, bot: { type: ["string", "null"] } } };
+
+function fxPlugin(events: Record<string, number>, extra: Partial<BotHostPlugin> = {}): BotHostPlugin {
+  return {
+    id: "fxplugin",
+    units: (bot) => [
+      { source: "fxjob", triggerIndex: 0, signature: "s1", role: "consolidator", input: { name: `${bot.entry.id} fxjob`, job: { id: "fx.plugin.job", input: { bot: bot.entry.id } }, triggerType: "schedule", schedule: "30 2 * * *", timezone: "UTC" } as never },
+    ],
+    jobs: {
+      "fx.plugin.job": async (_request, context) => {
+        events.jobs = (events.jobs ?? 0) + 1;
+        events.contextBots = context.bots.size;
+      },
+    },
+    operations: {
+      "marshal.bots.fxplugin.mine": { title: "Mine", description: "A consolidator-only operation.", caller: "bot", risk: "low", roles: ["consolidator"], input: SCHEMA, output: SCHEMA, run: async () => ({}) },
+      "marshal.bots.fxplugin.owner": { title: "Owner", description: "An owner operation.", caller: "owner", risk: "low", input: SCHEMA, output: SCHEMA, run: async (call) => ({ bot: call.bot ?? null }) },
+    },
+    reservedStatePrefixes: ["host/"],
+    promptLines: (_bot, role) => [`PLUGIN LINE for ${role}`],
+    onSessionEvent: () => {
+      events.sessionEvents = (events.sessionEvents ?? 0) + 1;
+    },
+    start: async () => {
+      events.start = (events.start ?? 0) + 1;
+    },
+    stop: () => {
+      events.stop = (events.stop ?? 0) + 1;
+    },
+    ...extra,
+  };
+}
+
+test("bot host: a plugin brings units, jobs, operations, rules, reserved state, prompt lines and session events (v3 §6)", async () => {
+  const { config } = setup();
+  const events: Record<string, number> = {};
+  const { query, seen } = backend([{ target: "marshal.bots.state.get", input: { key: "host/slack/channel" } }, { target: "marshal.bots.fxplugin.mine" }, { target: "marshal.bots.state.put", input: { key: "watch/last", value: 1 } }]);
+  const botHost = await createBotHost({ config, query, now: clock().now, kit: false, startScheduler: false, env: {}, plugins: [fxPlugin(events)] });
+  const unit = botHost.host.automations.list().find((automation) => automation.labels?.botSource === "fxjob");
+  assert.equal(unit?.labels?.botRole, "consolidator");
+  assert.equal(unit?.enabled, true);
+  assert.equal(events.start, 1);
+
+  await botHost.api.runNow("fx", { job: "fxjob" });
+  assert.equal(events.jobs, 1);
+  assert.equal(events.contextBots, 1, "a job gets the running host's context");
+
+  const owner = (await botHost.host.invoke("marshal.bots.fxplugin.owner", { bot: "fx" })) as { success: boolean; bot?: string };
+  assert.deepEqual(owner, { success: true, bot: "fx" });
+  const unknownBot = (await botHost.host.invoke("marshal.bots.fxplugin.owner", { bot: "nope" })) as { success: boolean; error?: string };
+  assert.equal(unknownBot.success, false);
+  assert.match(unknownBot.error ?? "", /No bot nope/);
+
+  const [sessionId] = (await botHost.api.runNow("fx", { routine: "r1" })).sessionIds;
+  await idle(botHost, sessionId!);
+  await settle();
+  const result = (target: string) => seen.calls.find((call) => call.target === target)?.result;
+  const reserved = result("marshal.bots.state.get");
+  assert.ok(reserved?.status !== "success" || reserved?.result?.output?.success === false, "a reserved prefix is refused through the real invoke");
+  assert.match(JSON.stringify(reserved), /bot host/);
+  const mine = result("marshal.bots.fxplugin.mine");
+  assert.ok(mine?.status !== "success" || mine?.result?.output?.success === false, "a work session cannot call a consolidator operation");
+  assert.equal(result("marshal.bots.state.put")?.status, "success");
+  assert.match(JSON.stringify(seen.options[0]!.systemPrompt ?? ""), /PLUGIN LINE for work/);
+  assert.ok((events.sessionEvents ?? 0) >= 1, "the plugin hears the session's idle");
+
+  await botHost.api.pause("fx", "test");
+  await botHost.reconcile();
+  assert.equal(botHost.host.automations.list().find((automation) => automation.labels?.botSource === "fxjob")?.enabled, false, "a paused bot's plugin unit stays off after reconcile");
+  await botHost.dispose();
+  assert.equal(events.stop, 1);
+});
+
+test("bot host: a plugin rule may only add a capability, and a plugin whose start fails is off", async () => {
+  const { config, root } = setup();
+  await assert.rejects(createBotHost({ config, query: backend().query, kit: false, startScheduler: false, env: {}, plugins: [fxPlugin({}, { toolRules: { "marshal.tool.remember": { roles: ["work"] } } })] }), /may only add a capability/);
+  await assert.rejects(createBotHost({ config, query: backend().query, kit: false, startScheduler: false, env: {}, plugins: [fxPlugin({}, { toolRules: { "fx.ping": { roles: ["chat"] } } })] }), /may only add a capability/);
+  const noRoles = fxPlugin({});
+  noRoles.operations = { "marshal.bots.fxplugin.loose": { ...noRoles.operations!["marshal.bots.fxplugin.mine"]!, roles: undefined } };
+  await assert.rejects(createBotHost({ config, query: backend().query, kit: false, startScheduler: false, env: {}, plugins: [noRoles] }), /must name its roles/);
+  await assert.rejects(
+    createBotHost({ config, query: backend().query, kit: false, startScheduler: false, env: {}, plugins: [fxPlugin({}, { units: () => [{ source: "reportCard", triggerIndex: 0, signature: "x", role: "work", input: { name: "x" } as never }] })] }),
+    /one of the host's own/,
+  );
+
+  const botHost = await createBotHost({
+    config,
+    query: backend().query,
+    kit: false,
+    startScheduler: false,
+    env: {},
+    plugins: [
+      fxPlugin({}, {
+        start: async () => {
+          throw new Error("socket refused");
+        },
+      }),
+    ],
+  });
+  assert.equal(botHost.host.automations.list().some((automation) => automation.labels?.botSource === "fxjob"), false, "an off plugin's units are removed");
+  const off = (await botHost.host.invoke("marshal.bots.fxplugin.owner", { bot: "fx" })) as { success: boolean; error?: string };
+  assert.equal(off.success, false);
+  assert.match(off.error ?? "", /did not start/);
+  await settle();
+  const outbox = path.join(root, "out", "fx", "desk", "outbox");
+  const gaps = fs.readdirSync(outbox).map((file) => JSON.parse(fs.readFileSync(path.join(outbox, file), "utf8")) as { text: string });
+  assert.equal(gaps.filter((entry) => /fxplugin part did not start/.test(entry.text)).length, 1);
+  await botHost.dispose();
+});
+
+test("prompt layer: plugin lines are added whole while they fit", () => {
+  const text = (lines: string[]) => (botPromptLayer({ displayName: "Fixture", owner: OWNER, monthToDateUsd: 1, budgetUsd: 400, lines }) as unknown as { sections: { text: string }[] }).sections[0]!.text;
+  assert.match(text(["Your playbook opens your memory block."]), /Your playbook opens your memory block\.$/);
+  const long = "x".repeat(BOT_LAYER_MAX_CHARS);
+  const kept = text([long, "short line"]);
+  assert.ok(!kept.includes(long) && kept.endsWith("short line"), "a line that does not fit is skipped, not cut");
+  assert.ok(text([]).length <= BOT_LAYER_MAX_CHARS - 300, "the base layer leaves room for plugin lines");
 });
 
 test("host lock: a lock left by a dead host is taken over, and release removes only its own lock", () => {
