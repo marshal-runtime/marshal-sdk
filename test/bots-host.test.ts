@@ -830,7 +830,7 @@ test("bot host: the nightly job launches the kit's consolidator as the bot's con
     assert.match(String(seen.prompts[0]), /Consolidate the memory of bot fx/);
 
     const [listed, recall, state, applied] = seen.calls.map((call) => call.result);
-    assert.equal(listed.success, true);
+    assert.equal(listed.success, true, JSON.stringify(seen.calls).slice(0, 1500));
     assert.deepEqual(listed.episodes.map((row: any) => row.id), ["ep1", "ep2"]);
     assert.deepEqual(listed.patterns.map((row: any) => row.id), ["pat1"]);
     assert.ok(JSON.stringify(recall).includes("bot_role") || recall.success === false, `recall is not a consolidator tool: ${JSON.stringify(recall)}`);
