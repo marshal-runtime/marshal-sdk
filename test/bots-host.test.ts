@@ -553,7 +553,7 @@ test("bot host: a plugin rule may only add a capability, and a plugin whose star
 });
 
 test("prompt layer: plugin lines are added whole while they fit", () => {
-  const text = (lines: string[]) => (botPromptLayer({ displayName: "Fixture", owner: OWNER, monthToDateUsd: 1, budgetUsd: 400, lines }) as { sections: { text: string }[] }).sections[0]!.text;
+  const text = (lines: string[]) => (botPromptLayer({ displayName: "Fixture", owner: OWNER, monthToDateUsd: 1, budgetUsd: 400, lines }) as unknown as { sections: { text: string }[] }).sections[0]!.text;
   assert.match(text(["Your playbook opens your memory block."]), /Your playbook opens your memory block\.$/);
   const long = "x".repeat(BOT_LAYER_MAX_CHARS);
   const kept = text([long, "short line"]);
