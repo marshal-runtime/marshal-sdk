@@ -116,7 +116,7 @@ function knowledgeProvider(owner: string) {
   return () => ({ id: "fixture.knowledge", version: "0.1.0", list: () => [descriptor], get: (name: string) => (name === descriptor.name ? descriptor : undefined), invoke: async () => ({ output: answer }) }) as never;
 }
 
-/** A package with no bot that offers `knowledge.schema`, naming the Brain's signed-in person (the host's owner check calls it). */
+/** A package with no bot that offers `knowledge.schema` in the Brain extension's real shape ({ cloud: { status, caller }, result }), naming the signed-in person (the host's owner check calls it). */
 function schemaPackage(root: string, caller: string): string {
   const dir = path.join(root, "schema-fixture");
   fs.mkdirSync(dir, { recursive: true });
@@ -124,8 +124,8 @@ function schemaPackage(root: string, caller: string): string {
   fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "@fixture/schema", version: "0.1.0", private: true, type: "commonjs", main: "runtime.cjs" }));
   fs.writeFileSync(
     path.join(dir, "runtime.cjs"),
-    `const descriptor = { protocolVersion: "1.0.0", name: "knowledge.schema", version: "0.1.0", title: "schema", description: "schema", inputSchema: { type: "object" }, outputSchema: { type: "object", additionalProperties: false, properties: { caller: { type: "string" } } }, permissions: [{ permission: "knowledge.schema", risk: "low" }] };
-module.exports = { activate() { return { capabilityProviders: [{ id: "@fixture/schema", version: "0.1.0", list: () => [descriptor], get: (name) => (name === descriptor.name ? descriptor : undefined), async invoke() { return { output: { caller: ${JSON.stringify(caller)} } }; } }] }; } };
+    `const descriptor = { protocolVersion: "1.0.0", name: "knowledge.schema", version: "0.1.0", title: "schema", description: "schema", inputSchema: { type: "object" }, outputSchema: { type: "object", additionalProperties: false, properties: { cloud: { type: "object", additionalProperties: false, properties: { status: { type: "string" }, caller: { type: "string" } } }, result: { type: "object" } } }, permissions: [{ permission: "knowledge.schema", risk: "low" }] };
+module.exports = { activate() { return { capabilityProviders: [{ id: "@fixture/schema", version: "0.1.0", list: () => [descriptor], get: (name) => (name === descriptor.name ? descriptor : undefined), async invoke() { return { output: { cloud: { status: "ok", caller: ${JSON.stringify(caller)} }, result: {} } }; } }] }; } };
 `,
   );
   return dir;
@@ -313,6 +313,8 @@ test("bot host: the plugin context's memoryWritesBlocked is true for a bot whose
   };
   assert.deepEqual(await blockedFor("someone.else@example.com"), { fx: true, other: false });
   assert.deepEqual(await blockedFor(OWNER), { fx: false, other: false });
+  assert.deepEqual(await blockedFor(`  ${OWNER.toUpperCase()} `), { fx: false, other: false });
+  assert.deepEqual(await blockedFor("   "), { fx: true, other: false });
 });
 
 test("bot host: knowledge answers lose the memories a bot may not see (the owner's override applies), and the runtime really marks a TypeScript block's call as nested", async () => {
