@@ -205,6 +205,8 @@ export interface ConsolidationReceipt {
   after?: Record<string, number | null>;
   /** Links the cap of 50 cut from a new pattern. */
   droppedLinks?: number;
+  /** Source rows the change meant to retire that were not retired (already gone, or a step after the create failed). */
+  notRetired?: string[];
   /** The desk question a `proposeTeam` asked. */
   question?: string;
   /** Why it failed: the error code (`bot_write_refused`, `pattern_changed`, ...). */

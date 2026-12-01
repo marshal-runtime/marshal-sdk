@@ -32,7 +32,7 @@ const CONDITION_INTERVALS = [5, 15, 30, 60];
 const PRINCIPAL = { id: "marshal-sdk:automations", kind: "agent" } as const;
 const MAX_REASON_CHARS = 1_000;
 /** Event types only the host emits: a caller must not be able to forge a finished run (the `after` chain) or a host event. */
-export const RESERVED_EVENT_PREFIXES: readonly string[] = ["session.", "marshal.", "automation.", "host."];
+export const RESERVED_EVENT_PREFIXES: readonly string[] = ["session.", "marshal.", "automation.", "host.", "bot.kit."];
 /** The capability a condition-check session calls with its verdict. */
 export const REPORT_CONDITION = "marshal.automation.reportCondition";
 /** First line of every condition-check prompt. */

@@ -501,6 +501,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
   };
 
   let memoryStores: ReturnType<typeof botMemoryStores> | undefined;
+  const openingTold = new Set<string>();
   const hostOptions: MarshalHostOptions = {
     workspacePath: config.workspace.root,
     workspaceName: config.workspace.name,
@@ -543,6 +544,9 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
               describe: describeCapability,
               onOpeningProblem: (name, reason) => {
                 log(`bot ${name}: playbook page not used (${reason})`);
+                // The work and chat stores each notice a bad page: the desk hears it once per bot and host start.
+                if (openingTold.has(name)) return;
+                openingTold.add(name);
                 void gap(name, `${bots.get(name)?.entry.title ?? name}'s playbook page is not shown to its sessions: ${reason}. The owner should check the page row in the bot's slice.`);
               },
             })),

@@ -15,6 +15,8 @@ export const PROMOTION_STATE_PREFIX = "kit/promotion/";
 export const PROMOTION_REF_PREFIX = "bot-promotion:";
 export const PROMOTE_OPTION = "Promote";
 export const KEEP_OPTION = "Keep in the bot";
+/** Who answers a question the owner left open for 14 days. */
+const EXPIRY_BY = "expiry after 14 days";
 
 /** One open promotion: the pattern and the version the owner was asked about. */
 export interface PendingPromotion {
@@ -26,9 +28,35 @@ export interface PendingPromotion {
   why: string;
   questionId: string;
   askedAt: string;
+  /** A desk gap was raised for an approved promotion that waits on blocked memory writes (once, not on every poll). */
+  blockedTold?: boolean;
 }
 
-const stateKey = (patternId: string): string => `${PROMOTION_STATE_PREFIX}${createHash("sha256").update(patternId).digest("hex").slice(0, 24)}`;
+/** Run-state prefix of the settled promotions of a bot: what each pattern's last question ended as, so it is not asked again. */
+export const SETTLED_STATE_PREFIX = "kit/promotion-settled/";
+
+/** How a pattern's promotion question ended. A promoted pattern is never proposed again; a kept or expired one only at a new version. */
+export interface SettledPromotion {
+  patternId: string;
+  token: string;
+  outcome: "promoted" | "kept" | "expired";
+  at: string;
+}
+
+const hashOf = (patternId: string) => createHash("sha256").update(patternId).digest("hex").slice(0, 24);
+const stateKey = (patternId: string): string => `${PROMOTION_STATE_PREFIX}${hashOf(patternId)}`;
+const settledKey = (patternId: string): string => `${SETTLED_STATE_PREFIX}${hashOf(patternId)}`;
+
+const markSettled = (context: BotHostContext, bot: string, pending: Pick<PendingPromotion, "patternId" | "token">, outcome: SettledPromotion["outcome"]) =>
+  context.runState.put(bot, settledKey(pending.patternId), { patternId: pending.patternId, token: pending.token, outcome, at: context.now().toISOString() } satisfies SettledPromotion);
+
+const settledOf = async (context: BotHostContext, bot: string, patternId: string): Promise<SettledPromotion | undefined> => {
+  const value = (await context.runState.get(bot, settledKey(patternId))) as Partial<SettledPromotion> | undefined;
+  return value && value.patternId === patternId && typeof value.token === "string" && typeof value.outcome === "string" ? (value as SettledPromotion) : undefined;
+};
+
+/** Questions being settled now: the Slack button and the poll can hand over the same answer at once, and `promote` is a Brain round trip. */
+const settling = new Set<string>();
 const refOf = (workspace: string, bot: string, patternId: string, token: string): string => `${PROMOTION_REF_PREFIX}${workspace}/${bot}:${patternId}:${token}`;
 
 const isPending = (value: unknown): value is PendingPromotion => {
@@ -38,21 +66,28 @@ const isPending = (value: unknown): value is PendingPromotion => {
 
 /**
  * Asks the owner, on the bot's desk route, whether a pattern should become a team memory. The question records the pattern's
- * id and version, so an answer binds to what was shown. Asked once per pattern version; returns the question id, or undefined
- * when that version's question is already open.
+ * id and version, so an answer binds to what was shown. Asked once per pattern version: returns the question id, or undefined
+ * when that version's question is open or settled, the pattern was promoted already, or an answer that waited was settled now.
  */
 export async function proposeTeam(
   context: BotHostContext,
-  _store: BotMemoryStore,
+  store: BotMemoryStore,
   input: { bot: string; patternId: string; fact: string; why: string; row: Pick<ListedRow, "version" | "updatedAt" | "createdAt"> },
 ): Promise<string | undefined> {
   const { bot, patternId, fact, why } = input;
   const token = promotionToken(input.row);
   const key = stateKey(patternId);
+  const settled = await settledOf(context, bot, patternId);
+  if (settled && (settled.outcome === "promoted" || settled.token === token)) return undefined;
   const held = await context.runState.get(bot, key);
-  if (isPending(held) && held.token === token) {
+  if (isPending(held)) {
     const entry = context.host.decisions.get(held.questionId);
-    if (entry && entry.status !== "answered") return undefined;
+    // An answer nobody has settled yet is settled first; its pattern is not asked about again tonight.
+    if (entry?.status === "answered") {
+      await settlePromotion(context, () => store, entry);
+      return undefined;
+    }
+    if (entry && held.token === token) return undefined;
   }
   const entry = await context.host.decisions.record({
     kind: "question",
@@ -99,24 +134,39 @@ export async function pendingPromotions(context: BotHostContext, bot: string): P
  * with the owner's credential through the slice route's one outside write (scope `workspace:<ws>`, `audience: "team"`,
  * category `fact`, the pattern's links plus an `about` link to the pattern, the pattern id in the text). Anything else keeps the
  * pattern where it is. The Slack front calls this with the desk entry of an answer it received; the host's poll calls it for
- * answers that came another way. Safe to call twice: the pending record is the lock.
+ * answers that came another way. Safe to call twice, also at once: a question being settled is skipped by a second call
+ * (the host is one process under its lock), and a settled question has no pending record left.
  */
 export async function settlePromotion(context: BotHostContext, store: (bot: string) => BotMemoryStore, entry: DecisionEntry): Promise<Settled> {
   if (entry.kind !== "question" || !entry.ref?.startsWith(PROMOTION_REF_PREFIX)) return { settled: false, reason: "not a promotion question" };
   if (entry.status !== "answered" || !entry.answer) return { settled: false, reason: "not answered yet" };
+  if (settling.has(entry.id)) return { settled: false, reason: "this answer is being settled now" };
+  settling.add(entry.id);
+  try {
+    return await settleHeld(context, store, entry);
+  } finally {
+    settling.delete(entry.id);
+  }
+}
+
+async function settleHeld(context: BotHostContext, store: (bot: string) => BotMemoryStore, entry: DecisionEntry): Promise<Settled> {
   const target = entry.to?.find((route) => route.startsWith("bot:"));
   const bot = target?.slice("bot:".length);
   if (!bot || !context.bots.has(bot)) return { settled: false, reason: "no such bot" };
   const found = (await pendingPromotions(context, bot)).find(({ pending }) => pending.questionId === entry.id);
   if (!found) return { settled: false, reason: "no open promotion for this question" };
   const { key, pending } = found;
-  const promote = entry.answer.choice === 0 || entry.answer.text === PROMOTE_OPTION;
+  const promote = entry.answer!.choice === 0 || entry.answer!.text === PROMOTE_OPTION;
   if (!promote) {
+    await markSettled(context, bot, pending, entry.answer!.by?.name === EXPIRY_BY ? "expired" : "kept");
     await context.runState.delete(bot, key);
     return { settled: true, promoted: false, reason: "kept in the bot" };
   }
   if (context.memoryWritesBlocked?.(bot)) {
-    await context.gap(bot, `A promotion for ${bot} waits: the Brain's signed-in person is not the bot's owner, so its memory writes are off.`);
+    if (!pending.blockedTold) {
+      await context.gap(bot, `A promotion for ${bot} waits: the Brain's signed-in person is not the bot's owner, so its memory writes are off.`);
+      await context.runState.put(bot, key, { ...pending, blockedTold: true } satisfies PendingPromotion);
+    }
     return { settled: false, reason: "memory writes are off" };
   }
   const own = store(bot);
@@ -135,6 +185,7 @@ export async function settlePromotion(context: BotHostContext, store: (bot: stri
   const links: BrainMemoryLink[] = [...pattern.links, { nodeId: pending.patternId, rel: "about" }];
   try {
     const team = await own.promote({ patternId: pending.patternId, expect: pending.token, content: `${pending.fact}\n\n(From the bot ${bot}, pattern ${pending.patternId}.)`.slice(0, 7_900), links });
+    await markSettled(context, bot, pending, "promoted");
     await context.runState.delete(bot, key);
     return { settled: true, promoted: true, teamMemoryId: team.id };
   } catch (error) {
@@ -161,7 +212,8 @@ export async function pollPromotions(context: BotHostContext, bot: string, store
       continue;
     }
     if (context.now().getTime() - Date.parse(pending.askedAt) >= PROMOTION_EXPIRY_MS) {
-      await context.host.decisions.answer({ questionId: entry.id, choice: 1, text: KEEP_OPTION, route: "bot-kit", by: { name: "expiry after 14 days" } });
+      await context.host.decisions.answer({ questionId: entry.id, choice: 1, text: KEEP_OPTION, route: "bot-kit", by: { name: EXPIRY_BY } });
+      await markSettled(context, bot, pending, "expired");
       await context.runState.delete(bot, key);
       settled += 1;
     }

@@ -8,13 +8,14 @@ import {
   type BrainMemoryLink,
   type BrainMemoryRoute,
   errorCodeOf,
+  listAll,
   NOT_FOUND_CODES,
   type MemoryOptions,
   type MemoryScope,
   type MemoryStore,
 } from "../../memory.js";
 import type { SessionRecord } from "../../session-store.js";
-import { parsePlaybook, type PlaybookPage } from "./playbook/index.js";
+import { MAX_RULE_CHARS, parsePlaybook, PLAYBOOK_SHOWN_MAX_BYTES, shownBytes, type PlaybookPage } from "./playbook/index.js";
 import { BOT_LABEL, BOT_MEMORY_TIERS, BOT_ROLE_LABEL, BOT_ROLES, type BotMemoryTier, type BotRole } from "../types.js";
 
 /** The refusal a bot session gets for a preference, a decision, an always-on memory or a write outside its tiers. */
@@ -239,15 +240,21 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
   /**
    * The page scope read raw, before the read filter: it is the page only when it holds exactly one live row, that row is
    * the owner's alone and it parses as `bot-playbook/v1` (r4 N1: a planted row beside the real one is not silently dropped).
+   * The scope is read to its end (r4 N3: a server page counts stored rows, so retired rows can fill the first one), and a
+   * page larger than the playbook's limits is not rendered.
    */
   const pageRead = async (): Promise<PageRead> => {
-    const rows = await inner.list({ scope: tierScopes.page, limit: 5 });
+    const listed = await listAll(inner, { scope: tierScopes.page, limit: 5 }, { maxPages: 10 });
+    if (!listed.complete) return { state: "bad", problem: "the page scope could not be read to its end" };
+    const rows = listed.memories.filter((row) => !row.retiredAt);
     if (rows.length === 0) return { state: "none" };
     if (rows.length > 1) return { state: "bad", problem: `the page scope holds ${rows.length} rows` };
     const row = rows[0]!;
     if (!ownerOnlyAccess(row.access, context.owner)) return { state: "bad", problem: "the page row is readable by more than its owner" };
     const parsed = parsePlaybook(row.content);
     if (!parsed.ok) return { state: "bad", problem: `the page row is not a bot-playbook/v1 page: ${parsed.reasons[0] ?? "unreadable"}` };
+    if (parsed.page.rules.some((rule) => rule.text.length > MAX_RULE_CHARS)) return { state: "bad", problem: `the page row has a rule longer than ${MAX_RULE_CHARS} characters` };
+    if (shownBytes(parsed.page.rules) > PLAYBOOK_SHOWN_MAX_BYTES) return { state: "bad", problem: `the page row's rules are over ${PLAYBOOK_SHOWN_MAX_BYTES} bytes` };
     return { state: "ok", row, page: parsed.page };
   };
   /**
@@ -391,7 +398,7 @@ export function botMemoryStore(
     route,
     scopes: [workspaceScope(input.workspace), botSliceScope(input.workspace, input.bot), botTierScope(input.workspace, input.bot, "episode"), botTierScope(input.workspace, input.bot, "pattern")],
     ...(writeScope ? { writeScope } : {}),
-    ...(role === "consolidator" ? {} : { opening }),
+    ...(role === "consolidator" ? { inPrompt: false as const } : { opening }),
     step,
     foreignRows: () => stats.foreign,
     page: pageRead,
