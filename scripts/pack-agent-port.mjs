@@ -12,9 +12,9 @@
 // the host's own copies (its own patched runtime packs) are the ones used. Any other external import fails the pack.
 //
 // A fifth entry, `@marshal/sdk/bots` (bots v3 Z1), holds the bot core (types, manifest parsing, ledger, run state,
-// budget, KPIs, report card, memory slice, desk route, prompt layer) for a host that runs bot units on its own engine.
-// It is built apart, with everything but the peers bundled in (`@marshal/runtime`, `yaml`: a host such as zyg-agents
-// has neither), and the pack fails if it reaches the SDK's host (`createMarshalHost`) or the bot host.
+// budget, KPIs, report card, desk route, prompt layer) for a host that runs bot units on its own engine. It is built
+// apart, with everything but the peers bundled in (`yaml`), and the pack fails if it reaches the SDK's host
+// (`createMarshalHost`), the bot host, or `@marshal/runtime` (9 MB of TypeScript and esbuild a host engine does not carry).
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -35,8 +35,8 @@ const entries = {
 };
 // Built in its own pass (no shared chunks with the entries above), every package but the peers bundled.
 const portableEntries = { bots: "src/bots/portable.ts" };
-// Modules the bots entry must never reach: they start a host, a scheduler or a model.
-const hostModules = ["src/host.ts", "src/bots/host/bot-host.ts", "src/bots/host/claude-launch.ts"];
+// Modules the bots entry must never reach: they start a host, a scheduler or a model, or load `@marshal/runtime`.
+const hostModules = ["src/host.ts", "src/bots/host/bot-host.ts", "src/bots/host/claude-launch.ts", "src/automations.ts", "src/agent-provider.ts", "src/memory.ts"];
 // Bundled, not a peer: the session prompt is the text of the SDK's own pin of the prompt package, whatever the host has.
 const bundled = ["@marshal/agent-runtime-prompt"];
 const bundledResolver = {
@@ -91,7 +91,7 @@ const portable = await build({
   logLevel: "warning",
 });
 const portableInputs = Object.keys(portable.metafile.inputs).map((input) => path.relative(root, path.resolve(process.cwd(), input)));
-const reachedHost = hostModules.filter((module) => portableInputs.includes(module));
+const reachedHost = [...hostModules.filter((module) => portableInputs.includes(module)), ...portableInputs.filter((input) => /node_modules\/(\.pnpm\/[^/]+\/node_modules\/)?@marshal\/(runtime|agent-runtime-)/.test(input)).slice(0, 1)];
 if (reachedHost.length) throw new Error(`@marshal/sdk/bots reaches the host: ${reachedHost.join(", ")}`);
 const portableStray = [
   ...new Set(

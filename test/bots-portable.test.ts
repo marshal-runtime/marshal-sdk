@@ -25,7 +25,7 @@ function closure(start: string): Set<string> {
 }
 
 test("@marshal/sdk/bots exports the bot core and the prompt layer", () => {
-  for (const name of ["readExtensionBots", "botPromptLayer", "buildReportCard", "evaluateBudget", "FileLedgerStore", "FileRunStateStore", "botMemoryStore", "BotRoute", "BOT_ROLES", "BOT_LAYER_MAX_CHARS"]) {
+  for (const name of ["readExtensionBots", "botPromptLayer", "buildReportCard", "evaluateBudget", "FileLedgerStore", "FileRunStateStore", "BotRoute", "BOT_ROLES", "BOT_LAYER_MAX_CHARS"]) {
     assert.ok(name in portable, `${name} is exported`);
   }
 });
@@ -35,6 +35,10 @@ test("@marshal/sdk/bots never reaches the SDK host or the bot host", () => {
   assert.ok(reached.includes(path.join("src", "bots", "core", "bot-entries.js")), "the closure walk follows the core");
   for (const host of [path.join("src", "host.js"), path.join("src", "bots", "host", "bot-host.js"), path.join("src", "bots", "host", "claude-launch.js")]) {
     assert.ok(!reached.includes(host), `${host} is not reached`);
+  }
+  // These pull in @marshal/runtime (TypeScript, esbuild and the extension host), which a host engine does not carry.
+  for (const heavy of [path.join("src", "automations.js"), path.join("src", "agent-provider.js"), path.join("src", "memory.js")]) {
+    assert.ok(!reached.includes(heavy), `${heavy} is not reached`);
   }
   assert.ok(!("createBotHost" in portable) && !("createMarshalHost" in portable));
 });
