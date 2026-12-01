@@ -90,10 +90,17 @@ export function runIdsIn(text: string): Set<string> {
   const add = (value: string | undefined) => {
     if (value && /\d/.test(value)) found.add(value.toLowerCase().replace(/[.:,;]+$/, ""));
   };
-  for (const match of text.matchAll(/\b(?:scheduled|manual|backfill|dataset_triggered|asset_triggered)__\d{4}-\d{2}-\d{2}T[0-9:.+-]+/gi)) add(match[0]);
-  for (const match of text.matchAll(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi)) add(match[0]);
-  for (const match of text.matchAll(/\b(?:inc|incident)-[A-Za-z0-9][A-Za-z0-9_.-]*/gi)) add(match[0]);
-  for (const match of text.matchAll(/\b(?:run|incident|session)(?:[ _-]?id)?[\s:=#_-]+([A-Za-z0-9][A-Za-z0-9_.:-]{3,})/gi)) add(match[1]);
+  // A spelling that is recognised is taken out of the text, so a word match does not read the front of it again as another id.
+  let rest = text;
+  for (const pattern of [
+    /\b(?:scheduled|manual|backfill|dataset_triggered|asset_triggered)__\d{4}-\d{2}-\d{2}T[0-9:.+-]+/gi,
+    /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi,
+    /\b(?:inc|incident)-[A-Za-z0-9][A-Za-z0-9_.-]*/gi,
+  ]) {
+    for (const match of rest.matchAll(pattern)) add(match[0]);
+    rest = rest.replace(pattern, " ");
+  }
+  for (const match of rest.matchAll(/\b(?:run|incident|session)(?:[ _-]?id)?[\s:=#_-]+([A-Za-z0-9][A-Za-z0-9_.:-]{3,})/gi)) add(match[1]);
   return found;
 }
 

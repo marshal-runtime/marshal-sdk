@@ -839,7 +839,7 @@ test("the playbook opens the session's memory block, before the other memories, 
   assert.ok(block.entries[0]!.fact.endsWith(`(memory ${row.id})`));
   assert.equal(block.entries[0]!.source, "brain");
   assert.ok(block.entries.some((entry) => /an episode the block also holds/.test(entry.fact)), "the other memories follow");
-  assert.ok(block.entries.findIndex((entry) => /an episode/.test(entry.fact)) > 0);
+  assert.ok(block.entries.findIndex((entry) => /an episode the block also holds/.test(entry.fact)) > 0);
 });
 
 test("a page that fails to read never fails the turn: the block holds the other memories and the problem is logged", async () => {
@@ -851,5 +851,5 @@ test("a page that fails to read never fails the turn: the block holds the other 
   const lines: string[] = [];
   await memory.warm(SESSION, (line) => lines.push(line), "task");
   assert.ok(lines.some((line) => /no opening entries.*the Brain is down/.test(line)));
-  assert.equal(memory.promptContext(SESSION)!.entries.length, 1);
+  assert.deepEqual(memory.promptContext(SESSION)!.entries.map((entry) => entry.fact), ["an episode"]);
 });
