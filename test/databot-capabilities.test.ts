@@ -333,6 +333,29 @@ test("the manifest's capabilities all have descriptors with closed output schema
   }
 });
 
+test("only the incident writers are medium risk, so a Slack chat session gets every other capability and not them", () => {
+  const { provider } = databot();
+  const medium = provider
+    .list()
+    .filter((descriptor: any) => descriptor.permissions.some((permission: any) => permission.risk !== "low"))
+    .map((descriptor: any) => descriptor.name)
+    .sort();
+  assert.deepEqual(medium, ["databot.incidents.close", "databot.incidents.open"]);
+  assert.deepEqual([...bundle.STATE_WRITERS].sort(), medium);
+});
+
+test("the manifest declares the chat agent as databot's Slack agent, with no routine of its own", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, "extensions", "databot", "runtime-extension.json"), "utf8"));
+  const chat = manifest.contributes.agents.find((agent: any) => agent.id === "chat");
+  assert.ok(chat, "a chat agent");
+  assert.equal(chat.routine, undefined);
+  assert.deepEqual(chat.profile.mcpServers, []);
+  const bot = manifest.contributes.bots[0];
+  assert.deepEqual(bot.identity.slack, { appId: "A0CNE9ZPBNW", agent: "chat" });
+  assert.ok(bot.agents.includes("chat"));
+  for (const file of [chat.profile.prompt, chat.task]) assert.ok(fs.existsSync(path.join(root, "extensions", "databot", file)), file);
+});
+
 test("databot.bq.query refuses an INSERT and a non-allow-listed table after the dry run, and runs a SELECT with the byte cap", async () => {
   const responses: Record<string, unknown> = {
     "SELECT 1 FROM x": dryRun([table("infra_pipeline_tables", "dbt_hourly_test_results")]),

@@ -468,7 +468,8 @@ export function createDatabot(context: Context, deps: Deps = realDeps) {
     tags: ["databot", "airflow", "bigquery", "pipelines"],
     inputSchema: capability.input,
     outputSchema: capability.output,
-    permissions: [{ permission: capability.name, risk: "low" }],
+    // A capability that changes the bot's state is `medium`: the Slack front gives `chat` sessions only `low` ones.
+    permissions: [{ permission: capability.name, risk: STATE_WRITERS.has(capability.name) ? "medium" : "low" }],
   }));
   const byName = new Map(capabilities.map((capability) => [capability.name, capability]));
   const descriptorByName = new Map(descriptors.map((descriptor) => [descriptor.name, descriptor]));
@@ -491,6 +492,9 @@ export function createDatabot(context: Context, deps: Deps = realDeps) {
   };
   return { capabilityProviders: [provider], bot, call: (name: string, input: Row) => byName.get(name)!.handler(input) };
 }
+
+/** Capabilities that write the bot's state (and start investigations); every other one only reads. */
+export const STATE_WRITERS: ReadonlySet<string> = new Set(["databot.incidents.open", "databot.incidents.close"]);
 
 export const CAPABILITY_NAMES = [
   "databot.signals.snapshot",
