@@ -4,7 +4,8 @@ import path from "node:path";
 
 import type { AutomationInput, HostAutomations } from "../../automations.js";
 import { parseRoutineFile, routineAutomations } from "../../routine-file.js";
-import type { BotEntry } from "../types.js";
+import { BOT_ROLE_LABEL, type BotEntry } from "../types.js";
+import type { BotHostPlugin } from "./plugins.js";
 
 /** One bot as the host loaded it from its package. */
 export interface LoadedBot {
@@ -52,8 +53,11 @@ export function botLabels(bot: LoadedBot, source: string, triggerIndex: number):
   return { bot: bot.entry.id, botExtension: bot.identity, botVersion: bot.version, botSource: source, botTrigger: String(triggerIndex) };
 }
 
-/** Every automation one bot declares: its routines' triggers, a job per KPI, the report card and the daily budget check. */
-export function declaredUnits(bot: LoadedBot, enabled: boolean): Unit[] {
+/**
+ * Every automation one bot declares: its routines' triggers, a job per KPI, the report card and the daily budget check,
+ * then each plugin's units (labelled with their `botRole`).
+ */
+export function declaredUnits(bot: LoadedBot, enabled: boolean, plugins: readonly BotHostPlugin[] = []): Unit[] {
   const units: Unit[] = [];
   for (const file of bot.entry.routines) {
     const absolute = path.join(bot.packageRoot, file);
@@ -110,6 +114,20 @@ export function declaredUnits(bot: LoadedBot, enabled: boolean): Unit[] {
       } as AutomationInput,
     });
   }
+  const sources = new Set(units.map((unit) => unit.source));
+  for (const plugin of plugins) {
+    for (const unit of plugin.units?.(bot, enabled) ?? []) {
+      if (sources.has(unit.source) && unit.triggerIndex === 0) throw new Error(`Plugin ${plugin.id}: source ${unit.source} of bot ${bot.entry.id} is already taken.`);
+      sources.add(unit.source);
+      units.push({
+        bot: bot.entry.id,
+        source: unit.source,
+        triggerIndex: unit.triggerIndex,
+        signature: unit.signature,
+        input: { ...unit.input, labels: { ...botLabels(bot, unit.source, unit.triggerIndex), [BOT_ROLE_LABEL]: unit.role } } as AutomationInput,
+      });
+    }
+  }
   return units;
 }
 
@@ -135,6 +153,7 @@ export async function reconcileBots(
   bots: readonly LoadedBot[],
   paused: (bot: string) => boolean,
   indexFile: string,
+  plugins: readonly BotHostPlugin[] = [],
 ): Promise<ReconcileResult> {
   const index = readIndex(indexFile);
   const result: ReconcileResult = { created: [], updated: [], deleted: [], kept: [] };
@@ -153,7 +172,7 @@ export async function reconcileBots(
   }
   const claimed = new Set<string>();
   for (const bot of bots) {
-    for (const unit of declaredUnits(bot, !paused(bot.entry.id))) {
+    for (const unit of declaredUnits(bot, !paused(bot.entry.id), plugins)) {
       const key = keyOf(unit.bot, unit.source, unit.triggerIndex);
       const id = existing.get(key);
       const current = id ? automations.get(id) : undefined;

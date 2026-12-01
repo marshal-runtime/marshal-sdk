@@ -149,7 +149,7 @@ async function settle(ms = 200) {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-const fxInfo = (root: string): BotSessionInfo => ({ bot: "fx", ownCapabilities: new Set(["fx.ping"]), readRoots: [path.join(root, "workspace"), path.join(root, "out", "fx")] });
+const fxInfo = (root: string, role: BotSessionInfo["role"] = "work"): BotSessionInfo => ({ bot: "fx", role, ownCapabilities: new Set(["fx.ping"]), readRoots: [path.join(root, "workspace"), path.join(root, "out", "fx")] });
 
 test("bots.json: unknown keys and relative paths fail", () => {
   const { config } = setup();
@@ -197,6 +197,39 @@ test("broker: a bot calls only its own capabilities and the bot tools, within th
   assert.ok(allowed("marshal.tool.remember", { fact: "x", appliesTo: "bot" }));
   // The bot's extension emits its own events as the host; a bot session emits nothing.
   for (const event of ["bot.fx.incident", "bot.other.x", "session.idle"]) assert.ok(!allowed("marshal.events.emit", { event }), event);
+});
+
+test("broker: each role has its own tools, and plugin rules add capabilities by role (v3 C9)", () => {
+  const rules = { "marshal.bots.memory.apply": { roles: ["consolidator"] as const }, "marshal.bots.slack.reply": { roles: ["chat"] as const, check: (input: Record<string, unknown>) => (input.channel !== undefined ? { reason: "no channel", code: "bot_destination" } : undefined) } };
+  const decide = (role: BotSessionInfo["role"], name: string, input: Record<string, unknown> = {}) => decideBotCall(fxInfo("/tmp/x", role), name, input, rules);
+  const allowed = (role: BotSessionInfo["role"], name: string, input: Record<string, unknown> = {}) => decide(role, name, input).decision === "allow";
+  // work: unchanged.
+  assert.ok(allowed("work", "marshal.tool.remember", { fact: "x" }));
+  assert.ok(allowed("work", "fx.ping"));
+  assert.ok(!allowed("work", "marshal.bots.memory.apply"));
+  assert.ok(!allowed("work", "marshal.bots.slack.reply", { text: "x" }));
+  // chat: reads and its reply only.
+  for (const name of ["marshal.tool.recall", "knowledge.schema", "marshal.bots.self", "fx.ping"]) assert.ok(allowed("chat", name), name);
+  for (const name of ["marshal.tool.remember", "marshal.tool.forget", "marshal.bots.state.get", "marshal.bots.state.put", "marshal.tool.recordDecision", "marshal.tool.askUser"]) {
+    assert.ok(!allowed("chat", name), name);
+    assert.equal((decide("chat", name) as { code?: string }).code, name === "marshal.tool.forget" ? "bot_not_allowed" : "bot_role", name);
+  }
+  assert.ok(allowed("chat", "marshal.bots.slack.reply", { text: "x" }));
+  assert.ok(!allowed("chat", "marshal.bots.slack.reply", { text: "x", channel: "C1" }), "a rule's check refuses");
+  // consolidator: its plugin's capabilities only; no recall (r4 m9), no own capabilities.
+  assert.ok(allowed("consolidator", "marshal.bots.memory.apply"));
+  for (const name of ["marshal.tool.recall", "marshal.tool.remember", "fx.ping", "knowledge.search", "marshal.bots.state.get"]) assert.ok(!allowed("consolidator", name), name);
+});
+
+test("state keys: a plugin's reserved prefixes are out of reach for read, write and listing", () => {
+  const reserved = ["host/", "slack"];
+  for (const use of ["read", "write", "prefix"] as const) {
+    assert.match(stateKeyProblem("host/slack/channel.json".replace(".json", ""), use, reserved) ?? "", /bot host/, use);
+    assert.match(stateKeyProblem("slack/channel", use, reserved) ?? "", /bot host/, use);
+    assert.match(stateKeyProblem(use === "prefix" ? "slack/" : "slack", use, reserved) ?? "", /bot host/, use);
+  }
+  assert.equal(stateKeyProblem("slackers/x", "read", reserved), undefined);
+  assert.equal(stateKeyProblem("", "prefix", reserved), undefined);
 });
 
 test("state keys: no empty, '.' or '..' segment, and ext/ is read-only for bot sessions", () => {

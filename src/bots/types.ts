@@ -13,6 +13,22 @@ export const BOT_LABEL = "bot";
 export const BOT_EXTENSION_LABEL = "botExtension";
 export const BOT_VERSION_LABEL = "botVersion";
 
+/**
+ * A bot session's role (v3 C7), carried as a label: `work` (the bot's own routines, the default when absent), `chat`
+ * (a Slack turn) or `consolidator` (the host kit's nightly memory run). The broker's allow-list is chosen by it.
+ */
+export const BOT_ROLE_LABEL = "botRole";
+export const BOT_ROLES = ["work", "chat", "consolidator"] as const;
+export type BotRole = (typeof BOT_ROLES)[number];
+
+/** The memory tiers of a bot's slice (v3 §2.1): child scopes with a pinned Brain category; no slice row is a decision. */
+export const BOT_MEMORY_TIERS = { episode: "context", pattern: "fact", page: "fact" } as const;
+export type BotMemoryTier = keyof typeof BOT_MEMORY_TIERS;
+
+/** Graph kinds a bot may declare it watches (v3 §1.2, the `watches` edge). */
+export const BOT_WATCH_KINDS = ["airflow_dag", "dbt_model", "table"] as const;
+export type BotWatchKind = (typeof BOT_WATCH_KINDS)[number];
+
 export const KPI_UNITS = ["ratio", "percent", "count", "minutes", "usd"] as const;
 export type KpiUnit = (typeof KPI_UNITS)[number];
 
@@ -29,11 +45,21 @@ export interface BotEntry {
   agents: string[];
   /** Package-relative routine files (`<id>.yaml`); the routine id is the filename without its extension. */
   routines: string[];
-  identity?: { displayName: string; handle?: string };
-  /** Default `{slice: true}`: the bot's memories live in `workspace:<ws>/bot=<id>`. */
-  memory?: { slice?: boolean };
+  identity?: {
+    displayName: string;
+    handle?: string;
+    /** The bot's own Slack app (v3 §3.1): only the public app id; tokens live in the host's config. `agent` answers Slack turns. */
+    slack?: { appId: string; agent: string };
+  };
+  /**
+   * Default `{slice: true, playbook: true}`: the bot's memories live in `workspace:<ws>/bot=<id>`; `playbook: false`
+   * turns off the nightly consolidation and the playbook page (v3 §2.5).
+   */
+  memory?: { slice?: boolean; playbook?: boolean };
   budget?: { monthlyUsd: number; alertAt?: number[] };
   kpis?: BotKpi[];
+  /** Graph nodes the bot watches (v3 §1.2), at most 64; ids as the graph names them (`airflow_dag:<id>`). */
+  watches?: { kind: BotWatchKind; id: string }[];
 }
 
 export interface BotKpi {
@@ -91,6 +117,9 @@ export interface LedgerBase {
   labels?: Record<string, string>;
 }
 
+/** `skipped`: a host job that ended before any model turn because nothing changed (the consolidation skip, v3 §2.4). */
+export type JobOutcome = RunOutcome | "skipped";
+
 export interface FireRow extends LedgerBase {
   kind: "fire";
   trigger: string;
@@ -101,7 +130,7 @@ export interface RunRow extends LedgerBase {
   kind: "run";
   trigger: string;
   state: "started" | "finished" | "failed";
-  outcome?: RunOutcome;
+  outcome?: JobOutcome;
   /** The backend result's subtype (`error_max_turns`, `error_max_budget_usd`, ...) when the turn ended in error. */
   subtype?: string;
   /** The backend's terminal reason (e.g. `api_error`) when it gave one: a login failure is keyed on this, not on text. */

@@ -69,8 +69,26 @@ export interface BrainMemory {
   /** The session that wrote it. */
   sessionId?: string;
   author?: string;
+  /**
+   * Who may read it, as the Brain stores it (`staff`, `user:<email>`, `brand:<id>`, `group:<name>`), when the route
+   * returns it. A bot's slice keeps only rows whose access is its owner's alone (v3 r4 N1).
+   */
+  access?: string[];
+  /** The record's version, when the route returns it: a promotion is bound to the version it was asked about. */
+  version?: number;
   /** The home of the store it was read from or written to (set by the host when the session's store has one). */
   home?: MemoryHome;
+}
+
+/** Who the words of a memory came from (the Brain's memory card, always recorded as claimed, never verified). */
+export const MEMORY_STATED_BY = ["person", "person-quoted", "agent", "source", "import"] as const;
+export type MemoryStatedBy = (typeof MEMORY_STATED_BY)[number];
+
+/** A page of a scope listing: the Brain's cursor counts stored rows, so a short page is not the end; `nextOffset` is. */
+export interface BrainMemoryPage {
+  memories: BrainMemory[];
+  /** Absent at the end of the listing. */
+  nextOffset?: number;
 }
 
 /**
@@ -93,17 +111,50 @@ export interface BrainMemoryRoute {
     /** An import of an existing memory: the same id written again replaces that node (idempotent), and createdAt keeps its date. */
     id?: string;
     createdAt?: string;
+    /** `me`: readable by the writer alone (a bot's slice rows, v3 §2.1); `team`: the scope's default. */
+    audience?: "team" | "me";
+    /** A stable key: a create whose keyed row exists answers that row unchanged (the Brain's id is hash(author, key)). */
+    key?: string;
+    /** The memory card (v3 §1.4 step A): sent only when the Brain extension's schema lists it. */
+    statedBy?: MemoryStatedBy;
+    statedSessionId?: string;
+    /** `bot:<workspace>/<id>` (v3 §1.4 step B): sent only when the extension and the Brain both offer it. */
+    actingAs?: string;
   }): Promise<BrainMemory>;
-  /** `links` replaces the memory's whole link set. `scopes`: the session's scopes, where the memory is looked for. */
-  update(input: { id: string; scopes: string[]; content?: string; category?: MemoryCategory; alwaysOn?: boolean; links?: BrainMemoryLink[] }): Promise<BrainMemory>;
+  /**
+   * `links` replaces the memory's whole link set. `scopes`: the session's scopes. The Brain's `scopes` is not a filter
+   * (every memory the caller may read is in reach), so a fence reads the record first (`get`) and checks its own scope.
+   */
+  update(input: {
+    id: string;
+    scopes: string[];
+    content?: string;
+    category?: MemoryCategory;
+    alwaysOn?: boolean;
+    links?: BrainMemoryLink[];
+    statedBy?: MemoryStatedBy;
+    statedSessionId?: string;
+    actingAs?: string;
+  }): Promise<BrainMemory>;
   /** Adds edges. */
-  link(input: { id: string; scopes: string[]; links: BrainMemoryLink[] }): Promise<BrainMemory>;
-  /** False when no memory of the session's scopes has that id. */
-  delete(input: { id: string; scopes: string[] }): Promise<boolean>;
+  link(input: { id: string; scopes: string[]; links: BrainMemoryLink[]; actingAs?: string }): Promise<BrainMemory>;
+  /** False when no memory of the session's scopes has that id. Never purges: a retired row can be restored. */
+  delete(input: { id: string; scopes: string[]; reason?: string; actingAs?: string }): Promise<boolean>;
+  /** One record by id, with its stored scope (and access when the Brain returns it); undefined when there is none. */
+  get?(input: { id: string }): Promise<BrainMemory | undefined>;
+  /** Restores a retired row. */
+  restore?(input: { id: string }): Promise<BrainMemory>;
+  /** One page of a listing with the Brain's cursor kept (`list` drops it). */
+  listPage?(input: { scope?: string; scopePrefix?: string; alwaysOn?: boolean; since?: string; category?: MemoryCategory; limit: number; offset?: number }): Promise<BrainMemoryPage>;
   /** The Brain's existing hybrid search restricted to memory nodes of these scopes (its ranking, unchanged). */
   search(input: { query: string; scopes: string[]; limit: number; category?: MemoryCategory }): Promise<BrainMemory[]>;
   /** Memories of one scope, newest first: the prompt block (`alwaysOn`) and a day's review (`since`). */
   list(input: { scope: string; alwaysOn?: boolean; since?: string; limit: number }): Promise<BrainMemory[]>;
+  /**
+   * Input fields the route's create accepts beyond the base set (`statedBy`, `actingAs`, ...), read from the Brain
+   * extension's schema; a route that sends only the base set leaves it out. Decides by structure what a write may carry.
+   */
+  createFields?(): Promise<ReadonlySet<string>>;
   /**
    * The Brain's `memory_start` answer for the signed-in person (their page, what they saved since it was compiled, the
    * workspace's rules); the Brain derives the person from the sign-in, so the input names only the workspace. Only a
@@ -123,6 +174,11 @@ export interface MemoryStore {
    * Default: the broadest scope (`scopes[0]`).
    */
   writeScope?: string;
+  /**
+   * Entries that open the session's memory block, before its relevant memories (v3 §2.5: a bot's playbook page). Only
+   * a store that has a page implements it; a failure renders nothing and never fails the turn.
+   */
+  opening?: () => Promise<{ id: string; text: string }[]>;
 }
 
 export interface MemoryOptions {

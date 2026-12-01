@@ -187,6 +187,41 @@ test("identity and memory: name length, handle grammar, slice only true", () => 
   assert.deepEqual(read.bots[0]!.memory, { slice: true });
 });
 
+test("v3 C7: identity.slack, memory.playbook and watches", () => {
+  const chatAgents = [agent("watcher", {}, { routine: "routines/watch.yaml" }), agent("investigator"), agent("chat")];
+  const withChat = (extra: Record<string, unknown>) => bot({ agents: ["watcher", "investigator", "chat"], ...extra });
+  const slack = (appId: string, agentId = "chat") => ({ displayName: "Databot", slack: { appId, agent: agentId } });
+  const read = readExtensionBots(
+    pkg({ agents: chatAgents, files: { "profiles/chat.prompt.md": "Chat." }, bots: [withChat({ identity: slack("A0CNE9ZPBNW"), memory: { playbook: false }, watches: [{ kind: "airflow_dag", id: "airflow_dag:dbt_hourly_tests" }] })] }),
+  );
+  const one = read.bots[0]!;
+  assert.deepEqual(one.identity?.slack, { appId: "A0CNE9ZPBNW", agent: "chat" });
+  assert.deepEqual(one.memory, { playbook: false });
+  assert.deepEqual(one.watches, [{ kind: "airflow_dag", id: "airflow_dag:dbt_hourly_tests" }]);
+  const files = { "profiles/chat.prompt.md": "Chat." };
+  refused({ agents: chatAgents, files, bots: [withChat({ identity: slack("B123") })] }, /identity\.slack\.appId/);
+  refused({ agents: chatAgents, files, bots: [withChat({ identity: { displayName: "D", slack: { appId: "A0CNE9ZPBNW", agent: "chat", token: "x" } } })] }, /unknown key "token"/);
+  refused({ agents: chatAgents, files, bots: [withChat({ identity: slack("A0CNE9ZPBNW", "nobody") })] }, /not one of this bot's agents/);
+  refused({ agents: chatAgents, files, bots: [withChat({ identity: slack("A0CNE9ZPBNW", "watcher") })] }, /started by one of the bot's routines/);
+  refused({ agents: chatAgents, files, bots: [withChat({ memory: { playbook: "no" } })] }, /memory\.playbook/);
+  refused({ agents: chatAgents, files, bots: [withChat({ watches: [{ kind: "dashboard", id: "x:y" }] })] }, /watches kind/);
+  refused({ agents: chatAgents, files, bots: [withChat({ watches: [{ kind: "table", id: "no prefix" }] })] }, /watches id/);
+  refused({ agents: chatAgents, files, bots: [withChat({ watches: [{ kind: "table", id: "table:a" }, { kind: "table", id: "table:a" }] })] }, /repeats/);
+  refused({ agents: chatAgents, files, bots: [withChat({ watches: Array.from({ length: 65 }, (_, index) => ({ kind: "table", id: `table:t${index}` })) })] }, /more than 64/);
+  // One app per bot.
+  refused(
+    {
+      agents: [...chatAgents, agent("chat2")],
+      files: { ...files, "profiles/chat2.prompt.md": "Chat." },
+      bots: [
+        bot({ agents: ["watcher", "chat"], routines: ["routines/watch.yaml"], identity: slack("A0CNE9ZPBNW") }),
+        bot({ id: "other", agents: ["investigator", "chat2"], routines: ["routines/investigate.yaml"], identity: slack("A0CNE9ZPBNW", "chat2") }),
+      ],
+    },
+    /already the app of bot "databot"/,
+  );
+});
+
 test("no other agent's default routine may start a bot agent", () => {
   refused(
     {

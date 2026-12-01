@@ -3,7 +3,7 @@ import path from "node:path";
 
 import { AgentEntryError, ENTRY_ID, checkPackagePath, list, readExtensionAgents, readPackageFile, type AgentEntry } from "../../agent-entries.js";
 import { ROUTINE_ID_PATTERN, parseRoutineFile } from "../../routine-file.js";
-import { BotEntryError, KPI_UNITS, type BotEntry, type BotKpi, type ExtensionBots } from "../types.js";
+import { BOT_WATCH_KINDS, BotEntryError, KPI_UNITS, type BotEntry, type BotKpi, type BotWatchKind, type ExtensionBots } from "../types.js";
 import { kpiWindowMs } from "./kpi.js";
 
 const MAX_BOTS = 8;
@@ -12,15 +12,20 @@ const MAX_ROUTINES = 32;
 const MAX_KPIS = 8;
 const MAX_BUDGET_USD = 100_000;
 const MAX_ALERT = 10;
-const BOT_KEYS = ["id", "title", "description", "owner", "agents", "routines", "identity", "memory", "budget", "kpis"];
+const BOT_KEYS = ["id", "title", "description", "owner", "agents", "routines", "identity", "memory", "budget", "kpis", "watches"];
+const MAX_WATCHES = 64;
+const WATCH_KEYS = ["kind", "id"];
+const WATCH_ID = /^[a-z_]+:[^\s]{1,250}$/;
+const SLACK_KEYS = ["appId", "agent"];
+const SLACK_APP_ID = /^A[0-9A-Z]{8,12}$/;
 const KPI_KEYS = ["id", "title", "unit", "better", "target", "role", "primary", "measure", "schedule", "window"];
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const CRON_FIELD = /^[\d*/,\-A-Za-z]+$/;
 const ROUTINE_FILE = /^(.+)\.ya?ml$/;
-const IDENTITY_KEYS = ["displayName", "handle"];
+const IDENTITY_KEYS = ["displayName", "handle", "slack"];
 const BUDGET_KEYS = ["monthlyUsd", "alertAt"];
 const MEASURE_KEYS = ["capability", "input"];
-const MEMORY_KEYS = ["slice"];
+const MEMORY_KEYS = ["slice", "playbook"];
 
 const fail = (message: string): never => {
   throw new BotEntryError(message);
@@ -66,8 +71,9 @@ function read(packageRoot: string): ExtensionBots {
   const ids = new Set<string>();
   const agentOwner = new Map<string, string>();
   const routineIds = new Map<string, string>();
+  const slackApps = new Map<string, string>();
   const bots = (raw as unknown[]).map((value) => {
-    const bot = parseBot(value, { identity, root, capabilities, agents, agentOwner, routineIds });
+    const bot = parseBot(value, { identity, root, capabilities, agents, agentOwner, routineIds, slackApps });
     if (ids.has(bot.id)) fail(`${identity}: bot "${bot.id}" repeats.`);
     ids.add(bot.id);
     return bot;
@@ -94,6 +100,8 @@ interface Context {
   agents: ReadonlyMap<string, AgentEntry>;
   agentOwner: Map<string, string>;
   routineIds: Map<string, string>;
+  /** Slack app id to the bot that declares it: one bot per app (v3 C7). */
+  slackApps: Map<string, string>;
 }
 
 function parseBot(value: unknown, context: Context): BotEntry {
@@ -124,6 +132,7 @@ function parseBot(value: unknown, context: Context): BotEntry {
   // Routine files: package-relative, parsed with the routine schema, bound to this package and this bot's agents.
   const routinePaths = list(value.routines, /^.{1,200}$/, `${where}: routines`) ?? fail(`${where}: routines is required.`);
   if (routinePaths.length > MAX_ROUTINES) fail(`${where}: routines has more than ${MAX_ROUTINES} entries.`);
+  const routineAgents = new Set<string>();
   for (const relative of routinePaths) {
     checkPackagePath(root, relative, `${where}: routine`);
     const file = ROUTINE_FILE.exec(relative.split("/").at(-1)!);
@@ -138,6 +147,7 @@ function parseBot(value: unknown, context: Context): BotEntry {
     if (!("extension" in body)) return fail(`${where}: routine "${relative}" must have an extension body.`);
     if (body.extension.id !== identity) fail(`${where}: routine "${relative}" starts extension ${body.extension.id}; a bot's routines start its own package, ${identity}.`);
     if (!agentIds.includes(body.extension.agent)) fail(`${where}: routine "${relative}" starts agent "${body.extension.agent}", which is not one of this bot's agents.`);
+    routineAgents.add(body.extension.agent);
     if (parsed.routine.outputs.channels.length || parsed.routine.outputs.people.length) fail(`${where}: routine "${relative}" lists outputs.channels or outputs.people; no host route exists for them.`);
   }
   for (const agentId of agentIds) {
@@ -146,15 +156,31 @@ function parseBot(value: unknown, context: Context): BotEntry {
   }
 
   const bot: BotEntry = { id, title, description, owner, agents: agentIds, routines: routinePaths };
-  if (value.identity !== undefined) bot.identity = parseIdentity(value.identity, where);
+  if (value.identity !== undefined) {
+    bot.identity = parseIdentity(value.identity, where);
+    const slack = bot.identity.slack;
+    if (slack) {
+      if (!agentIds.includes(slack.agent)) fail(`${where}: identity.slack.agent "${slack.agent}" is not one of this bot's agents.`);
+      // A Slack turn runs as `chat`; an agent a routine starts runs as `work`, with the tools of that role.
+      if (routineAgents.has(slack.agent)) fail(`${where}: identity.slack.agent "${slack.agent}" is started by one of the bot's routines; Slack needs an agent of its own.`);
+      const holder = context.slackApps.get(slack.appId);
+      if (holder !== undefined) fail(`${where}: Slack app ${slack.appId} is already the app of bot "${holder}"; each bot has its own app.`);
+      context.slackApps.set(slack.appId, id);
+    }
+  }
   if (value.memory !== undefined) {
     if (!isObject(value.memory)) return fail(`${where}: memory must be an object.`);
     known(value.memory, MEMORY_KEYS, `${where}: memory`);
     if (value.memory.slice !== undefined && value.memory.slice !== true) fail(`${where}: memory.slice can only be true in this version; a bot's memories always live in its slice.`);
-    bot.memory = value.memory.slice === undefined ? {} : { slice: value.memory.slice as boolean };
+    if (value.memory.playbook !== undefined && typeof value.memory.playbook !== "boolean") fail(`${where}: memory.playbook must be true or false.`);
+    bot.memory = {
+      ...(value.memory.slice !== undefined ? { slice: value.memory.slice as boolean } : {}),
+      ...(value.memory.playbook !== undefined ? { playbook: value.memory.playbook as boolean } : {}),
+    };
   }
   if (value.budget !== undefined) bot.budget = parseBudget(value.budget, where);
   if (value.kpis !== undefined) bot.kpis = parseKpis(value.kpis, where, context.capabilities);
+  if (value.watches !== undefined) bot.watches = parseWatches(value.watches, where);
   return bot;
 }
 
@@ -163,7 +189,30 @@ function parseIdentity(value: unknown, where: string): NonNullable<BotEntry["ide
   known(value, IDENTITY_KEYS, `${where}: identity`);
   const displayName = text(value.displayName, `${where}: identity.displayName`, 64);
   if (value.handle !== undefined && (typeof value.handle !== "string" || !ENTRY_ID.test(value.handle))) fail(`${where}: identity.handle must be lower-case letters, digits, ".", "_" or "-".`);
-  return { displayName, ...(value.handle !== undefined ? { handle: value.handle as string } : {}) };
+  const identity: NonNullable<BotEntry["identity"]> = { displayName, ...(value.handle !== undefined ? { handle: value.handle as string } : {}) };
+  if (value.slack !== undefined) {
+    if (!isObject(value.slack)) return fail(`${where}: identity.slack must be an object.`);
+    known(value.slack, SLACK_KEYS, `${where}: identity.slack`);
+    if (typeof value.slack.appId !== "string" || !SLACK_APP_ID.test(value.slack.appId)) fail(`${where}: identity.slack.appId must be a Slack app id (A followed by 8 to 12 upper-case letters or digits).`);
+    if (typeof value.slack.agent !== "string" || !ENTRY_ID.test(value.slack.agent)) fail(`${where}: identity.slack.agent must be an agent id.`);
+    identity.slack = { appId: value.slack.appId as string, agent: value.slack.agent as string };
+  }
+  return identity;
+}
+
+function parseWatches(value: unknown, where: string): NonNullable<BotEntry["watches"]> {
+  if (!Array.isArray(value)) return fail(`${where}: watches must be a list.`);
+  if (value.length > MAX_WATCHES) fail(`${where}: watches has more than ${MAX_WATCHES} entries.`);
+  const seen = new Set<string>();
+  return value.map((item) => {
+    if (!isObject(item)) return fail(`${where}: every watches entry must be an object.`);
+    known(item, WATCH_KEYS, `${where}: watches`);
+    if (!(BOT_WATCH_KINDS as readonly unknown[]).includes(item.kind)) fail(`${where}: watches kind must be one of ${BOT_WATCH_KINDS.join(", ")}.`);
+    if (typeof item.id !== "string" || !WATCH_ID.test(item.id)) fail(`${where}: watches id "${String(item.id)}" must look like <kind>:<id> with no spaces (up to 250 characters after the colon).`);
+    if (seen.has(item.id as string)) fail(`${where}: watches id "${String(item.id)}" repeats.`);
+    seen.add(item.id as string);
+    return { kind: item.kind as BotWatchKind, id: item.id as string };
+  });
 }
 
 function parseBudget(value: unknown, where: string): NonNullable<BotEntry["budget"]> {
