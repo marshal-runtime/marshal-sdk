@@ -26,6 +26,9 @@ export const KIT_EVENT = "bot.kit.consolidate";
 /** The consolidator's own time limit (its agent profile, minutes) and what the job waits beyond it. */
 const CONSOLIDATOR_TIMEOUT_MS = (12 + 3) * 60_000;
 
+/** The one prompt line the kit adds to a work session of a bot whose playbook is on (v3 §2.5, "The prompt layer"). */
+export const PLAYBOOK_LINE = "Your playbook opens your memory block. To correct a rule, save an episode that cites its id.";
+
 /** The kit package's folder: `extensions/bot-kit` beside the SDK's own package.json (from `src/` or `dist/src/`). */
 export function botKitRoot(): string {
   let dir = path.dirname(fileURLToPath(import.meta.url));
@@ -50,6 +53,24 @@ const LIST_OUTPUT = json({
     previousPage: {},
   },
 });
+const PAGE_OUTPUT = json({
+  additionalProperties: false,
+  required: ["success"],
+  properties: {
+    success: { type: "boolean" },
+    error: { type: "string" },
+    playbook: { type: "boolean" },
+    state: { type: "string", enum: ["none", "ok", "bad"] },
+    problem: { type: "string" },
+    id: { type: "string" },
+    compiledAt: { type: "string" },
+    ageDays: { type: "number" },
+    rules: { type: "array", items: { type: "object" } },
+  },
+});
+const RESTORE_OUTPUT = json({ additionalProperties: false, required: ["success"], properties: { success: { type: "boolean" }, error: { type: "string" }, id: { type: "string" }, version: { type: "number" } } });
+const PLAYBOOK_OUTPUT = json({ additionalProperties: false, required: ["success"], properties: { success: { type: "boolean" }, error: { type: "string" }, bot: { type: "string" }, playbook: { type: "boolean" } } });
+const BOT_NAME = { type: "string", minLength: 1, maxLength: 64 };
 const APPLY_OUTPUT = json({
   additionalProperties: false,
   required: ["success"],
@@ -219,6 +240,56 @@ export function botKitPlugin(options: { schedule?: string; root?: string } = {})
   };
 
   const operations: Record<string, BotOperation> = {
+    "marshal.bots.memory.page": {
+      title: "Show a bot's playbook page",
+      description: "The bot's current bot-playbook/v1 page (rules with their ids and cites, when it was compiled, its age), or why there is none the sessions can use. Host and owner only.",
+      caller: "owner",
+      risk: "low",
+      input: json({ additionalProperties: false, required: ["bot"], properties: { bot: BOT_NAME } }),
+      output: PAGE_OUTPUT,
+      run: async (call, context) => {
+        const loaded = context.bots.get(call.bot!)!;
+        const playbook = enabledFor(loaded);
+        const page = await storeFor(context)(call.bot!).page();
+        if (page.state === "none") return { playbook, state: "none" };
+        if (page.state === "bad") return { playbook, state: "bad", problem: page.problem };
+        const age = context.now().getTime() - Date.parse(page.page.compiledAt);
+        return { playbook, state: "ok", id: page.row.id, compiledAt: page.page.compiledAt, ...(Number.isFinite(age) ? { ageDays: Math.max(0, Math.round((age / 86_400_000) * 10) / 10) } : {}), rules: page.page.rules };
+      },
+    },
+    "marshal.bots.memory.restore": {
+      title: "Restore a retired memory of a bot",
+      description: "Brings a retired row of the bot's own slice (an episode, a pattern or the page) back, through the slice route's fence: a row outside the slice, or not the owner's alone, is refused. Writes a ledger row naming who asked. Host and owner only.",
+      caller: "owner",
+      risk: "medium",
+      writesMemory: true,
+      input: json({ additionalProperties: false, required: ["bot", "id"], properties: { bot: BOT_NAME, id: ID } }),
+      output: RESTORE_OUTPUT,
+      run: async (call, context) => {
+        const bot = call.bot!;
+        const id = String(call.input.id ?? "");
+        const store = storeFor(context)(bot);
+        if (!store.route.restore) throw new Error("This Brain does not offer restore.");
+        const restored = await store.route.restore({ id });
+        // The id and version only, never the row's text.
+        await recordConsolidation(context, { bot, phase: "restore", by: call.by === "host" ? context.bots.get(bot)!.entry.owner : call.by, reason: `restored ${restored.id}${restored.version === undefined ? "" : ` (version ${restored.version})`}` });
+        return { id: restored.id, ...(restored.version === undefined ? {} : { version: restored.version }) };
+      },
+    },
+    "marshal.bots.memory.playbook": {
+      title: "Turn a bot's playbook on or off",
+      description: "Live switch for `memory.<bot>.playbook`: off removes the bot's consolidation automations and stops its sessions from seeing the page; on restores them. It lasts until the host restarts: the CLI also writes bots.json. Host and owner only.",
+      caller: "owner",
+      risk: "medium",
+      input: json({ additionalProperties: false, required: ["bot", "enabled"], properties: { bot: BOT_NAME, enabled: { type: "boolean" } } }),
+      output: PLAYBOOK_OUTPUT,
+      run: async (call, context) => {
+        if (typeof call.input.enabled !== "boolean") throw new Error("enabled must be true or false.");
+        if (!context.setPlaybook) throw new Error("This host cannot change the playbook switch while running.");
+        await context.setPlaybook(call.bot!, call.input.enabled);
+        return { bot: call.bot!, playbook: call.input.enabled };
+      },
+    },
     "marshal.bots.memory.list": {
       title: "List the bot's memory for consolidation",
       description: "The consolidator's only read: the bot's live patterns, then its episodes oldest first (at most 150, each cut and wrapped as untrusted), the previous playbook page and what was left for another night.",
@@ -262,6 +333,7 @@ export function botKitPlugin(options: { schedule?: string; root?: string } = {})
     },
     operations,
     reservedStatePrefixes: ["kit/"],
+    promptLines: (bot, role) => (role === "work" && bot.entry.memory?.slice !== false && enabledFor(bot) ? [PLAYBOOK_LINE] : []),
     onSessionEvent(type: "session.idle" | "session.failed", _payload: Record<string, unknown>, session: SessionRecord) {
       waiters.get(session.id)?.(type === "session.failed" ? "failed" : "idle");
     },

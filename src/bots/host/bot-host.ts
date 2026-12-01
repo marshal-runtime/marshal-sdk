@@ -29,7 +29,7 @@ import { createBotsProvider, type BotsApi } from "./capabilities.js";
 import { claudeLaunchOptions } from "./claude-launch.js";
 import { BASE_BOT_TOOLS, botBroker, botCanUseTool, prepareBotEnvironment, type BotSessionInfo } from "./guards.js";
 import { acquireHostLock } from "./host-lock.js";
-import { botPromptLayer } from "./prompt-layer.js";
+import { BOT_LAYER_MAX_CHARS, botPromptLayer } from "./prompt-layer.js";
 import { hostCommandPorts } from "./slack/ports.js";
 import { slackFrontPlugin, type SlackFrontOptions, type SlackFrontPlugin } from "./slack/front.js";
 import { botKitPlugin } from "../kit/plugin.js";
@@ -109,7 +109,10 @@ function loadBots(config: BotsConfig, log: (line: string) => void): Map<string, 
     const agents = readExtensionAgents(packageRoot);
     for (const declaredEntry of declared.bots) {
       const owner = config.overrides?.owner?.[declaredEntry.id];
-      const entry = owner ? { ...declaredEntry, owner } : declaredEntry;
+      const owned = owner ? { ...declaredEntry, owner } : declaredEntry;
+      // bots.json overrides the manifest's `memory.playbook` (v3 §2.5 owner controls).
+      const playbook = config.memory?.[owned.id]?.playbook;
+      const entry = playbook === undefined ? owned : { ...owned, memory: { ...owned.memory, playbook } };
       if (bots.has(entry.id)) throw new Error(`Bot id "${entry.id}" is declared by ${bots.get(entry.id)!.identity} and ${declared.identity}; bot ids are unique per host.`);
       const timeouts = new Map(agents.agents.filter((agent) => entry.agents.includes(agent.id)).map((agent) => [agent.id, agent.profile.limits?.timeoutMinutes]));
       bots.set(entry.id, {
@@ -163,6 +166,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
   for (const [key, value] of Object.entries(config.overrides ?? {})) log(`WARNING test override ${key} applied: ${JSON.stringify(value)}`);
 
   const bots = loadBots(config, log);
+  for (const name of Object.keys(config.memory ?? {})) if (!bots.has(name)) throw new Error(`bots.json: memory.${name}: no bot "${name}" on this host.`);
   // N6: a bot session's native Read reaches the workspace and its own output folder; nothing the host keeps secret may sit there.
   const pathProblems = configPathProblems(config, [config.workspace.root, ...[...bots.values()].map((bot) => bot.outDir)]);
   if (pathProblems.length) throw new Error(`bots.json: ${pathProblems.join(" ")}`);
@@ -500,6 +504,31 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     return found?.matches?.find((match) => match.capability?.name === name)?.capability;
   };
 
+  /** A plugin prompt line that did not fit the layer, told once per bot, role and line. */
+  const droppedTold = new Set<string>();
+  const layerOf = (bot: HostedBot, role: BotRole, monthToDateUsd: number, budgetUsd: number | undefined) =>
+    botPromptLayer({
+      displayName: bot.entry.identity?.displayName ?? bot.entry.title,
+      owner: bot.entry.owner,
+      monthToDateUsd,
+      ...(budgetUsd ? { budgetUsd } : {}),
+      role,
+      lines: active().flatMap((plugin) => plugin.promptLines?.(bot, role) ?? []),
+      onDropped: (line) => {
+        const key = `${bot.entry.id}\u0000${role}\u0000${line}`;
+        if (droppedTold.has(key)) return;
+        droppedTold.add(key);
+        log(`bot ${bot.entry.id}: a prompt line for its ${role} sessions did not fit the ${BOT_LAYER_MAX_CHARS}-character bot layer and is left out (${line.slice(0, 60)}...)`);
+      },
+    });
+  /** The owner's playbook switch, live: the bot's entry changes and reconcile adds or removes its consolidation units. */
+  const setPlaybook = async (name: string, enabled: boolean) => {
+    const bot = requireBot(name);
+    bots.set(name, { ...bot, entry: { ...bot.entry, memory: { ...bot.entry.memory, playbook: enabled } } });
+    const result = await reconcileRef?.();
+    log(`bot ${name} playbook ${enabled ? "on" : "off"} (${(result?.created.length ?? 0) + (result?.updated.length ?? 0) + (result?.deleted.length ?? 0)} automations changed)`);
+  };
+
   let memoryStores: ReturnType<typeof botMemoryStores> | undefined;
   const hostOptions: MarshalHostOptions = {
     workspacePath: config.workspace.root,
@@ -541,6 +570,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
               botOf: botNameOf,
               ownerOf: (name) => bots.get(name)!.entry.owner,
               describe: describeCapability,
+              playbookOf: (name) => bots.get(name)?.entry.memory?.playbook !== false,
               onOpeningProblem: (name, reason) => {
                 log(`bot ${name}: playbook page not used (${reason})`);
                 void gap(name, `${bots.get(name)?.entry.title ?? name}'s playbook page is not shown to its sessions: ${reason}. The owner should check the page row in the bot's slice.`);
@@ -581,15 +611,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
         if (!name) return undefined;
         const bot = bots.get(name)!;
         const budgetUsd = budgetOf(bot);
-        const role = roleOf(session)!;
-        return botPromptLayer({
-          displayName: bot.entry.identity?.displayName ?? bot.entry.title,
-          owner: bot.entry.owner,
-          monthToDateUsd: spend.get(name)?.spentUsd ?? 0,
-          ...(budgetUsd ? { budgetUsd } : {}),
-          role,
-          lines: active().flatMap((plugin) => plugin.promptLines?.(bot, role) ?? []),
-        });
+        return layerOf(bot, roleOf(session)!, spend.get(name)?.spentUsd ?? 0, budgetUsd);
       },
     } as MarshalHostOptions["prompt"],
     launchOptionsFor: claudeLaunchOptions({
@@ -699,6 +721,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       botOfSession: (id) => botNameOf(sessionOf(id)),
       roleOfSession: (id) => roleOf(sessionOf(id)),
       isPaused: (name) => paused.get(name) === true,
+      setPlaybook,
       memoryWritesBlocked: (name) => ownerMismatch.has(name),
     };
     reconcileRef = reconcile;
@@ -715,6 +738,8 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       }
     }
     if (offline.size) await reconcile();
+    // Start-time check of the prompt layer, so a plugin line that no longer fits is logged once per bot, not found by a missing rule.
+    for (const bot of bots.values()) for (const role of ["work", "chat"] as const) layerOf(bot, role, spend.get(bot.entry.id)?.spentUsd ?? 0, budgetOf(bot));
     // Without a Brain (no kit, no `knowledge.schema`) a bot makes no memory writes anyway, so there is no caller to compare.
     if (options.kit !== false || created.extensions.some((extension) => extension.capabilities.includes("knowledge.schema"))) await checkOwners(created);
     else ownerMismatch.clear();

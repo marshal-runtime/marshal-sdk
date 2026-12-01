@@ -77,6 +77,8 @@ export interface BotHostContext {
   botOfSession(id: string | undefined): string | undefined;
   roleOfSession(id: string | undefined): BotRole | undefined;
   isPaused(bot: string): boolean;
+  /** The owner's playbook switch, live (`bots memory <bot> playbook on|off`): sets the bot's `memory.playbook` and reconciles, so its consolidation units are added or removed and its sessions stop or start seeing the page. */
+  setPlaybook?(bot: string, enabled: boolean): Promise<void>;
   /** True while the Brain's signed-in person is not the bot's owner (r4 N9.2); a plugin job skips its memory writes then. The host wires it (the bot host's owner-mismatch set). */
   memoryWritesBlocked?(bot: string): boolean;
 }

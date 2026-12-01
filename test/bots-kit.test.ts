@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import type { JobRequest } from "../src/automations.js";
-import { botMemoryStore } from "../src/bots/core/memory-slice.js";
+import { botMemoryStore, botMemoryStores, type BotMemoryStore } from "../src/bots/core/memory-slice.js";
 import { BASE_BOT_TOOLS, decideBotCall } from "../src/bots/core/roles.js";
 import { PLAYBOOK_CONTRACT, serializePlaybook, sourceHashOf, type PlaybookPage } from "../src/bots/core/playbook/index.js";
 import type { DecisionEntry } from "../src/decisions.js";
-import { botKitPlugin, checkPlan, KEEP_OPTION, PlanSchema, PROMOTE_OPTION, runIdsIn, unionLinks, type ListedRow, type Plan } from "../src/bots/kit/index.js";
+import { botKitPlugin, checkPlan, KEEP_OPTION, PLAYBOOK_LINE, PlanSchema, PROMOTE_OPTION, runIdsIn, unionLinks, type ListedRow, type Plan } from "../src/bots/kit/index.js";
 import { resetDroppedGaps } from "../src/bots/kit/consolidate.js";
 import { pluginToolRules, type BotHostContext } from "../src/bots/host/plugins.js";
 import { declaredUnits, type LoadedBot } from "../src/bots/host/reconcile.js";
@@ -93,6 +93,13 @@ function brain(options: BrainOptions = {}) {
         const limit = Number(input.limit ?? 200);
         const memories = live.slice(offset, offset + limit);
         return { memories, ...(offset + limit < live.length ? { nextOffset: offset + limit } : {}) };
+      }
+      case "memory.restore": {
+        const record = records.get(String(input.id));
+        if (!record) throw hostError("cloud_brain_not_found");
+        delete record.retiredAt;
+        record.version = (record.version ?? 1) + 1;
+        return { memory: record };
       }
       case "memory.search":
         return { memories: [] };
@@ -330,9 +337,12 @@ test("a second night with rows left over raises one desk gap, and a night with n
   assert.equal((r.state.get("databot\u0000kit/consolidate") as { deferred: number }).deferred, 3);
 });
 
-test("the consolidator's only operations are list and apply, and apply is flagged as a memory write", () => {
+test("the kit's operations are the consolidator's list and apply and the owner's page, restore and playbook; apply and restore are flagged as memory writes", () => {
   const r = rig();
-  assert.deepEqual(Object.keys(r.plugin.operations!).sort(), ["marshal.bots.memory.apply", "marshal.bots.memory.list"]);
+  assert.deepEqual(Object.keys(r.plugin.operations!).sort(), ["marshal.bots.memory.apply", "marshal.bots.memory.list", "marshal.bots.memory.page", "marshal.bots.memory.playbook", "marshal.bots.memory.restore"]);
+  for (const name of ["page", "restore", "playbook"]) assert.equal(r.plugin.operations![`marshal.bots.memory.${name}`]!.caller, "owner");
+  assert.equal(r.plugin.operations!["marshal.bots.memory.restore"]!.writesMemory, true);
+  assert.equal(r.plugin.operations!["marshal.bots.memory.page"]!.writesMemory, undefined);
   assert.equal(r.plugin.operations!["marshal.bots.memory.apply"]!.writesMemory, true);
   assert.equal(r.plugin.operations!["marshal.bots.memory.list"]!.writesMemory, undefined);
   assert.deepEqual(r.plugin.reservedStatePrefixes, ["kit/"]);
@@ -727,6 +737,102 @@ test("Keep in the bot writes nothing; an unanswered question closes as Keep afte
 // The broker, the units and the kit package.
 
 const loaded = (extra: Record<string, unknown> = {}): LoadedBot => ({ entry: { id: "databot", title: "Databot", description: "", owner: OWNER, agents: [], routines: [], identity: { displayName: "Databot" }, ...extra }, identity: "@zyg/databot", version: "1.0.0", packageRoot: "/x" }) as unknown as LoadedBot;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Owner controls (M4): page, restore, playbook; the playbook prompt line.
+
+const owner = (r: ReturnType<typeof rig>, name: string, input: Record<string, unknown>) => r.plugin.operations![`marshal.bots.memory.${name}`]!.run({ bot: "databot", by: "host", input }, r.context) as Promise<any>;
+
+test("page shows a valid page with its rules, compile time and age, and says why when there is none or it cannot be used", async () => {
+  const none = rig();
+  assert.deepEqual(await owner(none, "page", {}), { playbook: true, state: "none" });
+
+  const ok = rig();
+  const row = ok.seed(PAGE, serializePlaybook(page({ compiledAt: new Date(T0 - 2.5 * DAY).toISOString(), rules: [{ id: "r1", text: "Check the loader first", cites: ["p1", "p2"], recurred: 2 }] })));
+  const shown = await owner(ok, "page", {});
+  assert.equal(shown.state, "ok");
+  assert.equal(shown.id, row.id);
+  assert.equal(shown.ageDays, 2.5);
+  assert.equal(shown.compiledAt, new Date(T0 - 2.5 * DAY).toISOString());
+  assert.deepEqual(shown.rules, [{ id: "r1", text: "Check the loader first", cites: ["p1", "p2"], recurred: 2 }]);
+
+  const two = rig();
+  two.seed(PAGE, serializePlaybook(page()));
+  two.seed(PAGE, serializePlaybook(page()), { access: ["staff"] });
+  assert.match((await owner(two, "page", {})).problem, /2 rows/);
+
+  const open = rig();
+  open.seed(PAGE, serializePlaybook(page()), { access: ["staff"] });
+  assert.match((await owner(open, "page", {})).problem, /readable by more than its owner/);
+
+  const junk = rig();
+  junk.seed(PAGE, "not a page at all");
+  const bad = await owner(junk, "page", {});
+  assert.equal(bad.state, "bad");
+  assert.match(bad.problem, /not a bot-playbook\/v1 page/);
+
+  const off = rig({ playbook: false });
+  assert.equal((await owner(off, "page", {})).playbook, false);
+});
+
+test("restore brings back a retired row of the bot's own slice, returns its id and version, and writes a ledger row by the owner without the row's text", async () => {
+  const r = rig();
+  const row = r.seed(EPISODE, "a secret-free episode", { retiredAt: "2026-12-01T00:00:00.000Z" });
+  const restored = await owner(r, "restore", { id: row.id });
+  assert.deepEqual(restored, { id: row.id, version: 2 });
+  assert.equal(r.records.get(row.id)!.retiredAt, undefined);
+  const ledger = r.ledgerRows.filter((each) => each.kind === "consolidation") as { phase: string; by?: string; reason?: string; bot: string }[];
+  assert.equal(ledger.length, 1);
+  assert.equal(ledger[0]!.phase, "restore");
+  assert.equal(ledger[0]!.by, OWNER, "a call from the CLI (by: host) is recorded as the bot's owner");
+  assert.equal(ledger[0]!.reason, `restored ${row.id} (version 2)`);
+  assert.ok(!JSON.stringify(r.ledgerRows).includes("secret-free"));
+});
+
+test("restore is refused outside the bot's slice, for another bot's row and for a row the owner does not alone read, and writes nothing", async () => {
+  const r = rig();
+  const team = r.seed("workspace:zyg", "a team fact", { access: ["staff"], retiredAt: "2026-12-01T00:00:00.000Z" });
+  const other = r.seed("workspace:zyg/bot=otherbot/tier=episode", "another bot's episode", { retiredAt: "2026-12-01T00:00:00.000Z" });
+  const open = r.seed(EPISODE, "readable by staff", { access: ["staff"], retiredAt: "2026-12-01T00:00:00.000Z" });
+  for (const id of [team.id, other.id, open.id]) await assert.rejects(() => owner(r, "restore", { id }), /changes only its own slice/);
+  assert.equal(r.calls.filter((each) => each.capability === "memory.restore").length, 0);
+  assert.equal(r.ledgerRows.filter((each) => each.kind === "consolidation").length, 0);
+  await assert.rejects(() => owner(r, "restore", { id: "nothing" }), /No memory nothing/);
+});
+
+test("playbook off and on go to the host's switch; a host without one, or a value that is not a boolean, is an error", async () => {
+  const r = rig();
+  const set: [string, boolean][] = [];
+  (r.context as { setPlaybook?: (bot: string, enabled: boolean) => Promise<void> }).setPlaybook = async (bot, enabled) => void set.push([bot, enabled]);
+  assert.deepEqual(await owner(r, "playbook", { enabled: false }), { bot: "databot", playbook: false });
+  assert.deepEqual(await owner(r, "playbook", { enabled: true }), { bot: "databot", playbook: true });
+  assert.deepEqual(set, [["databot", false], ["databot", true]]);
+  await assert.rejects(() => owner(r, "playbook", { enabled: "off" }), /true or false/);
+  delete (r.context as { setPlaybook?: unknown }).setPlaybook;
+  await assert.rejects(() => owner(r, "playbook", { enabled: false }), /cannot change the playbook switch/);
+});
+
+test("the playbook line goes to a work session of a bot whose playbook is on, and to no other role, nor with the playbook off", () => {
+  const plugin = botKitPlugin({ root: "/kit" });
+  assert.deepEqual(plugin.promptLines!(loaded(), "work"), [PLAYBOOK_LINE]);
+  assert.match(PLAYBOOK_LINE, /Your playbook opens your memory block\. To correct a rule, save an episode that cites its id\./);
+  for (const role of ["chat", "consolidator"] as const) assert.deepEqual(plugin.promptLines!(loaded(), role), []);
+  assert.deepEqual(plugin.promptLines!(loaded({ memory: { playbook: false } }), "work"), []);
+  assert.deepEqual(plugin.promptLines!(loaded({ memory: { slice: false } }), "work"), []);
+});
+
+test("opening shows no page while the owner's playbook switch is off, and shows it again when it is on", async () => {
+  const b = brain();
+  b.seed(PAGE, serializePlaybook(page({ rules: [{ id: "r1", text: "Check the loader first", cites: ["p"], recurred: 2 }] })));
+  let on = true;
+  const stores = botMemoryStores(b.call, { workspace: "zyg", ownerOf: () => OWNER, botOf: () => "databot", playbookOf: () => on });
+  const [store] = stores(undefined) as BotMemoryStore[];
+  assert.equal((await store!.opening!()).length, 1);
+  on = false;
+  assert.deepEqual(await store!.opening!(), []);
+  on = true;
+  assert.equal((await store!.opening!()).length, 1);
+});
 
 test("the consolidator may call memory.list and memory.apply and nothing else; no other role may call them", () => {
   const plugin = botKitPlugin({ root: "/kit" });

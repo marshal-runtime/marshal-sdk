@@ -94,6 +94,8 @@ interface SliceContext {
   now: () => number;
   /** Told once per store (a host start) when the playbook page cannot be trusted. */
   onOpeningProblem?: (reason: string) => void;
+  /** The owner's playbook switch, asked on every `opening`: off shows no page (default on). */
+  playbookOn?: () => boolean;
 }
 
 const KNOWN_ROLE = new Set<string>(BOT_ROLES);
@@ -270,7 +272,7 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
   };
   let problemTold = false;
   const opening = async (): Promise<{ id: string; text: string }[]> => {
-    if (context.role === "consolidator") return [];
+    if (context.role === "consolidator" || context.playbookOn?.() === false) return [];
     const read = await pageRead();
     if (read.state === "ok") return [{ id: read.row.id, text: renderPlaybook(read.page) }];
     if (read.state === "bad" && !problemTold) {
@@ -373,12 +375,12 @@ export interface BotMemoryStore extends MemoryStore {
  */
 export function botMemoryStore(
   call: BrainCall,
-  input: { workspace: string; bot: string; owner: string; role?: BotRole; describe?: BrainDescribe; now?: () => number; onOpeningProblem?: (reason: string) => void },
+  input: { workspace: string; bot: string; owner: string; role?: BotRole; describe?: BrainDescribe; now?: () => number; onOpeningProblem?: (reason: string) => void; playbookOn?: () => boolean },
 ): BotMemoryStore {
   const role = input.role ?? "work";
   const { route, step, stats, pageRead, opening, promote } = sliceRoute(
     brainCapabilityRoute("brain:workspace", call, { home: "workspace", ...(input.describe ? { describe: input.describe } : {}), ...(input.now ? { now: input.now } : {}) }),
-    { call, workspace: input.workspace, bot: input.bot, owner: input.owner, role, now: input.now ?? Date.now, ...(input.onOpeningProblem ? { onOpeningProblem: input.onOpeningProblem } : {}) },
+    { call, workspace: input.workspace, bot: input.bot, owner: input.owner, role, now: input.now ?? Date.now, ...(input.onOpeningProblem ? { onOpeningProblem: input.onOpeningProblem } : {}), ...(input.playbookOn ? { playbookOn: input.playbookOn } : {}) },
   );
   const writeScope = role === "work" ? "episode" : role === "consolidator" ? "pattern" : undefined;
   return {
@@ -409,6 +411,8 @@ export function botMemoryStores(
     describe?: BrainDescribe;
     /** The playbook page of a bot cannot be trusted (once per bot and host start). */
     onOpeningProblem?: (bot: string, reason: string) => void;
+    /** Whether the bot's playbook is on (owner switch); asked on every `opening`. */
+    playbookOf?: (bot: string) => boolean;
   },
 ): NonNullable<MemoryOptions["store"]> {
   const botOf = input.botOf ?? ((session: SessionRecord | undefined) => session?.labels?.[BOT_LABEL]);
@@ -435,6 +439,7 @@ export function botMemoryStores(
         role,
         ...(input.describe ? { describe: input.describe } : {}),
         ...(input.onOpeningProblem ? { onOpeningProblem: (reason: string) => input.onOpeningProblem!(bot, reason) } : {}),
+        ...(input.playbookOf ? { playbookOn: () => input.playbookOf!(bot) } : {}),
       });
       held.set(key, store);
     }

@@ -1,10 +1,12 @@
 import { readExtensionBots } from "../core/index.js";
 import { readBotsConfig } from "./config.js";
+import { MEMORY_USAGE, memoryCommand } from "./memory-cli.js";
 
 const USAGE = `marshal-sdk bots <command>
 
   serve --config <bots.json>   Run the bots of the listed packages until stopped (SIGINT or SIGTERM).
   check --config <bots.json>   Validate the config and every package's bots, then exit.
+  memory <bot> page | restore <id> | playbook on|off --config <bots.json>   Owner controls of a bot's memory.
 `;
 
 function configPath(args: readonly string[]): string {
@@ -43,6 +45,13 @@ export async function botsCommand(args: readonly string[]): Promise<number> {
       await botHost.dispose();
       log("stopped");
       return 0;
+    }
+    if (command === "memory") {
+      if (rest.length === 0 || rest[0] === "--help") {
+        process.stdout.write(MEMORY_USAGE);
+        return rest.length === 0 ? 2 : 0;
+      }
+      return await memoryCommand(rest, configPath(rest), process.stdout);
     }
     process.stdout.write(USAGE);
     return command ? 2 : 0;

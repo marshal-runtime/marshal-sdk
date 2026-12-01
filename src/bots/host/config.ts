@@ -44,6 +44,8 @@ export const BotsConfigSchema = z
       .optional(),
     /** v3 C8: the host-wide nightly consolidation schedule (five-field cron, UTC). */
     consolidate: z.object({ schedule: z.string().regex(/^\S+(\s+\S+){4}$/u, "must be a five-field cron expression") }).strict().optional(),
+    /** v3 §2.5 owner controls: `playbook: false` turns a bot's nightly consolidation and its playbook page off. It overrides the bot manifest's `memory.playbook`. */
+    memory: z.record(z.string(), z.object({ playbook: z.boolean() }).strict()).optional(),
     /** Test-only knobs; the host logs a warning per key it applies. */
     overrides: z
       .object({
