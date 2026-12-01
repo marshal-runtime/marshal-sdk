@@ -1,0 +1,22 @@
+import assert from "node:assert/strict";
+
+
+
+const text = (speaks?: boolean, role?: "work" | "chat") =>
+  botPromptLayer({ displayName: "Databot", owner: "owner@example.com", monthToDateUsd: 0, ...(role ? { role } : {}), ...(speaks ? { speaks } : {}) }).sections!.map((section) => section.text).join("\n");
+
+test("bot prompt: a Slack bot's work line names the Slack tools instead of 'no messages' (v3 §2.5)", () => {
+  const slack = text(true);
+  assert.match(slack, /You speak only through marshal\.bots\.slack\.reply or channel\.post; never open a PR or write to production\./);
+  assert.doesNotMatch(slack, /no messages/);
+  assert.match(text(), /You never act outward: no messages, PRs or production writes\./);
+  assert.doesNotMatch(text(), /You speak only through/);
+});
+
+test("bot prompt: a chat session keeps its reply-only line whether or not the bot speaks in Slack", () => {
+  for (const speaks of [true, false]) {
+    const chat = text(speaks, "chat");
+    assert.match(chat, /You never act outward beyond your reply/);
+    assert.doesNotMatch(chat, /You speak only through/);
+  }
+});

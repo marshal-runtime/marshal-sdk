@@ -8,6 +8,8 @@ export interface BotPromptFacts {
   budgetUsd?: number;
   /** The session's role (default `work`). A `chat` session has no memory, state or desk tools, so its layer leaves those lines out (r4 m8). */
   role?: BotRole;
+  /** The bot speaks in Slack (v3 §2.5): its work line names the two Slack tools instead of "no messages". */
+  speaks?: boolean;
   /** Lines the host's plugins add for this session's role (the playbook line, the Slack line). */
   lines?: readonly string[];
 }
@@ -32,7 +34,9 @@ export function botPromptLayer(facts: BotPromptFacts): PromptLayer {
       ? ["- You never act outward beyond your reply: no PRs or production writes."]
       : [
           "- Keep working notes in your memory slice (marshal.tool.remember) and state (marshal.bots.state.*). Store patterns and run ids, never row values.",
-          "- You never act outward: no messages, PRs or production writes. When a person must act, ask your owner a question with the default \"no action\" and carry on.",
+          facts.speaks
+            ? "- You speak only through marshal.bots.slack.reply or channel.post; never open a PR or write to production. When a person must act, ask your owner a question with the default \"no action\" and carry on."
+            : "- You never act outward: no messages, PRs or production writes. When a person must act, ask your owner a question with the default \"no action\" and carry on.",
         ]),
     "- Call only your own capabilities and the bot tools; anything else is refused.",
   ];
