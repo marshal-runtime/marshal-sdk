@@ -5,7 +5,7 @@ import path from "node:path";
 import type { AutomationInput, HostAutomations } from "../../automations.js";
 import { parseRoutineFile, routineAutomations } from "../../routine-file.js";
 import { BOT_ROLE_LABEL, type BotEntry } from "../types.js";
-import type { BotHostPlugin } from "./plugins.js";
+import { HOST_UNIT_SOURCES, type BotHostPlugin } from "./plugins.js";
 
 /** One bot as the host loaded it from its package. */
 export interface LoadedBot {
@@ -114,17 +114,20 @@ export function declaredUnits(bot: LoadedBot, enabled: boolean, plugins: readonl
       } as AutomationInput,
     });
   }
-  const sources = new Set(units.map((unit) => unit.source));
+  const taken = new Set(units.map((unit) => keyOf(unit.bot, unit.source, unit.triggerIndex)));
   for (const plugin of plugins) {
     for (const unit of plugin.units?.(bot, enabled) ?? []) {
-      if (sources.has(unit.source) && unit.triggerIndex === 0) throw new Error(`Plugin ${plugin.id}: source ${unit.source} of bot ${bot.entry.id} is already taken.`);
-      sources.add(unit.source);
+      if (HOST_UNIT_SOURCES.test(unit.source)) throw new Error(`Plugin ${plugin.id}: source ${unit.source} is one of the host's own.`);
+      const key = keyOf(bot.entry.id, unit.source, unit.triggerIndex);
+      if (taken.has(key)) throw new Error(`Plugin ${plugin.id}: source ${unit.source} trigger ${unit.triggerIndex} of bot ${bot.entry.id} is already taken.`);
+      taken.add(key);
       units.push({
         bot: bot.entry.id,
         source: unit.source,
         triggerIndex: unit.triggerIndex,
         signature: unit.signature,
-        input: { ...unit.input, labels: { ...botLabels(bot, unit.source, unit.triggerIndex), [BOT_ROLE_LABEL]: unit.role } },
+        // A paused bot's unit is off whatever the plugin set: the pause switch does not depend on each plugin.
+        input: { ...unit.input, enabled: unit.input.enabled !== false && enabled, labels: { ...botLabels(bot, unit.source, unit.triggerIndex), [BOT_ROLE_LABEL]: unit.role } },
       });
     }
   }

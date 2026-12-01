@@ -63,7 +63,13 @@ const BOT_TOOLS = new Set([
 /** A Slack turn reads and answers; it keeps nothing and asks nothing (v3 C9). Plugins add its reply capability. */
 const CHAT_TOOLS = new Set(["marshal.bots.self", "marshal.tool.recall", "knowledge.search", "knowledge.context", "knowledge.impact", "knowledge.path", "knowledge.schema"]);
 
-/** The base tools of each role; a plugin's rules add capabilities by role (v3 C9). The consolidator has only its plugin's. */
+/** Every base bot tool of every role: a plugin rule may not name one (it may only add capabilities). */
+export const BASE_BOT_TOOLS: ReadonlySet<string> = new Set([...BOT_TOOLS, ...CHAT_TOOLS]);
+
+/**
+ * The base tools of each role; a plugin's rules add capabilities by role (v3 C9). The consolidator has only its plugin's.
+ * A session's `ownCapabilities` is already narrowed to its role by the host (all of them for `work`).
+ */
 const ROLE_TOOLS: Record<BotRole, ReadonlySet<string>> = { work: BOT_TOOLS, chat: CHAT_TOOLS, consolidator: new Set() };
 /** Whether a role may call its package's own capabilities. */
 const OWN_CAPABILITIES: Record<BotRole, boolean> = { work: true, chat: true, consolidator: false };

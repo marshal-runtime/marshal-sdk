@@ -2,33 +2,50 @@ import type { AutomationInput, JobRequest } from "../../automations.js";
 import type { MarshalHost } from "../../host.js";
 import type { SessionRecord } from "../../session-store.js";
 import type { BotRole, LedgerStore, RunStateStore } from "../types.js";
+import type { BotsApi } from "./capabilities.js";
 import type { BotsConfig } from "./config.js";
 import type { LoadedBot } from "./reconcile.js";
 
 /**
  * The bot host's one registration hook (v3 §6): a part of the host that brings its own automations, jobs, `marshal.bots.*`
- * operations, broker rules and reserved state prefixes, without editing the shared host files. The memory kit
- * (consolidation) and the Slack front are plugins; `createBotHost` lists them.
+ * operations, broker rules, reserved state, prompt lines and session-event handling, without editing the shared host
+ * files. The memory kit (consolidation) and the Slack front are plugins; `createBotHost` lists them.
  */
 export interface BotHostPlugin {
   id: string;
-  /** Automations this plugin adds for one bot; reconcile treats them like the bot's own (labels carry `botRole`). */
+  /**
+   * Automations this plugin adds for one bot; reconcile treats them like the bot's own (labels carry `botRole`), and a
+   * unit of a paused bot is always created disabled, whatever the plugin set.
+   */
   units?(bot: LoadedBot, enabled: boolean): PluginUnit[];
-  /** Job handlers by job id; each call gets the running host's context. */
+  /** Job handlers by job id; each call waits for the running host's context. */
   jobs?: Record<string, (request: JobRequest, context: BotHostContext) => Promise<void>>;
-  /** `marshal.bots.*` operations, by capability name. */
+  /** `marshal.bots.*` operations, by capability name; a `caller: "bot"` operation's `roles` is also its broker rule. */
   operations?: Record<string, BotOperation>;
-  /** Broker rules for capabilities outside the base role tables, by capability name. */
+  /**
+   * Broker rules for capabilities outside the base role tables that are not this plugin's operations. A rule may only
+   * add a capability: one naming a base bot tool or a bot's own capability stops the host at start.
+   */
   toolRules?: Record<string, BotToolRule>;
   /** Run-state key prefixes no bot session may read, write or list (`host/`, `slack/`). */
   reservedStatePrefixes?: readonly string[];
-  /** Called once reconcile has run; a failure is logged and leaves the plugin off. */
+  /** The bot's own capabilities a session of `role` may call (the work role always has all of them). Default none. */
+  roleCapabilities?(bot: LoadedBot, role: Exclude<BotRole, "work">): readonly string[];
+  /** Lines added to the bot prompt layer of a session (within its budget). */
+  promptLines?(bot: LoadedBot, role: BotRole): readonly string[];
+  /** A bot session went idle or failed (after its cost row is written). */
+  onSessionEvent?(type: "session.idle" | "session.failed", payload: Record<string, unknown>, session: SessionRecord, context: BotHostContext): void;
+  /**
+   * Called once reconcile has run. A failure turns the plugin off: its units are removed, its operations answer that it
+   * is not running, and each bot gets one desk gap.
+   */
   start?(context: BotHostContext): Promise<void>;
-  stop?(): Promise<void>;
+  stop?(): Promise<void> | void;
 }
 
 /** An automation a plugin declares for a bot: the reconcile unit, with its own source and signature. */
 export interface PluginUnit {
+  /** Not `routine:*`, `kpi:*`, `reportCard` or `budgetDaily` (the host's own sources). */
   source: string;
   triggerIndex: number;
   signature: string;
@@ -44,6 +61,8 @@ export interface BotHostContext {
   readonly config: BotsConfig;
   readonly ledger: LedgerStore;
   readonly runState: RunStateStore;
+  /** The owner operations (pause and resume record `by`, e.g. the Slack owner's email). */
+  readonly api: BotsApi;
   readonly hostId: string;
   now(): Date;
   log(line: string): void;
@@ -65,8 +84,11 @@ export interface BotOperation {
   risk: "low" | "medium";
   input: Json;
   output: Json;
-  /** For `caller: "bot"`: the roles that may call it (default every role). */
+  /** For `caller: "bot"`: the roles that may call it; also the broker rule. Required for bot operations. */
   roles?: readonly BotRole[];
+  /** For `caller: "bot"`: a broker check on the input. */
+  check?(input: Record<string, unknown>): { reason: string; code: string } | undefined;
+  /** An owner operation's `bot`, when given, names a bot of this host (the host checks it before `run`). */
   run(call: { bot?: string; sessionId?: string; by: string; input: Json }, context: BotHostContext): Promise<Json>;
 }
 
@@ -75,6 +97,11 @@ export interface BotToolRule {
   roles: readonly BotRole[];
   check?(input: Record<string, unknown>): { reason: string; code: string } | undefined;
 }
+
+/** Sources the host itself uses; a plugin unit may not take one. */
+export const HOST_UNIT_SOURCES = /^(routine:|kpi:)|^(reportCard|budgetDaily)$/;
+/** Every plugin operation lives in the bots provider's namespace. */
+export const PLUGIN_OPERATION_PREFIX = "marshal.bots.";
 
 /** Merges plugin maps; a name two plugins both declare is a programming error. */
 export function mergePluginMaps<T>(plugins: readonly BotHostPlugin[], pick: (plugin: BotHostPlugin) => Record<string, T> | undefined): Record<string, T> {
@@ -88,4 +115,27 @@ export function mergePluginMaps<T>(plugins: readonly BotHostPlugin[], pick: (plu
     }
   }
   return merged;
+}
+
+/**
+ * Every broker rule of the plugins: their `toolRules` plus one per `caller: "bot"` operation (from its `roles` and
+ * `check`). Refuses a rule that would replace a base tool (`baseTools`) or a bot's own capability (`ownCapabilities`), an
+ * operation outside `marshal.bots.`, and a bot operation without roles.
+ */
+export function pluginToolRules(plugins: readonly BotHostPlugin[], baseTools: ReadonlySet<string>, ownCapabilities: ReadonlySet<string>): Record<string, BotToolRule> {
+  const rules = mergePluginMaps(plugins, (plugin) => {
+    const derived: Record<string, BotToolRule> = { ...(plugin.toolRules ?? {}) };
+    for (const [name, operation] of Object.entries(plugin.operations ?? {})) {
+      if (!name.startsWith(PLUGIN_OPERATION_PREFIX)) throw new Error(`Bot host plugin ${plugin.id}: operation ${name} must start with ${PLUGIN_OPERATION_PREFIX}.`);
+      if (name in derived) throw new Error(`Bot host plugin ${plugin.id}: ${name} is both an operation and a tool rule; an operation's roles are its rule.`);
+      if (operation.caller !== "bot") continue;
+      if (!operation.roles?.length) throw new Error(`Bot host plugin ${plugin.id}: bot operation ${name} must name its roles.`);
+      derived[name] = { roles: operation.roles, ...(operation.check ? { check: operation.check } : {}) };
+    }
+    return derived;
+  });
+  for (const name of Object.keys(rules)) {
+    if (baseTools.has(name) || ownCapabilities.has(name)) throw new Error(`A bot host plugin rule may only add a capability; ${name} is a base bot tool or a bot's own capability.`);
+  }
+  return rules;
 }
