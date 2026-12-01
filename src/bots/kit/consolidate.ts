@@ -420,6 +420,8 @@ export async function applyForConsolidator(
     }
   }
   record.closed = true;
+  // These writes went through the slice route, not the host's memory tools, so the host's cache of the bot's slice is stale (E18 bug 6).
+  context.host.memory?.invalidate(slice, { under: true });
   const failed = receipts.filter((receipt) => !receipt.ok);
   await recordConsolidation(context, { bot, phase: "apply", sessionId, receipts, sourceHash, ...(pageNote ? { reason: `page: ${pageNote}` } : {}) });
   if (failed.length > 0 || !pageWritten) {

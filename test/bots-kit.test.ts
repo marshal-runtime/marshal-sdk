@@ -1207,6 +1207,102 @@ test("a page that fails to read never fails the turn: the block holds the other 
   assert.deepEqual(memory.promptContext(SESSION)!.entries.map((entry) => entry.fact), ["an episode"]);
 });
 
+test("after a consolidation the next bot session reads the slice again: retired and merged rows are not served from the host cache (E18 bug 6)", async () => {
+  const r = rig();
+  const older = r.seed(EPISODE, "the loader times out");
+  const a = r.seed(EPISODE, "the loader is fine; the source was late");
+  const merged = r.seed(EPISODE, "the source was late again").id;
+  const store = botMemoryStore(r.call, { workspace: "zyg", bot: "databot", owner: OWNER, role: "work" });
+  const memory = new HostMemory({ store: () => store }, sessions);
+  (r.context.host as unknown as { memory: HostMemory }).memory = memory;
+  await memory.warm(SESSION, () => undefined, "task");
+  assert.ok(memory.promptContext(SESSION)!.entries.some((entry) => /loader times out/.test(entry.fact)), "the cache holds the slice before the run");
+  await r.list();
+  const out = await r.apply(plan([{ op: "retire", id: older.id, newerId: a.id }, { op: "merge", ids: [a.id, merged], fact: "A late source looks like a loader timeout" }]));
+  assert.equal(out.applied, true);
+  const next = { ...SESSION, id: `${SESSION.id}-next` } as SessionRecord;
+  await memory.warm(next, () => undefined, "task");
+  const facts = memory.promptContext(next)!.entries.map((entry) => entry.fact);
+  assert.ok(!facts.some((fact) => /loader times out|source was late again/.test(fact)), facts.join(" | "));
+  assert.ok(facts.some((fact) => /A late source looks like a loader timeout/.test(fact)), facts.join(" | "));
+
+  // The owner restores the retired row: the next session on the same host shows it again.
+  await owner(r, "restore", { id: older.id });
+  const third = { ...SESSION, id: `${SESSION.id}-third` } as SessionRecord;
+  await memory.warm(third, () => undefined, "task");
+  assert.ok(memory.promptContext(third)!.entries.some((entry) => /loader times out/.test(entry.fact)), "a restored row comes back");
+});
+
+test("clearing one bot's slice leaves a sibling bot's cached slice alone, in both directions when one name starts the other", async () => {
+  const r = rig();
+  const sibling = EPISODE.replace("bot=databot", "bot=data");
+  r.seed(EPISODE, "databot's episode");
+  r.seed(sibling, "the sibling's episode");
+  const hostOf = (bot: string) => {
+    const store = botMemoryStore(r.call, { workspace: "zyg", bot, owner: OWNER, role: "work" });
+    return new HostMemory({ store: () => store }, sessions);
+  };
+  const reads = (bot: string) => r.calls.filter((each) => each.capability === "memory.list" && String(each.input.scope ?? "").includes(`bot=${bot}/tier=`)).length;
+  const sliceOf = (bot: string) => (bot === "data" ? sibling : EPISODE).split("/tier=")[0]!;
+  for (const [cached, cleared] of [["databot", "data"], ["data", "databot"]] as const) {
+    const memory = hostOf(cached);
+    await memory.warm({ ...SESSION, id: `${cached}-1` } as SessionRecord, () => undefined, "task");
+    const before = reads(cached);
+    assert.ok(before > 0);
+    memory.invalidate(sliceOf(cleared), { under: true });
+    await memory.warm({ ...SESSION, id: `${cached}-2` } as SessionRecord, () => undefined, "task");
+    assert.equal(reads(cached), before, `clearing bot=${cleared} leaves bot=${cached} cached`);
+    memory.invalidate(sliceOf(cached), { under: true });
+    await memory.warm({ ...SESSION, id: `${cached}-3` } as SessionRecord, () => undefined, "task");
+    assert.ok(reads(cached) > before, `its own invalidate reads bot=${cached} again`);
+  }
+});
+
+test("an approved promotion clears the host's cached team scope, so the next session reads the new team row", async () => {
+  const r = rig();
+  r.seed(PATTERN, "p");
+  const store = botMemoryStore(r.call, { workspace: "zyg", bot: "databot", owner: OWNER, role: "work" });
+  const memory = new HostMemory({ store: () => store }, sessions);
+  (r.context.host as unknown as { memory: HostMemory }).memory = memory;
+  await memory.warm(SESSION, () => undefined, "task");
+  const reads = () => r.calls.filter((each) => each.capability === "memory.list" && each.input.scope === "workspace:zyg").length;
+  const before = reads();
+  assert.ok(before > 0, "the work session reads the team scope");
+  await proposal(r, "s1");
+  await r.plugin.start!(r.context);
+  const asked = [...r.entries.values()][0]!;
+  await r.context.host.decisions.answer({ questionId: asked.id, choice: 0, route: "slack" });
+  await r.plugin.settlePromotion(r.entries.get(asked.id)!);
+  assert.equal(teamWrites(r), 1);
+  const next = { ...SESSION, id: `${SESSION.id}-after-promote` } as SessionRecord;
+  await memory.warm(next, () => undefined, "task");
+  assert.ok(reads() > before, "the team scope is read again");
+  assert.ok(memory.promptContext(next)!.entries.some((entry) => /From the bot databot/.test(entry.fact)), "the new team row is in the block");
+});
+
+test("a read that was running when the slice was cleared reads again instead of storing what it saw before", async () => {
+  const b = brain();
+  b.seed(EPISODE, "before the change");
+  let gate: (() => void) | undefined;
+  let held = true;
+  const slow = (async (capability: string, input: Record<string, unknown>) => {
+    if (held && capability === "memory.list" && input.scope === EPISODE) {
+      held = false;
+      await new Promise<void>((resolve) => (gate = resolve));
+    }
+    return b.call(capability, input);
+  }) as typeof b.call;
+  const store = botMemoryStore(slow, { workspace: "zyg", bot: "databot", owner: OWNER, role: "work" });
+  const memory = new HostMemory({ store: () => store }, sessions);
+  const warming = memory.warm(SESSION, () => undefined, "task");
+  while (!gate) await new Promise((resolve) => setImmediate(resolve));
+  b.seed(EPISODE, "after the change");
+  memory.invalidate(EPISODE.split("/tier=")[0]!, { under: true });
+  gate();
+  await warming;
+  assert.ok(memory.promptContext(SESSION)!.entries.some((entry) => /after the change/.test(entry.fact)));
+});
+
 test("a consolidator session's prompt holds no memory block: only the rows memory.list shows reach it", async () => {
   const b = brain();
   b.seed(EPISODE, "an episode");

@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 
 import type { DecisionEntry } from "../../decisions.js";
-import type { BrainMemoryLink } from "../../memory.js";
-import { PATTERN_CHANGED, promotionToken, type BotMemoryStore } from "../core/memory-slice.js";
+import { scopeString, type BrainMemoryLink } from "../../memory.js";
+import { PATTERN_CHANGED, promotionToken, workspaceScope, type BotMemoryStore } from "../core/memory-slice.js";
 import type { BotHostContext } from "../host/plugins.js";
 import type { ListedRow } from "./plan.js";
 
@@ -192,6 +192,8 @@ async function settleHeld(context: BotHostContext, store: (bot: string) => BotMe
   const links: BrainMemoryLink[] = [...pattern.links, { nodeId: pending.patternId, rel: "about" }];
   try {
     const team = await own.promote({ patternId: pending.patternId, expect: pending.token, content: `${pending.fact}\n\n(From the bot ${bot}, pattern ${pending.patternId}.)`.slice(0, 7_900), links });
+    // Written over the bot's route, not the host's memory tools: the team scope's cached rows are read again on the next turn.
+    context.host.memory?.invalidate(scopeString(workspaceScope(context.config.workspace.name)));
     await markSettled(context, bot, pending, "promoted");
     await context.runState.delete(bot, key);
     return { settled: true, promoted: true, teamMemoryId: team.id };

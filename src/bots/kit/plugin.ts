@@ -5,8 +5,9 @@ import { fileURLToPath } from "node:url";
 
 import type { JobRequest } from "../../automations.js";
 import type { DecisionEntry } from "../../decisions.js";
-import type { BrainDescribe } from "../../memory.js";
+import { scopeString, type BrainDescribe } from "../../memory.js";
 import type { SessionRecord } from "../../session-store.js";
+import { botSliceScope } from "../core/memory-slice.js";
 import type { BotHostContext, BotHostPlugin, BotOperation, PluginUnit } from "../host/plugins.js";
 import type { LoadedBot } from "../host/reconcile.js";
 import type { RunRow } from "../types.js";
@@ -296,6 +297,8 @@ export function botKitPlugin(options: { schedule?: string; root?: string } = {})
         const store = storeFor(context)(bot);
         if (!store.route.restore) throw new Error("This Brain does not offer restore.");
         const restored = await store.route.restore({ id });
+        // Restored over the slice route, not the host's memory tools: the slice's cached rows are read again on the next turn.
+        context.host.memory?.invalidate(scopeString(botSliceScope(context.config.workspace.name, bot)), { under: true });
         // The id and version only, never the row's text.
         // An owner operation acts as the owner, from the link or from a session on the host; the session is named beside it.
         await recordConsolidation(context, { bot, phase: "restore", by: loaded.entry.owner, ...(call.sessionId ? { sessionId: call.sessionId } : {}), reason: `restored ${restored.id}${restored.version === undefined ? "" : ` (version ${restored.version})`}` });

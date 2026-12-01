@@ -37,7 +37,7 @@ export const BOT_WRITE_REFUSAL = "The Brain refused this text";
 
 const refuse = (message = BOT_SLICE_REFUSAL) => Object.assign(new Error(message), { code: "invalid-request" });
 
-const workspaceScope = (workspace: string): MemoryScope => ({ id: "workspace", key: {}, name: workspace });
+export const workspaceScope = (workspace: string): MemoryScope => ({ id: "workspace", key: {}, name: workspace });
 
 /** `workspace:<workspace>/bot=<bot>`, nested under the workspace home's scope. */
 export function botSliceScope(workspace: string, bot: string): MemoryScope {
