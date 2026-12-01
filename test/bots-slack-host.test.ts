@@ -106,6 +106,15 @@ function backend(script: { target: string; input?: unknown }[]): { query: QueryF
   return { query, seen };
 }
 
+/** Every file under a directory, joined (the file desk keeps one folder per entry). */
+function readTree(dir: string): string {
+  if (!fs.existsSync(dir)) return "";
+  return fs
+    .readdirSync(dir, { withFileTypes: true })
+    .map((entry) => (entry.isDirectory() ? readTree(path.join(dir, entry.name)) : fs.readFileSync(path.join(dir, entry.name), "utf8")))
+    .join("\n");
+}
+
 function slackPlugin(config: BotsConfig, slack: FakeSlack, sockets: FakeSocket[], memoryFilter = false): SlackFrontPlugin {
   return slackFrontPlugin({
     settingsOf: (bot) => config.slack?.[bot],
@@ -154,8 +163,7 @@ test("overrides.owner applies to the bot's owner, and the Slack front checks sen
   assert.equal(botHost.bots.get("fx")!.entry.owner, "test-owner@example.com");
   // With the override set, the Brain caller is not compared with the owner: the override is the test's way to run as another owner.
   const desk = path.join(config.outRoot, "fx", "desk");
-  const text = fs.existsSync(desk) ? fs.readdirSync(desk).map((file) => fs.readFileSync(path.join(desk, file), "utf8")).join("\n") : "";
-  assert.doesNotMatch(text, /not as the owner/);
+  assert.doesNotMatch(readTree(desk), /not as the owner/);
   await botHost.dispose();
 });
 
@@ -214,8 +222,7 @@ test("N9.2: when the Brain's caller is not the bot's owner, a gap is raised and 
   const [sessionId] = (await botHost.api.runNow("fx", { routine: "r1" })).sessionIds;
   for (let index = 0; index < 100 && botHost.host.sessions.get(sessionId!)?.state === "running"; index += 1) await settle(5);
   assert.match(JSON.stringify(work.seen.calls[0]), /bot_owner_mismatch/);
-  const desk = fs.readdirSync(path.join(config.outRoot, "fx", "desk")).map((file) => fs.readFileSync(path.join(config.outRoot, "fx", "desk", file), "utf8")).join("\n");
-  assert.match(desk, /stranger@example\.com, not as the owner/);
+  assert.match(readTree(path.join(config.outRoot, "fx", "desk")), /stranger@example\.com, not as the owner/);
   await botHost.dispose();
 
   const matching = setup();

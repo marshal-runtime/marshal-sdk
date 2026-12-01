@@ -34,8 +34,8 @@ export interface SlackFrontOptions {
    * owner's credential can read). Until it does, a non-empty `allow` is ignored: only the owner may talk to the bot.
    */
   memoryFilter?: boolean;
-  /** The risk of each of a bot's own capabilities (default: the runtime's search over the host); a name missing here is not readable from chat. */
-  capabilityRisks?: (context: BotHostContext, bot: LoadedHostedBot) => Promise<ReadonlyMap<string, readonly string[]>>;
+  /** The risk of each named capability (default: the runtime's search over the host); a name missing here is not readable from chat. */
+  capabilityRisks?: (context: BotHostContext, names: readonly string[]) => Promise<ReadonlyMap<string, readonly string[]>>;
   /** The host's own data for `/bot status`, `kpis`, `incidents`, `pause` and `resume`. */
   ports: (context: BotHostContext) => SlackCommandPorts;
   transport?: SlackTransport;
@@ -412,19 +412,16 @@ export class BotSlackFront {
 }
 
 /**
- * Each capability the runtime lists with the risk of its permissions. A bot's `chat` session may call only its own
- * capabilities whose every permission is `low`; a package marks anything that writes state, emits events or costs
- * money `medium` or higher.
+ * The risk of each named capability's permissions, from the runtime's own catalog. A `chat` session may call only its
+ * bot's own capabilities whose every permission is `low`; a package marks anything that writes state, emits events or
+ * costs money `medium` or higher.
  */
-export async function runtimeCapabilityRisks(context: BotHostContext): Promise<Map<string, string[]>> {
-  const found = (await context.host.search("", 500)) as { matches?: { capability?: unknown }[]; discoveries?: { entry?: unknown }[] };
-  const candidates = [...(found.matches ?? []).map((match) => match.capability), ...(found.discoveries ?? []).map((item) => item.entry)];
+export async function runtimeCapabilityRisks(context: BotHostContext, names: readonly string[]): Promise<Map<string, string[]>> {
   const risks = new Map<string, string[]>();
-  for (const candidate of candidates) {
-    const descriptor = candidate as { name?: unknown; permissions?: unknown; metadata?: { permissions?: unknown } } | undefined;
-    const permissions = descriptor?.permissions ?? descriptor?.metadata?.permissions;
-    if (typeof descriptor?.name !== "string" || !Array.isArray(permissions)) continue;
-    risks.set(descriptor.name, permissions.map((permission) => String((permission as { risk?: unknown }).risk ?? "unknown")));
+  for (const name of names) {
+    const found = (await context.host.search(name, 5)) as { matches?: { capability?: { name?: unknown; permissions?: unknown } }[] };
+    const capability = (found.matches ?? []).map((match) => match.capability).find((candidate) => candidate?.name === name);
+    if (capability && Array.isArray(capability.permissions)) risks.set(name, capability.permissions.map((permission) => String((permission as { risk?: unknown }).risk ?? "unknown")));
   }
   return risks;
 }
@@ -545,10 +542,11 @@ export function slackFrontPlugin(options: SlackFrontOptions): SlackFrontPlugin {
           await context.gap(bot.entry.id, `slack.${bot.entry.id}.allow lists ${settings.allow.length} address(es), but the host does not yet filter Brain memories by who asks (r4 N5); only the owner may talk to the bot until it does.`);
         }
         try {
-          const risks = await (options.capabilityRisks ?? runtimeCapabilityRisks)(context, bot);
+          const names = context.host.extensions.find((extension) => extension.identity === bot.identity)?.capabilities ?? [];
+          const risks = await (options.capabilityRisks ?? runtimeCapabilityRisks)(context, names);
           chatCapabilities.set(
             bot.entry.id,
-            (context.host.extensions.find((extension) => extension.identity === bot.identity)?.capabilities ?? []).filter((name) => {
+            names.filter((name) => {
               const own = risks.get(name);
               return own !== undefined && own.length > 0 && own.every((risk) => risk === "low");
             }),

@@ -318,7 +318,7 @@ test("slack.reply: 3 replies a session, only for a recorded Slack session, only 
   await assert.rejects(call({ text: "token xoxb-1234567890-abcdefghij" }, "sess-1"), /at most 3 times|credential/);
   assert.ok(slack.of("chat.postMessage").every((post) => post.body.channel === "D1"));
   assert.equal(reply.roles?.join(), "chat");
-  assert.equal(plugin.toolRules!["marshal.bots.slack.reply"]!.roles.join(), "chat");
+  assert.equal(plugin.operations!["marshal.bots.slack.reply"]!.roles!.join(), "chat");
   void front;
 });
 
@@ -326,7 +326,7 @@ test("channel.post: only the bot's channel, work role, 30 a day, the host's own 
   const { plugin, front, slack } = await rig();
   const post = plugin.operations!["marshal.bots.channel.post"]!;
   assert.equal(post.roles?.join(), "work");
-  assert.equal(plugin.toolRules!["marshal.bots.channel.post"]!.roles.join(), "work");
+  assert.equal(plugin.operations!["marshal.bots.channel.post"]!.roles!.join(), "work");
   await assert.rejects(post.run({ bot: "fx", sessionId: "s", by: "s", input: { text: "x", channel: "CFOREIGN" } }, undefined as never), /takes only \{text\}/);
   await front.postToChannel("a host line", "host");
   await front.postToChannel("another host line", "host");
