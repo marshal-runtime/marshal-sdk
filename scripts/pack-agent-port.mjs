@@ -45,6 +45,7 @@ const portableSources = [
   /^src\/bots\/(portable|types)\.ts$/,
   /^src\/bots\/core\/(?!memory-slice\.ts$)[^/]+\.ts$/,
   /^src\/bots\/host\/prompt-layer\.ts$/,
+  /^src\/bots\/host\/slack\/(envelope|sender|commands|scan)\.ts$/,
   /^src\/(agent-entries|prompt-layers|native-tools|routine-file|tenant-zone)\.ts$/,
 ];
 // Bundled, not a peer: the session prompt is the text of the SDK's own pin of the prompt package, whatever the host has.

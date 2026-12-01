@@ -36,12 +36,13 @@ const CORE_FILES = [
   /^src\/bots\/(portable|types)\.js$/,
   /^src\/bots\/core\/(?!memory-slice\.js$)[^/]+\.js$/,
   /^src\/bots\/host\/prompt-layer\.js$/,
+  /^src\/bots\/host\/slack\/(envelope|sender|commands|scan)\.js$/,
   /^src\/(agent-entries|prompt-layers|native-tools|routine-file|tenant-zone)\.js$/,
 ];
 const CORE_PACKAGES = (specifier: string) => specifier.startsWith("node:") || builtinModules.includes(specifier) || specifier === "yaml" || specifier === "zod" || specifier.startsWith("zod/");
 
 test("@marshal/sdk/bots exports the bot core and the prompt layer", () => {
-  for (const name of ["readExtensionBots", "botPromptLayer", "buildReportCard", "evaluateBudget", "FileLedgerStore", "FileRunStateStore", "BotRoute", "BOT_ROLES", "BOT_LAYER_MAX_CHARS"]) {
+  for (const name of ["readExtensionBots", "botPromptLayer", "buildReportCard", "evaluateBudget", "FileLedgerStore", "FileRunStateStore", "BotRoute", "BOT_ROLES", "BOT_LAYER_MAX_CHARS", "CHAT_TOOLS", "ROLE_TOOLS", "decideBotCall", "isMemoryNode", "buildSlackPayload", "escapeForSlack", "tokenProblem", "parseCommand", "runCommand"]) {
     assert.ok(name in portable, `${name} is exported`);
   }
 });

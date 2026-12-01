@@ -162,6 +162,8 @@ A host that runs its own sessions (zyg-agents' engine) uses the bot core without
 - the ledger and run-state stores;
 - the budget, KPI and report-card functions;
 - `BotRoute`;
-- the bot prompt layer.
+- the bot prompt layer;
+- the role tables (`ROLE_TOOLS`, `CHAT_TOOLS`) and `decideBotCall`, the same call decision the host's broker makes, memory-node refusal included;
+- the Slack rules without the connection: the task envelope (`buildSlackPayload`), mention escaping and the token scan on what a bot posts, and the `/<handle>` command grammar.
 
-Nothing in it starts a host, a scheduler or a model, and it never reaches `@marshal/runtime`. A host serves Brain memory through its own bridge, so the SDK's memory slice store is not part of the entry. `scripts/pack-agent-port.mjs` packs it as `./bots` beside the agent port, with every package but the peers bundled in. The pack fails if the entry reaches `createMarshalHost`, the bot host, `automations.ts`, `agent-provider.ts`, `memory.ts` or a `@marshal/runtime` package. `test/bots-portable.test.ts` checks the same rule on the compiled files.
+Nothing in it starts a host, a scheduler or a model, and it never reaches `@marshal/runtime`. A host serves Brain memory through its own bridge, so the SDK's memory slice store is not part of the entry. `scripts/pack-agent-port.mjs` packs it as `./bots` beside the agent port, with `yaml` bundled and `zod` its only external. It checks allow-lists, not deny-lists. The pack fails if the entry reaches a source file outside the pure core, a package other than `yaml`, or an external other than `zod`, which covers the Agent SDK and the runtime packs. `test/bots-portable.test.ts` checks the same allow-lists on the compiled files.
