@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import type { BrainMemoryLink } from "../../memory.js";
+import { isServerSetLink } from "../core/server-links.js";
 import { buildPlaybook, checkPlaybook, credentialFormat, MAX_RULE_CHARS, type PlanRule, type PlaybookPage } from "../core/playbook/index.js";
 
 /** The most changes (ops) one night's plan may make (the team routine's cap, za `memory-consolidation.md:11`). */
@@ -66,12 +67,16 @@ export function schemaProblems(error: z.ZodError): string[] {
 
 const key = (link: BrainMemoryLink): string => JSON.stringify([link.nodeId ?? null, link.path ?? null, link.symbol ?? null, link.sessionId ?? null, link.personId ?? null]);
 
-/** The union of the sources' links, most shared first (ties keep first-seen order), capped; `dropped` counts the ones the cap cut. */
+/**
+ * The union of the sources' links, most shared first (ties keep first-seen order), capped; `dropped` counts the ones the cap cut.
+ * Edges the Brain sets itself (every source shares its bot's) take no place under the cap.
+ */
 export function unionLinks(sources: readonly ListedRow[], cap = MAX_LINKS): { links: BrainMemoryLink[]; dropped: number } {
   const counts = new Map<string, { link: BrainMemoryLink; shared: number; order: number }>();
   for (const source of sources) {
     const seen = new Set<string>();
     for (const link of source.links) {
+      if (isServerSetLink(link)) continue;
       const id = key(link);
       if (seen.has(id)) continue;
       seen.add(id);

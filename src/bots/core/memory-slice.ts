@@ -15,6 +15,7 @@ import {
   type MemoryStore,
 } from "../../memory.js";
 import type { SessionRecord } from "../../session-store.js";
+import { isServerSetLink } from "./server-links.js";
 import { MAX_RULE_CHARS, parsePlaybook, PLAYBOOK_SHOWN_MAX_BYTES, shownBytes, type PlaybookPage } from "./playbook/index.js";
 import { BOT_LABEL, BOT_MEMORY_TIERS, BOT_ROLE_LABEL, BOT_ROLES, type BotMemoryTier, type BotRole } from "../types.js";
 
@@ -202,10 +203,14 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     if (found) linkCache.add(node);
     return found;
   };
-  /** The Brain stores a link's id as given and checks nothing, so a search hit's `cloud:`/`[route]` form would make a dangling edge: links are stored by the id the check resolved. */
+  /**
+   * The Brain stores a link's id as given and checks nothing, so a search hit's `cloud:`/`[route]` form would make a dangling edge: links are stored by the id the check resolved.
+   * Edges the Brain sets itself are left out.
+   */
   const storedLinks = (links: readonly BrainMemoryLink[] | undefined) =>
     links
-      ?.map((link) => (typeof link.nodeId === "string" ? { ...link, nodeId: normalizeNodeId(link.nodeId) } : link))
+      ?.filter((link) => !isServerSetLink(link))
+      .map((link) => (typeof link.nodeId === "string" ? { ...link, nodeId: normalizeNodeId(link.nodeId) } : link))
       .filter((link) => link.nodeId !== "");
   const pathCache = new Set<string>();
   /** Whether the Brain opens a path link as indexed code: a traverse starts from a link's path the way it does from a node id. */
@@ -242,7 +247,7 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     return given.filter((_, index) => open[index]);
   };
   const requireLink = async (links: readonly BrainMemoryLink[] | undefined) => {
-    for (const link of links ?? []) if (typeof link.nodeId === "string" && link.nodeId && (await resolves(link.nodeId))) return;
+    for (const link of storedLinks(links) ?? []) if (typeof link.nodeId === "string" && link.nodeId && (await resolves(link.nodeId))) return;
     throw refuse(BOT_LINK_REFUSAL);
   };
 
@@ -373,8 +378,10 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     },
     link: async (input) => {
       const record = (await fenced(input.id))!;
-      for (const link of storedLinks(input.links) ?? []) if (typeof link.nodeId === "string" && !(await resolves(link.nodeId))) throw refuse(BOT_LINK_REFUSAL);
-      return inner.link({ ...input, links: storedLinks(input.links) ?? input.links, id: record.id, scopes: [slice] });
+      const links = storedLinks(input.links) ?? [];
+      for (const link of links) if (typeof link.nodeId === "string" && !(await resolves(link.nodeId))) throw refuse(BOT_LINK_REFUSAL);
+      if (!links.length && input.links.length) return record;
+      return inner.link({ ...input, links, id: record.id, scopes: [slice] });
     },
     delete: async (input) => {
       const record = await fenced(input.id, { missingOk: true });
