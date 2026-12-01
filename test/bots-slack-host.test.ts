@@ -52,9 +52,9 @@ function fixturePackage(root: string, caller: string): string {
   fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "@fixture/bots", version: "0.1.0", private: true, type: "commonjs", main: "runtime.cjs" }));
   fs.writeFileSync(
     path.join(dir, "runtime.cjs"),
-    `const OUT = { type: "object", additionalProperties: false, properties: { ok: { type: "boolean" }, caller: { type: "string" } } };
+    `const OUT = { type: "object", additionalProperties: false, properties: { ok: { type: "boolean" }, cloud: { type: "object", additionalProperties: false, properties: { status: { type: "string" }, caller: { type: "string" } } }, result: { type: "object" } } };
 const risks = { "fx.read": "low", "fx.write": "medium", "knowledge.schema": "low" };
-const handlers = { "fx.read": async () => ({ ok: true }), "fx.write": async () => ({ ok: true }), "knowledge.schema": async () => ({ caller: ${JSON.stringify(caller)} }) };
+const handlers = { "fx.read": async () => ({ ok: true }), "fx.write": async () => ({ ok: true }), "knowledge.schema": async () => ({ cloud: { status: "ok", caller: ${JSON.stringify(caller)} }, result: {} }) };
 module.exports = { activate() {
   const descriptors = Object.keys(handlers).map((name) => ({ protocolVersion: "1.0.0", name, version: "0.1.0", title: name, description: name, inputSchema: { type: "object" }, outputSchema: OUT, permissions: [{ permission: name, risk: risks[name] }] }));
   return { capabilityProviders: [{ id: "@fixture/bots", version: "0.1.0", list: () => descriptors, get: (name) => descriptors.find((d) => d.name === name), async invoke(name, input) { return { output: await handlers[name](input || {}) }; } }] };
@@ -219,6 +219,10 @@ test("a Slack turn: chat reads with low-risk capabilities only, replies once, an
   const workPrompt = JSON.stringify(work.seen.options[0]!.systemPrompt ?? "");
   assert.match(workPrompt, /marshal\.bots\.channel\.post/);
   assert.match(workPrompt, /memory slice/);
+  // v3 §2.5 through the host: a Slack bot's work session names its Slack tools instead of "no messages".
+  assert.match(workPrompt, /You speak only through marshal\.bots\.slack\.reply or channel\.post/);
+  assert.doesNotMatch(workPrompt, /no messages/);
+  assert.doesNotMatch(prompt, /You speak only through/);
   await second.dispose();
   await botHost.dispose();
 });
