@@ -236,8 +236,25 @@ test("N9.2: when the Brain's caller is not the bot's owner, a gap is raised and 
 
 test("the chat layer drops the memory and state lines (r4 m8), the work layer keeps them", () => {
   const facts = { displayName: "Fixture", owner: OWNER_EMAIL, monthToDateUsd: 1 };
-  const text = (layer: ReturnType<typeof botPromptLayer>) => (layer.sections as { text: string }[])[0]!.text;
+  const text = (layer: ReturnType<typeof botPromptLayer>) => (layer.sections as unknown as { text: string }[])[0]!.text;
   assert.doesNotMatch(text(botPromptLayer({ ...facts, role: "chat" })), /memory slice|marshal\.bots\.state|ask your owner/);
   assert.match(text(botPromptLayer({ ...facts, role: "work" })), /memory slice/);
   assert.match(text(botPromptLayer(facts)), /memory slice/, "no role means work");
+});
+
+test("the /<bot> commands read the running host: status, KPIs and incident ids with their state, no session", async () => {
+  const { config } = setup();
+  const botHost = await createBotHost({ config, query: backend([]).query, kit: false, startScheduler: false, env: {}, plugins: [] });
+  const ports = hostCommandPorts({ api: botHost.api, runState: botHost.runState } as never);
+  assert.match(await ports.status("fx"), /owner owner@example\.com · running · \$0\.00 this month/);
+  assert.equal(await ports.incidents("fx"), "No incidents.");
+  await botHost.runState.put("fx", "ext/incidents/inc-1", { state: "open", secretRow: "never shown" });
+  const incidents = await ports.incidents("fx");
+  assert.equal(incidents, "inc-1: open");
+  assert.equal(typeof (await ports.kpis("fx")), "string");
+  await ports.pause("fx", "owner@example.com");
+  assert.match(await ports.status("fx"), /paused/);
+  await ports.resume("fx", "owner@example.com");
+  assert.equal(botHost.host.sessions.list().length, 0, "no session was started");
+  await botHost.dispose();
 });

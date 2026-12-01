@@ -1,3 +1,4 @@
+import type { ReportCardData } from "../../types.js";
 import type { BotHostContext } from "../plugins.js";
 import type { SlackCommandPorts } from "./commands.js";
 
@@ -18,7 +19,7 @@ export function hostCommandPorts(context: BotHostContext): SlackCommandPorts {
       return `owner ${String(row.owner)} · ${row.paused ? "paused" : "running"} · ${usd(row.monthToDateUsd)}${budget} this month${accountable}`;
     },
     async kpis(bot) {
-      const card = await context.api.reportCard(bot, 7);
+      const card = (await context.api.reportCard(bot, 7)) as unknown as { data: ReportCardData };
       const accountable = card.data.accountable;
       const lines = accountable ? [`${accountable.title}: ${accountable.value ?? "n/a"}${accountable.target != null ? ` (target ${accountable.target})` : ""}`] : [];
       const today = card.data.days.at(-1);
