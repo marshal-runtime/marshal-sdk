@@ -20,7 +20,7 @@ One call to `marshal.bots.memory.apply {plan}` with `{ops, page}`; at most 20 op
 - `proposeTeam {patternId, fact, why}`: a pattern the whole team should know. The owner decides; it changes nothing by itself. Propose rarely.
 - `page.rules`: the bot's standing rules, each one sentence or two, at most 300 characters.
   - `cites`: the ids of the patterns the rule rests on (at least one). A rule built on rows you merge or promote in this plan may cite those rows' ids.
-  - `replaces`: the id of the previous page's rule this rule keeps (its wording may be tidier), or null for a new one. Keep the previous rules, with the same ids, unless the patterns no longer support them; change few.
+  - `replaces`: the id of the previous page's rule this rule keeps (its wording may be tidier), or null for a new one. Keep the previous rules unless the patterns no longer support them; change few. A rule has no `id` field of its own: the host numbers the rules, and `replaces` is how a rule keeps its id.
 
 Each row is changed by one op at most: a row you retire is not also merged, and a row you merge is not also retired. Naming a row as a retire's `newerId` does not change it, so a row you merge may still be the `newerId` of a retire.
 

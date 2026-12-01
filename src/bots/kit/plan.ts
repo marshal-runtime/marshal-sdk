@@ -27,7 +27,8 @@ export const PlanSchema = z
       .max(MAX_OPS),
     page: z
       .object({
-        rules: z.array(z.object({ replaces: z.string().min(1).max(200).nullable(), text: z.string().min(1).max(MAX_RULE_CHARS), cites: z.array(ID).min(1).max(20) }).strict()).max(40),
+        // `id` is accepted and ignored: the consolidator sees the previous rules with their ids and copies them back (E19, twice a night); the host numbers the rules, and `replaces` is what keeps one.
+        rules: z.array(z.object({ id: z.string().max(200).optional(), replaces: z.string().min(1).max(200).nullable(), text: z.string().min(1).max(MAX_RULE_CHARS), cites: z.array(ID).min(1).max(20) }).strict()).max(40),
       })
       .strict(),
   })
