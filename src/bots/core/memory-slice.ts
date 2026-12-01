@@ -117,9 +117,14 @@ function answerNode(answer: unknown): "node" | "missing" | "memory" {
   return kindOfNode(fields.node) === "memory" || kindOfNode(fields.target) === "memory" ? "memory" : "node";
 }
 
-/** Whether `knowledge.schema` lists the `bot` kind: a string `bot` in a kinds list, or a kind entry named `bot`; a field or an edge named `bot` does not count. */
+/**
+ * Whether `knowledge.schema` lists the `bot` kind: a string `bot` in a kinds list, or a kind entry named `bot`; a field or an edge named `bot` does not count.
+ * The live answer carries the kinds under `result` (`{source, cloud, result: {kinds: [{kind, group, count}]}}`).
+ */
 function listsBotKind(answer: unknown): boolean {
-  const kinds = (answer as { kinds?: unknown; nodeKinds?: unknown; entityKinds?: unknown; entityTypes?: unknown } | null | undefined) ?? {};
+  const outer = (answer as { result?: unknown } | null | undefined) ?? {};
+  const body = outer.result && typeof outer.result === "object" ? outer.result : outer;
+  const kinds = (body as { kinds?: unknown; nodeKinds?: unknown; entityKinds?: unknown; entityTypes?: unknown } | null | undefined) ?? {};
   const lists = [kinds.kinds, kinds.nodeKinds, kinds.entityKinds, kinds.entityTypes].flatMap((list) => (Array.isArray(list) ? list : list && typeof list === "object" ? Object.keys(list).map((name) => name) : []));
   return lists.some((entry) => entry === "bot" || (entry && typeof entry === "object" && ["kind", "name", "id"].some((key) => (entry as Record<string, unknown>)[key] === "bot")));
 }

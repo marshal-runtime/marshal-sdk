@@ -95,7 +95,7 @@ function rig(options: RigOptions = {}) {
         return { node: { id }, nodes: [{ id }] };
       }
       case "knowledge.schema":
-        return options.schema ?? { kinds: options.kinds ?? [] };
+        return options.schema ?? { source: "cloud", cloud: { status: "ok", caller: "user:omer" }, truncated: false, result: { ok: true, status: "ok", kinds: (options.kinds ?? []).map((kind) => ({ kind, group: "entity", count: 1 })) } };
       default:
         throw new Error(`unexpected ${capability}`);
     }
@@ -291,6 +291,8 @@ test("the memory card and actingAs go only when the extension's schema lists the
   assert.equal(lookalike.step, "A", "a field or an edge named bot is not the bot kind");
   const objects = await sent({ createFields: ["statedBy", "actingAs"], schema: { kinds: [{ kind: "bot" }] } });
   assert.equal(objects.step, "B");
+  const nestedLookalike = await sent({ createFields: ["statedBy", "actingAs"], schema: { result: { kinds: [{ kind: "person" }], edges: [{ kind: "bot" }] } } });
+  assert.equal(nestedLookalike.step, "A", "an edge named bot in the live answer is not the bot kind");
 });
 
 // The fence
