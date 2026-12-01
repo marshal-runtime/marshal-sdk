@@ -1047,9 +1047,20 @@ test("the no-link gap is raised before the record goes: when it fails, the answe
   assert.deepEqual(await r.context.runState.list("databot", "kit/promotion/"), []);
 });
 
-test("a plan's page rule may carry the id the consolidator copied from the previous page; it is ignored", () => {
+test("a plan's page rule may carry the id the consolidator copied from the previous page; it is ignored", async () => {
   const parsed = PlanSchema.safeParse({ ...plan([]), page: { rules: [{ id: "r1", replaces: "r1", text: "Check the newest partition first.", cites: ["m1"] }] } });
   assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+  // On a real page: a copied id that names another rule never wins over replaces.
+  const r = rig();
+  const p1 = r.seed(PATTERN, "load fails on Mondays");
+  await r.list("s1");
+  await r.apply(plan([], [rule("Check the loader first", [p1.id]), rule("Then the schedule", [p1.id])]), "s1");
+  r.advance(DAY);
+  r.seed(EPISODE, "a new episode");
+  await r.list("s2");
+  const again = await r.apply(plan([], [{ id: "r2", replaces: "r1", text: "Check the loader first, always", cites: [p1.id] }] as never), "s2");
+  assert.equal(again.pageWritten, true);
+  assert.deepEqual(JSON.parse(r.pageRow()!.content).rules.map((each: any) => [each.id, each.text]), [["r1", "Check the loader first, always"]]);
 });
 
 test("asking about a newer version closes the open question about the older one on the desk", async () => {
