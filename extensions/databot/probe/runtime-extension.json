@@ -41,7 +41,7 @@
           "effort": "low",
           "nativeTools": ["Read", "Grep", "Glob", "Bash"],
           "mcpServers": [],
-          "limits": { "maxTurns": 25, "maxBudgetUsd": 1, "timeoutMinutes": 10 }
+          "limits": { "maxTurns": 40, "maxBudgetUsd": 1, "timeoutMinutes": 10 }
         },
         "routine": "routines/probe.yaml",
         "task": "tasks/prober.md"
