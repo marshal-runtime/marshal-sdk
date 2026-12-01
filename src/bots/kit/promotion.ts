@@ -17,6 +17,8 @@ export const PROMOTE_OPTION = "Promote";
 export const KEEP_OPTION = "Keep in the bot";
 /** Who answers a question the owner left open for 14 days. */
 const EXPIRY_BY = "expiry after 14 days";
+/** Who answers a question about a pattern version that a newer question replaced. */
+const REPLACED_BY = "replaced by a newer question";
 
 /** One open promotion: the pattern and the version the owner was asked about. */
 export interface PendingPromotion {
@@ -88,6 +90,11 @@ export async function proposeTeam(
       return undefined;
     }
     if (entry && held.token === token) return undefined;
+    // The question about an older version is closed on the desk, so an answer to it is not silently dropped later.
+    if (entry && entry.status === "open") {
+      await context.runState.delete(bot, key);
+      await context.host.decisions.answer({ questionId: entry.id, choice: 1, text: KEEP_OPTION, route: "bot-kit", by: { name: REPLACED_BY } });
+    }
   }
   const entry = await context.host.decisions.record({
     kind: "question",

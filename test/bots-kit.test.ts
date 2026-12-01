@@ -33,6 +33,8 @@ interface BrainOptions {
   createReturns?: string;
   staleUpdate?: boolean;
   endless?: boolean;
+  /** `memory.list` pages count stored rows, retired ones included (the server's cursor, r4 N3). */
+  listRetired?: boolean;
 }
 
 /** An in-memory Brain extension: scoped listing with a cursor, keyed create, supersede, soft delete with a reason, versions. */
@@ -88,7 +90,7 @@ function brain(options: BrainOptions = {}) {
         if (options.endless) return { memories: [], nextOffset: Number(input.offset ?? 0) + 1 };
         const prefix = typeof input.scopePrefix === "string" ? input.scopePrefix : undefined;
         const scope = typeof input.scope === "string" ? input.scope : undefined;
-        const live = [...records.values()].filter((each) => !each.retiredAt && (input.alwaysOn === undefined || each.alwaysOn === input.alwaysOn) && (prefix ? each.scope === prefix || each.scope.startsWith(`${prefix}/`) : scope ? each.scope === scope : true));
+        const live = [...records.values()].filter((each) => (options.listRetired || !each.retiredAt) &&(input.alwaysOn === undefined || each.alwaysOn === input.alwaysOn) && (prefix ? each.scope === prefix || each.scope.startsWith(`${prefix}/`) : scope ? each.scope === scope : true));
         const offset = Number(input.offset ?? 0);
         const limit = Number(input.limit ?? 200);
         const memories = live.slice(offset, offset + limit);
@@ -613,6 +615,31 @@ test("a rehome copies the legacy row whole, not the 600-character cut the consol
   assert.equal(r.writes("memory.create")[0]!.input.content, `[re-homed] ${long}`);
 });
 
+test("a bad page seen by the job and then by the listing is one desk gap", async () => {
+  const r = rig();
+  r.seed(EPISODE, "an episode");
+  r.seed(PAGE, serializePlaybook(page()));
+  r.seed(PAGE, serializePlaybook(page()));
+  await assert.rejects(() => r.job("bot.consolidate"), /playbook page cannot be used/);
+  await assert.rejects(() => r.list(), (error: unknown) => (error as { code?: string }).code === "page_unreadable");
+  assert.equal(r.gaps.filter((text) => /cannot be trusted/.test(text)).length, 1);
+});
+
+test("the run record of a consolidator nobody waits on is dropped a minute after the session ends", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const r = rig();
+  r.seed(EPISODE, "an episode");
+  await r.list("owner-run");
+  r.plugin.onSessionEvent!("session.idle", {}, { id: "owner-run" } as unknown as SessionRecord, r.context);
+  t.mock.timers.tick(59_000);
+  const kept = await r.apply(plan([]), "owner-run");
+  assert.equal(kept.applied, true, "still there inside the grace period");
+  await r.list("owner-run2");
+  r.plugin.onSessionEvent!("session.idle", {}, { id: "owner-run2" } as unknown as SessionRecord, r.context);
+  t.mock.timers.tick(60_000);
+  await assert.rejects(() => r.apply(plan([]), "owner-run2"), /Call marshal.bots.memory.list first/);
+});
+
 test("a session lists once: listing again after two failed plans does not reopen the run", async () => {
   const r = rig();
   r.seed(EPISODE, "an episode");
@@ -812,6 +839,20 @@ test("a settled question is remembered: a kept version is not asked again, a pro
   assert.equal(teamWrites(promoted), 1);
 });
 
+test("asking about a newer version closes the open question about the older one on the desk", async () => {
+  const r = rig();
+  r.seed(PATTERN, "p");
+  const { p1 } = await proposal(r, "s1");
+  r.records.get(p1.id)!.version = 2;
+  await proposal(r, "s2");
+  const [older, newer] = [...r.entries.values()];
+  assert.equal(older!.status, "answered");
+  assert.equal(older!.answer?.by.name, "replaced by a newer question");
+  assert.equal(newer!.status, "open");
+  assert.equal(newer!.ref, `bot-promotion:zyg/databot:${p1.id}:v2`);
+  assert.equal(teamWrites(r), 0);
+});
+
 test("two settles of one answer at once write one team memory", async () => {
   const r = rig();
   r.seed(PATTERN, "p");
@@ -973,6 +1014,17 @@ test("a consolidator session's prompt holds no memory block: only the rows memor
   await memory.warm(session, () => undefined, "consolidate the bot's memory");
   assert.equal(memory.promptContext(session), undefined);
   assert.equal(b.calls.filter((each) => each.capability === "memory.list" || each.capability === "memory.search").length, 0, "nothing was read for the prompt");
+});
+
+test("the page is found behind a first server page of retired rows", async () => {
+  const b = brain({ listRetired: true });
+  for (let index = 0; index < 6; index++) b.seed(PAGE, "an old planted row", { retiredAt: "2026-12-01T00:00:00.000Z" });
+  b.seed(PAGE, serializePlaybook(page({ rules: [{ id: "r1", text: "Check the loader first", cites: ["p"], recurred: 2 }] })));
+  const problems: string[] = [];
+  const store = botMemoryStore(b.call, { workspace: "zyg", bot: "databot", owner: OWNER, role: "work", onOpeningProblem: (reason) => problems.push(reason) });
+  const opening = await store.opening!();
+  assert.equal(opening.length, 1, JSON.stringify(problems));
+  assert.match(opening[0]!.text, /Check the loader first/);
 });
 
 test("a page over the playbook's limits is not rendered", async () => {

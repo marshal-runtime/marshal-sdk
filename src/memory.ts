@@ -861,7 +861,8 @@ export class HostMemory {
       // nothing chosen for the previous viewer is rendered even when no new choice can be made this turn.
       const viewer = viewerConfirmed ? this.viewerOf(personal) : UNCONFIRMED;
       if (session && viewerConfirmed && this.relevant.has(session.id) && this.relevantViewer.get(session.id) !== viewer) this.relevant.delete(session.id);
-      if (session && scopes.length > 0) await this.chooseRelevant(session, task, log, viewer);
+      // A session whose stores never enter the prompt (a bot's consolidator) has nothing to choose, so no planner call is made.
+      if (session && scopes.length > 0 && this.promptStoresOf(session).length > 0) await this.chooseRelevant(session, task, log, viewer);
       return;
     }
     // Homes are read side by side: a slow Brain of one home does not hold up the other.
