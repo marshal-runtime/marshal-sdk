@@ -635,6 +635,37 @@ test("a retire against a row the plan merges runs after the merge and names the 
   assert.equal(failing.deletes.length, 0);
 });
 
+test("a retire waiting on a promote runs after it and after a plain retire, which keeps its place", async () => {
+  const r = rig();
+  const older = r.seed(EPISODE, "the hourly test fails on a cold cache");
+  const stale = r.seed(EPISODE, "an old note");
+  const fresh = r.seed(EPISODE, "a fresh note");
+  const a = r.seed(EPISODE, "run scheduled__2026-11-01T00:00:00+00:00 the cache was cold");
+  const b = r.seed(EPISODE, "incident INC-7 the cache was cold again");
+  await r.list();
+  const out = await r.apply(plan([
+    { op: "retire", id: older.id, newerId: a.id },
+    { op: "retire", id: stale.id, newerId: fresh.id },
+    { op: "promote", ids: [a.id, b.id], fact: "A cold cache fails the hourly test" },
+  ]));
+  assert.equal(out.applied, true);
+  const promote = out.receipts.find((receipt: { kind: string }) => receipt.kind === "promote");
+  assert.deepEqual(r.deletes.map((each) => each.id), [stale.id, b.id, older.id]);
+  assert.equal(r.deletes[2]!.reason, `replaced by the newer row ${a.id}, now in ${promote.created} (nightly consolidation)`);
+});
+
+test("a retire may name a newer legacy row the plan re-homes", async () => {
+  const r = rig();
+  const older = r.seed(EPISODE, "older");
+  const legacy = r.seed(SLICE, "a newer note saved before tiers", { links: [] });
+  await r.list();
+  const out = await r.apply(plan([{ op: "retire", id: older.id, newerId: legacy.id }, { op: "rehome", id: legacy.id }], [rule("The note holds", [legacy.id])]));
+  const rehome = out.receipts.find((receipt: { kind: string }) => receipt.kind === "rehome");
+  assert.equal(out.receipts.find((receipt: { kind: string }) => receipt.kind === "retire").ok, true);
+  assert.deepEqual(r.deletes.map((each) => each.id), [legacy.id, older.id]);
+  assert.match(r.deletes[1]!.reason!, new RegExp(`now in ${rehome.created}`));
+});
+
 test("apply writes nothing while the Brain's signed-in person is not the owner, and says so on the desk", async () => {
   const r = rig();
   const a = r.seed(EPISODE, "a");

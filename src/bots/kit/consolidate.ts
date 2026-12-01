@@ -362,7 +362,7 @@ export async function applyForConsolidator(
         let reason = `replaced by the newer row ${op.newerId} (nightly consolidation)`;
         if (via !== undefined) {
           const pattern = made.get(via);
-          // The op that carries the newer row failed: nothing newer stands, so the row stays.
+          // The op that carries the newer row failed, so the pattern this retire points at was never written: the row stays.
           if (!pattern) throw coded(`the newer row ${op.newerId} was not carried into a pattern (op ${via} failed)`, "newer_failed");
           reason = `replaced by the newer row ${op.newerId}, now in ${pattern} (nightly consolidation)`;
         }
