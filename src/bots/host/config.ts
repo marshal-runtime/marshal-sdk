@@ -26,6 +26,22 @@ export const BotsConfigSchema = z
       })
       .strict(),
     link: z.object({ tokenFile: absolute, port: z.number().int().min(0).max(65535).optional(), bind: z.string().min(1).optional() }).strict().optional(),
+    /** v3 C8: a Slack-enabled bot's token files (never the tokens), its allow-list and its channel's privacy. */
+    slack: z
+      .record(
+        z.string(),
+        z
+          .object({
+            botTokenFile: absolute,
+            appTokenFile: absolute,
+            allow: z.array(z.string().email().max(256)).max(64).optional(),
+            channel: z.enum(["private", "public"]).optional(),
+          })
+          .strict(),
+      )
+      .optional(),
+    /** v3 C8: the host-wide nightly consolidation schedule (five-field cron, UTC). */
+    consolidate: z.object({ schedule: z.string().regex(/^\S+(\s+\S+){4}$/u, "must be a five-field cron expression") }).strict().optional(),
     /** Test-only knobs; the host logs a warning per key it applies. */
     overrides: z
       .object({
@@ -33,6 +49,8 @@ export const BotsConfigSchema = z
         fixtures: z.record(z.string(), z.object({ snapshot: absolute.optional() }).strict()).optional(),
         /** Start the scheduler with the host (default true). */
         scheduler: z.boolean().optional(),
+        /** A bot's owner for this run (r4 N9.2): negative tests run with another address as the owner. */
+        owner: z.record(z.string(), z.string().email().max(256)).optional(),
       })
       .strict()
       .optional(),

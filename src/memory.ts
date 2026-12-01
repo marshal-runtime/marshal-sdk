@@ -76,6 +76,8 @@ export interface BrainMemory {
   access?: string[];
   /** The record's version, when the route returns it: a promotion is bound to the version it was asked about. */
   version?: number;
+  /** When the row was retired, when the route returns it: a create answered with a retired row is not a new row. */
+  retiredAt?: string;
   /** The home of the store it was read from or written to (set by the host when the session's store has one). */
   home?: MemoryHome;
 }

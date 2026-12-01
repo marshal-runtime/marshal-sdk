@@ -168,9 +168,21 @@ const OPERATIONS: Record<string, { title: string; description: string; caller: C
 export function createBotsProvider(
   api: BotsApi,
   extra: Readonly<Record<string, BotOperation>> = {},
-  options: { reserved?: readonly string[]; roleOf?: (sessionId: string | undefined) => BotRole | undefined; context?: () => BotHostContext } = {},
+  options: {
+    reserved?: readonly string[];
+    roleOf?: (sessionId: string | undefined) => BotRole | undefined;
+    /** The running host's context, once it exists (a call before then waits). */
+    context?: () => Promise<BotHostContext>;
+    /** Whether a bot of this host has that id (an owner operation's `bot` is checked before `run`). */
+    hasBot?: (bot: string) => boolean;
+    /** Why a plugin operation is off (its plugin failed to start), or undefined. */
+    offline?: (name: string) => string | undefined;
+  } = {},
 ): CapabilityProvider {
-  for (const name of Object.keys(extra)) if (name in OPERATIONS) throw new Error(`Plugin operation ${name} repeats a built-in one.`);
+  for (const name of Object.keys(extra)) {
+    if (name in OPERATIONS) throw new Error(`Plugin operation ${name} repeats a built-in one.`);
+    if (!name.startsWith("marshal.bots.")) throw new Error(`Plugin operation ${name} must start with marshal.bots.`);
+  }
   const reserved = options.reserved ?? [];
   const all: Record<string, { title: string; description: string; risk: "low" | "medium"; input: Json; output: Json }> = { ...OPERATIONS, ...extra };
   const descriptors = Object.entries(all).map(([name, spec]) => ({
@@ -199,16 +211,20 @@ export function createBotsProvider(
       const callerBot = api.botOfSession(caller);
       try {
         if (plugin) {
+          const off = options.offline?.(name);
+          if (off) return { output: { success: false, error: off } };
           if (!options.context) throw new Error(`${name} needs the running bot host.`);
-          const context = options.context();
           if (plugin.caller === "owner") {
             if (callerBot) return { output: { success: false, error: `${name} is for the host and the bot's owner, not for bot sessions.` } };
-            return { output: { success: true, ...(await plugin.run({ ...(typeof given.bot === "string" ? { bot: given.bot } : {}), ...(caller ? { sessionId: caller } : {}), by: caller ?? "host", input: given }, context)) } };
+            if (given.bot !== undefined && (typeof given.bot !== "string" || !(options.hasBot?.(given.bot) ?? false))) throw new Error(`No bot ${String(given.bot)} on this host.`);
+            const hostContext = await options.context();
+            return { output: { success: true, ...(await plugin.run({ ...(typeof given.bot === "string" ? { bot: given.bot } : {}), ...(caller ? { sessionId: caller } : {}), by: caller ?? "host", input: given }, hostContext)) } };
           }
           if (!callerBot) return { output: { success: false, error: `${name} is for bot sessions only; this caller carries no bot label.` } };
           const role = options.roleOf?.(caller) ?? "work";
-          if (plugin.roles && !plugin.roles.includes(role)) return { output: { success: false, error: `${name} is not for a ${role} session.` } };
-          return { output: { success: true, ...(await plugin.run({ bot: callerBot, ...(caller ? { sessionId: caller } : {}), by: caller ?? callerBot, input: given }, context)) } };
+          if (!plugin.roles?.includes(role)) return { output: { success: false, error: `${name} is not for a ${role} session.` } };
+          const hostContext = await options.context();
+          return { output: { success: true, ...(await plugin.run({ bot: callerBot, ...(caller ? { sessionId: caller } : {}), by: caller ?? callerBot, input: given }, hostContext)) } };
         }
         if (spec.caller === "owner") {
           if (callerBot) return { output: { success: false, error: `${name} is for the host and the bot's owner, not for bot sessions.` } };
