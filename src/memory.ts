@@ -122,6 +122,8 @@ export interface BrainMemoryRoute {
     statedSessionId?: string;
     /** `bot:<workspace>/<id>` (v3 §1.4 step B): sent only when the extension and the Brain both offer it. */
     actingAs?: string;
+    /** A bot slice route only, set by the host (never reachable from model input): a re-homed copy of a pre-v3 row, exempt from the link rule. */
+    rehomed?: true;
   }): Promise<BrainMemory>;
   /**
    * `links` replaces the memory's whole link set. `scopes`: the session's scopes. The Brain's `scopes` is not a filter

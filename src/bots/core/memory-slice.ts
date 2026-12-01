@@ -14,6 +14,7 @@ import {
   type MemoryStore,
 } from "../../memory.js";
 import type { SessionRecord } from "../../session-store.js";
+import { parsePlaybook, type PlaybookPage } from "./playbook/index.js";
 import { BOT_LABEL, BOT_MEMORY_TIERS, BOT_ROLE_LABEL, BOT_ROLES, type BotMemoryTier, type BotRole } from "../types.js";
 
 /** The refusal a bot session gets for a preference, a decision, an always-on memory or a write outside its tiers. */
@@ -72,6 +73,14 @@ export function normalizeNodeId(id: string): string {
   }
 }
 
+/** What the page scope holds: nothing, exactly one owner-only row that is a valid `bot-playbook/v1`, or something to distrust. */
+export type PageRead = { state: "none" } | { state: "ok"; row: BrainMemory; page: PlaybookPage } | { state: "bad"; problem: string };
+
+/** The playbook as the lines of a session's opening memory entry (the page's rules, each with its id so a correction can cite it). */
+export function renderPlaybook(page: PlaybookPage): string {
+  return [`Your playbook (rules your past runs distilled; to correct one, save an episode that cites its id):`, ...page.rules.map((rule) => `- [${rule.id}] ${rule.text}`)].join("\n");
+}
+
 interface SliceContext {
   call: BrainCall;
   workspace: string;
@@ -79,6 +88,8 @@ interface SliceContext {
   owner: string;
   role: BotRole;
   now: () => number;
+  /** Told once per store (a host start) when the playbook page cannot be trusted. */
+  onOpeningProblem?: (reason: string) => void;
 }
 
 const KNOWN_ROLE = new Set<string>(BOT_ROLES);
@@ -154,7 +165,9 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     }
     if (typeof record.scope !== "string" || !inSlice(record.scope) || !visible(record, true)) throw refuse(BOT_FENCE_REFUSAL);
     const tier = tierOf(record.scope);
-    if (!tier || !writable[context.role].includes(tier)) throw refuse(BOT_FENCE_REFUSAL);
+    // A row in the bare slice (written before tiers existed) belongs to no tier; only the consolidator re-homes and retires it.
+    const legacy = !tier && record.scope === slice && context.role === "consolidator";
+    if (!legacy && (!tier || !writable[context.role].includes(tier))) throw refuse(BOT_FENCE_REFUSAL);
     return record;
   };
 
@@ -209,16 +222,45 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     }
   };
 
+  /**
+   * The page scope read raw, before the read filter: it is the page only when it holds exactly one live row, that row is
+   * the owner's alone and it parses as `bot-playbook/v1` (r4 N1: a planted row beside the real one is not silently dropped).
+   */
+  const pageRead = async (): Promise<PageRead> => {
+    const rows = await inner.list({ scope: tierScopes.page, limit: 5 });
+    if (rows.length === 0) return { state: "none" };
+    if (rows.length > 1) return { state: "bad", problem: `the page scope holds ${rows.length} rows` };
+    const row = rows[0]!;
+    if (!ownerOnlyAccess(row.access, context.owner)) return { state: "bad", problem: "the page row is readable by more than its owner" };
+    const parsed = parsePlaybook(row.content);
+    if (!parsed.ok) return { state: "bad", problem: `the page row is not a bot-playbook/v1 page: ${parsed.reasons[0] ?? "unreadable"}` };
+    return { state: "ok", row, page: parsed.page };
+  };
+  let problemTold = false;
+  const opening = async (): Promise<{ id: string; text: string }[]> => {
+    if (context.role === "consolidator") return [];
+    const read = await pageRead();
+    if (read.state === "ok") return [{ id: read.row.id, text: renderPlaybook(read.page) }];
+    if (read.state === "bad" && !problemTold) {
+      problemTold = true;
+      context.onOpeningProblem?.(read.problem);
+    }
+    return [];
+  };
+
   const route: BrainMemoryRoute = {
     ...inner,
     create: async (input) => {
       if (context.role === "chat") throw refuse(BOT_ROLE_REFUSAL);
+      const { rehomed, ...given } = input;
+      input = given;
+      if (rehomed && (context.role !== "consolidator" || input.scope !== tierScopes.pattern)) throw refuse();
       if (input.category === "preference" || input.category === "decision" || input.alwaysOn === true) throw refuse();
       const tier = input.scope === slice ? defaultTier[context.role] : tierOf(input.scope);
       if (!tier || (input.scope !== slice && input.scope !== tierScopes[tier]) || !writable[context.role].includes(tier)) throw refuse();
       let supersedes: string | undefined;
       if (input.supersedes) supersedes = (await fenced(input.supersedes))!.id;
-      if (tier !== "page") await requireLink(input.links);
+      if (tier !== "page" && !rehomed) await requireLink(input.links);
       const reached = await step();
       const fields = (await inner.createFields?.()) ?? new Set<string>();
       return writeRefused(() =>
@@ -274,7 +316,7 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
         }
       : {}),
   };
-  return { route, step, stats };
+  return { route, step, stats, pageRead, opening };
 }
 
 /** What a bot session's memory store adds to `MemoryStore`: the authorship step reached and the foreign rows its reads dropped. */
@@ -283,6 +325,8 @@ export interface BotMemoryStore extends MemoryStore {
   step(): Promise<BotAuthorStep>;
   /** In-slice rows a read dropped because their access is not the owner's alone (r4 N1). */
   foreignRows(): number;
+  /** The playbook page as the page scope holds it, read raw (the consolidator's previous page, and what `opening` shows). */
+  page(): Promise<PageRead>;
 }
 
 /**
@@ -293,12 +337,12 @@ export interface BotMemoryStore extends MemoryStore {
  */
 export function botMemoryStore(
   call: BrainCall,
-  input: { workspace: string; bot: string; owner: string; role?: BotRole; describe?: BrainDescribe; now?: () => number },
+  input: { workspace: string; bot: string; owner: string; role?: BotRole; describe?: BrainDescribe; now?: () => number; onOpeningProblem?: (reason: string) => void },
 ): BotMemoryStore {
   const role = input.role ?? "work";
-  const { route, step, stats } = sliceRoute(
+  const { route, step, stats, pageRead, opening } = sliceRoute(
     brainCapabilityRoute("brain:workspace", call, { home: "workspace", ...(input.describe ? { describe: input.describe } : {}), ...(input.now ? { now: input.now } : {}) }),
-    { call, workspace: input.workspace, bot: input.bot, owner: input.owner, role, now: input.now ?? Date.now },
+    { call, workspace: input.workspace, bot: input.bot, owner: input.owner, role, now: input.now ?? Date.now, ...(input.onOpeningProblem ? { onOpeningProblem: input.onOpeningProblem } : {}) },
   );
   const writeScope = role === "work" ? "episode" : role === "consolidator" ? "pattern" : undefined;
   return {
@@ -306,8 +350,10 @@ export function botMemoryStore(
     route,
     scopes: [workspaceScope(input.workspace), botSliceScope(input.workspace, input.bot), botTierScope(input.workspace, input.bot, "episode"), botTierScope(input.workspace, input.bot, "pattern")],
     ...(writeScope ? { writeScope } : {}),
+    ...(role === "consolidator" ? {} : { opening }),
     step,
     foreignRows: () => stats.foreign,
+    page: pageRead,
   };
 }
 
@@ -324,6 +370,8 @@ export function botMemoryStores(
     botOf?: (session: SessionRecord | undefined) => string | undefined;
     roleOf?: (session: SessionRecord | undefined) => BotRole | undefined;
     describe?: BrainDescribe;
+    /** The playbook page of a bot cannot be trusted (once per bot and host start). */
+    onOpeningProblem?: (bot: string, reason: string) => void;
   },
 ): NonNullable<MemoryOptions["store"]> {
   const botOf = input.botOf ?? ((session: SessionRecord | undefined) => session?.labels?.[BOT_LABEL]);
@@ -343,7 +391,14 @@ export function botMemoryStores(
     const key = `${bot}\u0000${role}`;
     let store = held.get(key);
     if (!store) {
-      store = botMemoryStore(call, { workspace: input.workspace, bot, owner: input.ownerOf(bot), role, ...(input.describe ? { describe: input.describe } : {}) });
+      store = botMemoryStore(call, {
+        workspace: input.workspace,
+        bot,
+        owner: input.ownerOf(bot),
+        role,
+        ...(input.describe ? { describe: input.describe } : {}),
+        ...(input.onOpeningProblem ? { onOpeningProblem: (reason: string) => input.onOpeningProblem!(bot, reason) } : {}),
+      });
       held.set(key, store);
     }
     return [store];
