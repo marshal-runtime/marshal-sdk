@@ -1006,6 +1006,25 @@ test("an answer that keeps failing is retried for a day, then dropped with a gap
 
 test("a settle that removed its record and then failed does not bring the record back", async () => {
   const r = rig();
+  const row = r.seed(PATTERN, "load fails on Mondays");
+  await proposal(r, "s1");
+  await r.plugin.start!(r.context);
+  const question = [...r.entries.values()][0]!;
+  await r.context.host.decisions.answer({ questionId: question.id, choice: 0, route: "slack" });
+  // The pattern changed after the question: the settle deletes the record, then its re-ask on the desk fails.
+  r.records.get(row.id)!.version = 2;
+  const decisions = r.context.host.decisions;
+  const record = decisions.record.bind(decisions);
+  (decisions as { record: typeof record }).record = async () => {
+    throw new Error("the desk is down");
+  };
+  await pollPromotions(r.context, "databot", () => botMemoryStore(r.call, { workspace: "zyg", bot: "databot", owner: OWNER, role: "consolidator" }));
+  (decisions as { record: typeof record }).record = record;
+  assert.deepEqual(await r.context.runState.list("databot", "kit/promotion/"), [], "the re-ask deleted it; the catch does not put it back");
+});
+
+test("the no-link gap is raised before the record goes: when it fails, the answer stays and is settled on the next poll", async () => {
+  const r = rig();
   r.seed(PATTERN, "load fails on Mondays", { links: [{ nodeId: "mem_abc" }] });
   await proposal(r, "s1");
   await r.plugin.start!(r.context);
@@ -1020,8 +1039,28 @@ test("a settle that removed its record and then failed does not bring the record
     }
     return gap(bot, text);
   };
-  await pollPromotions(r.context, "databot", () => botMemoryStore(r.call, { workspace: "zyg", bot: "databot", owner: OWNER, role: "consolidator" }));
-  assert.deepEqual(await r.context.runState.list("databot", "kit/promotion/"), [], "the unlinked settle deleted it; the catch does not put it back");
+  const store = () => botMemoryStore(r.call, { workspace: "zyg", bot: "databot", owner: OWNER, role: "consolidator" });
+  assert.equal(await pollPromotions(r.context, "databot", store), 0);
+  assert.equal((await r.context.runState.list("databot", "kit/promotion/")).length, 1, "kept until the owner is told");
+  assert.equal(await pollPromotions(r.context, "databot", store), 1);
+  assert.equal(r.gaps.filter((each) => /no link the Brain can open/.test(each)).length, 1);
+  assert.deepEqual(await r.context.runState.list("databot", "kit/promotion/"), []);
+});
+
+test("a plan's page rule may carry the id the consolidator copied from the previous page; it is ignored", async () => {
+  const parsed = PlanSchema.safeParse({ ...plan([]), page: { rules: [{ id: "r1", replaces: "r1", text: "Check the newest partition first.", cites: ["m1"] }] } });
+  assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+  // On a real page: a copied id that names another rule never wins over replaces.
+  const r = rig();
+  const p1 = r.seed(PATTERN, "load fails on Mondays");
+  await r.list("s1");
+  await r.apply(plan([], [rule("Check the loader first", [p1.id]), rule("Then the schedule", [p1.id])]), "s1");
+  r.advance(DAY);
+  r.seed(EPISODE, "a new episode");
+  await r.list("s2");
+  const again = await r.apply(plan([], [{ id: "r2", replaces: "r1", text: "Check the loader first, always", cites: [p1.id] }] as never), "s2");
+  assert.equal(again.pageWritten, true);
+  assert.deepEqual(JSON.parse(r.pageRow()!.content).rules.map((each: any) => [each.id, each.text]), [["r1", "Check the loader first, always"]]);
 });
 
 test("asking about a newer version closes the open question about the older one on the desk", async () => {

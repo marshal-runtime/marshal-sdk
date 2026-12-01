@@ -109,7 +109,7 @@ const PLAN_INPUT = json({
           properties: {
             rules: {
               type: "array",
-              items: { type: "object", additionalProperties: false, required: ["replaces", "text", "cites"], properties: { replaces: { type: ["string", "null"] }, text: { type: "string", maxLength: 300 }, cites: { type: "array", minItems: 1, items: ID } } },
+              items: { type: "object", additionalProperties: false, required: ["replaces", "text", "cites"], properties: { id: { type: "string", description: "Ignored: the host numbers rules; replaces keeps a rule's id." }, replaces: { type: ["string", "null"] }, text: { type: "string", maxLength: 300 }, cites: { type: "array", minItems: 1, items: ID } } },
             },
           },
         },

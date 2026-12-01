@@ -224,9 +224,10 @@ async function settleHeld(context: BotHostContext, store: (bot: string) => BotMe
   } catch (error) {
     if ((error as { code?: unknown }).code === PATTERN_CHANGED) return reask();
     if ((error as { code?: unknown }).code === PROMOTION_UNLINKED) {
+      // Told first, so the owner hears that the pattern needs a link even when the bookkeeping after it fails.
+      await context.gap(bot, `A promotion for ${bot} was approved, but pattern ${pending.patternId} has no link the Brain can open, so nothing was shared. Link it to the DAG, table or file it is about; the next consolidation can propose it again.`);
       await markSettled(context, bot, pending, "unlinked", linksOf(pattern.links));
       await context.runState.delete(bot, key);
-      await context.gap(bot, `A promotion for ${bot} was approved, but pattern ${pending.patternId} has no link the Brain can open, so nothing was shared. Link it to the DAG, table or file it is about; the next consolidation can propose it again.`);
       return { settled: true, promoted: false, reason: "no link the Brain can open" };
     }
     throw error;
@@ -257,7 +258,8 @@ export async function pollPromotions(context: BotHostContext, bot: string, store
           // The record as it is now: the settle may have deleted it or flagged it before it failed.
           const now = await context.runState.get(bot, key);
           if (!isPending(now)) continue;
-          const firstFailedAt = now.firstFailedAt ?? context.now().toISOString();
+          // An unreadable stamp (a hand-edited state file) counts from now, so the answer is still given up a day later.
+          const firstFailedAt = now.firstFailedAt && Number.isFinite(Date.parse(now.firstFailedAt)) ? now.firstFailedAt : context.now().toISOString();
           if (context.now().getTime() - Date.parse(firstFailedAt) >= SETTLE_GIVE_UP_MS) {
             // Told before the record goes, so the owner hears of it whenever it goes.
             await context.gap(bot, `An approved promotion for ${bot} (pattern ${now.patternId}) could not be settled for a day and was dropped: ${why}. Nothing was shared; the next consolidation may propose it again.`);
