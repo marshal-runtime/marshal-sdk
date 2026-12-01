@@ -10,6 +10,11 @@
 // layer they reach, and their declarations. The only packages left external are the ones the host already has:
 // `@marshal/agent-runtime-claude` and `zod` at runtime, `@anthropic-ai/claude-agent-sdk` for types. They are peers, so
 // the host's own copies (its own patched runtime packs) are the ones used. Any other external import fails the pack.
+//
+// A fifth entry, `@marshal/sdk/bots` (bots v3 Z1), holds the bot core (types, manifest parsing, ledger, run state,
+// budget, KPIs, report card, memory slice, desk route, prompt layer) for a host that runs bot units on its own engine.
+// It is built apart, with everything but the peers bundled in (`@marshal/runtime`, `yaml`: a host such as zyg-agents
+// has neither), and the pack fails if it reaches the SDK's host (`createMarshalHost`) or the bot host.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -28,6 +33,10 @@ const entries = {
   "session-server": "src/session-server.ts",
   "session-prompt": "src/session-prompt.ts",
 };
+// Built in its own pass (no shared chunks with the entries above), every package but the peers bundled.
+const portableEntries = { bots: "src/bots/portable.ts" };
+// Modules the bots entry must never reach: they start a host, a scheduler or a model.
+const hostModules = ["src/host.ts", "src/bots/host/bot-host.ts", "src/bots/host/claude-launch.ts"];
 // Bundled, not a peer: the session prompt is the text of the SDK's own pin of the prompt package, whatever the host has.
 const bundled = ["@marshal/agent-runtime-prompt"];
 const bundledResolver = {
@@ -68,6 +77,33 @@ const builtins = new Set((await import("node:module")).builtinModules);
 const stray = [...external].filter((name) => !builtins.has(name) && !Object.keys(peers).some((peer) => name === peer || name.startsWith(`${peer}/`)));
 if (stray.length) throw new Error(`The agent port reaches packages a host does not provide: ${stray.join(", ")}`);
 
+const portable = await build({
+  entryPoints: Object.fromEntries(Object.entries(portableEntries).map(([name, source]) => [name, path.join(root, source)])),
+  outdir: path.join(stage, "dist"),
+  bundle: true,
+  format: "esm",
+  platform: "node",
+  target: "node22",
+  external: Object.keys(peers).flatMap((peer) => [peer, `${peer}/*`]),
+  // A bundled CommonJS dependency may call require() on a Node built-in from ESM output.
+  banner: { js: 'import { createRequire as __marshalCreateRequire } from "node:module"; const require = __marshalCreateRequire(import.meta.url);' },
+  metafile: true,
+  logLevel: "warning",
+});
+const portableInputs = Object.keys(portable.metafile.inputs).map((input) => path.relative(root, path.resolve(process.cwd(), input)));
+const reachedHost = hostModules.filter((module) => portableInputs.includes(module));
+if (reachedHost.length) throw new Error(`@marshal/sdk/bots reaches the host: ${reachedHost.join(", ")}`);
+const portableStray = [
+  ...new Set(
+    Object.values(portable.metafile.outputs)
+      .flatMap((output) => output.imports)
+      .filter((entry) => entry.external && !entry.path.startsWith("node:") && !builtins.has(entry.path) && !Object.keys(peers).some((peer) => entry.path === peer || entry.path.startsWith(`${peer}/`)))
+      .map((entry) => entry.path),
+  ),
+];
+if (portableStray.length) throw new Error(`@marshal/sdk/bots reaches packages a host does not provide: ${portableStray.join(", ")}`);
+const allEntries = { ...entries, ...portableEntries };
+
 // Declarations: tsc writes every file of the closure (the desktop-only typings of the provider layer report errors but
 // still emit); only the files the two entries reach are packed.
 const declarations = path.join(stage, "declarations");
@@ -77,7 +113,7 @@ try {
     [
       path.join(root, "node_modules", "typescript", "bin", "tsc"),
       "--ignoreConfig",
-      ...Object.values(entries),
+      ...Object.values(allEntries),
       "--declaration",
       "--emitDeclarationOnly",
       "--outDir",
@@ -106,7 +142,7 @@ try {
 }
 // A provider-layer module tsc could not declare (desktop-only typings) is packed as an empty module: its types read as
 // `any` in a host with skipLibCheck. The two entries themselves must be declared.
-const entryDeclarations = Object.values(entries).map((source) => path.join(declarations, source.replace(/\.ts$/, ".d.ts")));
+const entryDeclarations = Object.values(allEntries).map((source) => path.join(declarations, source.replace(/\.ts$/, ".d.ts")));
 for (const file of entryDeclarations) if (!fs.existsSync(file)) throw new Error(`tsc wrote no declaration ${path.relative(declarations, file)}`);
 const reached = new Set();
 const pending = [...entryDeclarations];
@@ -136,10 +172,10 @@ fs.rmSync(declarations, { recursive: true, force: true });
 const manifest = {
   name: sdk.name,
   version: `${sdk.version}-port.${sha.slice(0, 7)}`,
-  description: "The Marshal SDK's Claude agent port, session store, session marshal server and default session prompt, for hosts that bring their own runtime packs.",
+  description: "The Marshal SDK's Claude agent port, session store, session marshal server, default session prompt and bot core, for hosts that bring their own runtime packs.",
   type: "module",
   exports: Object.fromEntries(
-    Object.entries(entries).map(([name, source]) => [
+    Object.entries(allEntries).map(([name, source]) => [
       `./${name}`,
       { types: `./types/${source.replace(/\.ts$/, ".d.ts")}`, import: `./dist/${name}.js` },
     ]),
