@@ -91,6 +91,8 @@ export function configPathProblems(config: BotsConfig, readRoots: readonly strin
   const guarded: [string, string | undefined][] = [
     ["stateRoot", config.stateRoot],
     ["claude.tokenFile", config.claude.tokenFile],
+    // Every bot session's transcripts, chat turns of other senders included, and the CLI's own state.
+    ["claude.configDir", config.claude.configDir],
     ["link.tokenFile", config.link?.tokenFile],
     ["brain.credentialsFile", config.brain?.credentialsFile],
     ...Object.entries(config.slack ?? {}).flatMap(([bot, slack]): [string, string][] => [
@@ -103,8 +105,9 @@ export function configPathProblems(config: BotsConfig, readRoots: readonly strin
     if (!value) continue;
     const real = realPathOf(value);
     const root = readRoots.find((candidate) => {
-      const base = realPathOf(candidate);
-      return real === base || real.startsWith(`${base}${path.sep}`);
+      const relative = path.relative(realPathOf(candidate), real);
+      // path.relative also answers for a root of "/" (a prefix test on `${base}/` would not).
+      return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
     });
     if (root) problems.push(`${label} (${value}) is under the read root ${root}; a bot session could read it.`);
   }

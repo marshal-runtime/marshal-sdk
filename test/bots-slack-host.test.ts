@@ -151,6 +151,11 @@ test("N6: a token file, the state root or the credentials under a read root stop
   assert.equal(configPathProblems({ ...bad.config, stateRoot: path.join(link, "state") }, [bad.workspace]).filter((line) => line.startsWith("stateRoot")).length, 1, "links are resolved");
   await assert.rejects(createBotHost({ config: bad.config, query: backend([]).query, kit: false, startScheduler: false, env: {} }), /under the read root/);
 
+  // SF6: the Claude config dir holds every session's transcripts; a read root of "/" contains everything.
+  const inside = { ...bad.config, claude: { ...bad.config.claude, configDir: path.join(bad.workspace, "claude-home") } };
+  assert.equal(configPathProblems(inside, [bad.workspace]).filter((line) => line.startsWith("claude.configDir")).length, 1);
+  assert.equal(configPathProblems(bad.config, ["/"]).filter((line) => line.startsWith("claude.configDir")).length, 1, "a root of / is handled");
+
   const good = setup();
   assert.deepEqual(configPathProblems(good.config, [good.workspace, path.join(good.config.outRoot, "fx")]), []);
 });

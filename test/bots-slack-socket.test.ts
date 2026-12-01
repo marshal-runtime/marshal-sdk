@@ -86,3 +86,60 @@ test("a failed apps.connections.open retries with backoff", async () => {
   assert.deepEqual(waits, [5, 10]);
   assert.equal(sockets.length, 1);
 });
+
+test("SF3: the backoff resets only on hello: a socket that opens and closes at once waits before reconnecting", async () => {
+  const slack = new FakeSlack();
+  const api = new SlackApi({ botToken: "b", appToken: "a", transport: slack.transport });
+  const waits: number[] = [];
+  const sockets: FakeSocket[] = [];
+  const socket = new SocketModeClient({ api, log: () => undefined, backoffMs: [5, 10, 20], sleep: async (ms) => void waits.push(ms), connect: () => (sockets.push(new FakeSocket()), sockets.at(-1)!), handlers: {} });
+  await socket.start();
+  sockets[0]!.close();
+  await settle();
+  sockets[1]!.close();
+  await settle();
+  assert.deepEqual(waits, [5, 10], "two connections that never saw hello wait, with growing backoff");
+  sockets[2]!.push({ type: "hello", num_connections: 1 });
+  sockets[2]!.close();
+  await settle();
+  assert.deepEqual(waits, [5, 10], "after hello a close reconnects at once");
+  sockets[3]!.close();
+  await settle();
+  assert.deepEqual(waits, [5, 10, 5], "and the backoff began again from the first step");
+  socket.stop();
+});
+
+test("SF3: a connection that goes quiet is pinged at half the limit and replaced at the limit", async () => {
+  const slack = new FakeSlack();
+  const api = new SlackApi({ botToken: "b", appToken: "a", transport: slack.transport });
+  const sockets: (FakeSocket & { pings: number; terminated: boolean })[] = [];
+  let clock = 0;
+  const make = () => {
+    const created = new FakeSocket() as FakeSocket & { pings: number; terminated: boolean; ping(): void; terminate(): void };
+    created.pings = 0;
+    created.terminated = false;
+    created.ping = () => void (created.pings += 1);
+    created.terminate = () => void (created.terminated = true);
+    sockets.push(created);
+    return created;
+  };
+  const socket = new SocketModeClient({ api, log: () => undefined, backoffMs: [1], sleep: async () => undefined, idleMs: 60_000, now: () => clock, connect: make, handlers: {} });
+  await socket.start();
+  sockets[0]!.push({ type: "hello", num_connections: 1 });
+  clock = 20_000;
+  socket.checkIdle();
+  assert.equal(sockets[0]!.pings, 0, "quiet but inside half the limit");
+  clock = 35_000;
+  socket.checkIdle();
+  assert.equal(sockets[0]!.pings, 1, "pinged past half the limit");
+  sockets[0]!.push({ type: "events_api", envelope_id: "e", payload: {} });
+  clock = 90_000;
+  socket.checkIdle();
+  assert.equal(sockets[0]!.terminated, false, "traffic reset the clock");
+  clock = 100_000;
+  socket.checkIdle();
+  await settle();
+  assert.equal(sockets[0]!.terminated, true, "silent past the limit: dropped");
+  assert.equal(sockets.length, 2, "and replaced");
+  socket.stop();
+});

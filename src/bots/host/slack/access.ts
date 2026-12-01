@@ -2,7 +2,8 @@ import type { SlackApi } from "./api.js";
 
 export type SenderVerdict = { ok: true; email: string; isOwner: boolean; name: string } | { ok: false; reason: "unknown" | "not-a-member" | "not-allowed"; email?: string };
 
-export const REFUSAL_TEXT = "Databot answers its owner and an allow-list for now.";
+/** What a sender the bot will not answer is told: the bot's display name, never another bot's. */
+export const refusalText = (name: string) => `${name} answers its owner and an allow-list for now.`;
 
 export interface AccessOptions {
   api: SlackApi;

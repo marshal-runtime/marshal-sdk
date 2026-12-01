@@ -603,12 +603,15 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
 
   host = await createMarshalHost(hostOptions);
   const created = host;
+  // Fail closed until the owner check has run: a routine firing between reconcile and the check must not write memories as the wrong person.
+  const ownerPending = () => [...bots.values()].filter((bot) => !config.overrides?.owner?.[bot.entry.id]);
+  for (const bot of ownerPending()) ownerMismatch.add(bot.entry.id);
   /** The Slack mirror wraps a bot's desk route (the route keeps its id); other plugins see the file route as is. */
   const wrapDeskRoute = (bot: string, inner: PersonRoute): PersonRoute =>
     plugins.reduce<PersonRoute>((route, plugin) => ("wrapDeskRoute" in plugin ? (plugin as SlackFrontPlugin).wrapDeskRoute(bot, route, log) : route), inner);
   /** N9.2: the Brain caller (knowledge.schema's `caller`) must be the bot's owner; otherwise one desk gap and no memory writes. */
   const checkOwners = async (running: MarshalHost) => {
-    const pending = [...bots.values()].filter((bot) => !config.overrides?.owner?.[bot.entry.id]);
+    const pending = ownerPending();
     if (!pending.length) return;
     let caller: string | undefined;
     try {
@@ -618,8 +621,10 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       log(`owner check: knowledge.schema failed (${error instanceof Error ? error.message : String(error)})`);
     }
     for (const bot of pending) {
-      if (caller === bot.entry.owner.trim().toLowerCase()) continue;
-      ownerMismatch.add(bot.entry.id);
+      if (caller === bot.entry.owner.trim().toLowerCase()) {
+        ownerMismatch.delete(bot.entry.id);
+        continue;
+      }
       await gap(bot.entry.id, `The Brain signs in as ${caller ?? "an unknown caller"}, not as the owner ${bot.entry.owner}; ${bot.entry.title} makes no memory writes until they match.`);
     }
   };
@@ -668,6 +673,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     if (offline.size) await reconcile();
     // Without a Brain (no kit, no `knowledge.schema`) a bot makes no memory writes anyway, so there is no caller to compare.
     if (options.kit !== false || created.extensions.some((extension) => extension.capabilities.includes("knowledge.schema"))) await checkOwners(created);
+    else ownerMismatch.clear();
   } catch (error) {
     contextFailed(error);
     // A half-started host still runs its scheduler and link: stop it before the lock is released.

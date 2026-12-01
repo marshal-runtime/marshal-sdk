@@ -3,12 +3,12 @@ import fs from "node:fs";
 
 import type { PersonRoute, DecisionEntry } from "../../../decisions.js";
 import { SlackApi, SlackError, type SlackTransport } from "./api.js";
-import { SenderAccess, REFUSAL_TEXT, type SenderVerdict } from "./access.js";
+import { SenderAccess, refusalText, type SenderVerdict } from "./access.js";
 import { bootstrapChannel } from "./channel.js";
 import { parseCommand, runCommand, type SlackCommandPorts } from "./commands.js";
 import { SlackMirrorRoute, deskBlocks, parseDeskAction } from "./desk-route.js";
-import { buildSlackPayload } from "./envelope.js";
-import { SlackSender, SlackSendError, escapeForSlack, type Destination } from "./sender.js";
+import { buildSlackPayload, MAX_THREAD_MESSAGES } from "./envelope.js";
+import { SlackSender, SlackSendError, escapeForSlack, sliceEscaped, type Destination } from "./sender.js";
 import { SocketModeClient, type SocketLike } from "./socket.js";
 import { HostSlackStore, type EventRecord, type SlackEventKind } from "./store.js";
 import type { SlackBotConfig } from "../config.js";
@@ -80,6 +80,10 @@ export class BotSlackFront {
   private ownerUserId: string | undefined;
   private channelId: string | undefined;
   private readonly activeThreads = new Map<string, string>();
+  /** Event ids being taken in: a redelivery arriving before the first is recorded must not start a second session. */
+  private readonly inFlight = new Set<string>();
+  /** Work that checks a counter and then acts, one at a time per key, so concurrent calls can't all pass the check. */
+  private readonly chains = new Map<string, Promise<unknown>>();
   private readonly handle: string;
   private stopped = false;
 
@@ -107,6 +111,16 @@ export class BotSlackFront {
     return this.options.memoryFilter ? (this.settings.allow ?? []) : [];
   }
 
+  private serialize<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const next = (this.chains.get(key) ?? Promise.resolve()).catch(() => undefined).then(work);
+    this.chains.set(key, next);
+    const clear = () => {
+      if (this.chains.get(key) === next) this.chains.delete(key);
+    };
+    next.then(clear, clear);
+    return next;
+  }
+
   private owner(): string {
     return (this.options.ownerOf?.(this.bot.entry.id, this.bot.entry.owner) ?? this.bot.entry.owner).toLowerCase();
   }
@@ -118,16 +132,20 @@ export class BotSlackFront {
     const appToken = readToken(this.settings.appTokenFile, read);
     this.api = new SlackApi({ botToken, appToken, ...(this.options.transport ? { transport: this.options.transport } : {}), ...(this.options.sleep ? { sleep: this.options.sleep } : {}) });
     this.sender = new SlackSender(this.api, this.store);
+    this.store.prune();
 
     const auth = await this.api.call<{ team_id: string; user_id: string; bot_id?: string }>("auth.test");
     this.botUserId = auth.user_id;
     const expected = this.bot.entry.identity?.slack?.appId;
-    if (auth.bot_id) {
-      const info = await this.api.call<{ bot?: { app_id?: string } }>("bots.info", { bot: auth.bot_id });
-      if (info.bot?.app_id !== expected) {
-        await this.context.gap(this.bot.entry.id, `The Slack token of ${this.name} belongs to app ${String(info.bot?.app_id)}, but the manifest says ${String(expected)}; the Slack front stays off.`);
-        throw new Error(`Slack app id mismatch for ${this.bot.entry.id}`);
-      }
+    // Fail closed: a token that is not a bot token (a user token has no bot_id) or a manifest with no app id can't prove it is the bot's own app.
+    if (!auth.bot_id || !expected) {
+      await this.context.gap(this.bot.entry.id, `The Slack token of ${this.name} is not a bot token (auth.test has no bot_id) or the manifest names no Slack app id; the Slack front stays off.`);
+      throw new Error(`Slack app cannot be verified for ${this.bot.entry.id}`);
+    }
+    const info = await this.api.call<{ bot?: { app_id?: string } }>("bots.info", { bot: auth.bot_id });
+    if (info.bot?.app_id !== expected) {
+      await this.context.gap(this.bot.entry.id, `The Slack token of ${this.name} belongs to app ${String(info.bot?.app_id)}, but the manifest says ${expected}; the Slack front stays off.`);
+      throw new Error(`Slack app id mismatch for ${this.bot.entry.id}`);
     }
     this.access = new SenderAccess({ api: this.api, teamId: auth.team_id, owner: () => this.owner(), allow: () => this.allow() });
 
@@ -179,7 +197,11 @@ export class BotSlackFront {
   }
 
   /** The channel post of a `work` session: capped at 30 a day, the host's own posts don't count (v3 §3.5). */
-  async channelPost(text: string): Promise<void> {
+  channelPost(text: string): Promise<void> {
+    return this.serialize("posts", () => this.channelPostNow(text));
+  }
+
+  private async channelPostNow(text: string): Promise<void> {
     if (!this.ready) throw new Error("This bot has no usable Slack channel.");
     const counters = this.store.counters();
     if (counters.posts >= DAILY_POST_CAP) {
@@ -194,7 +216,11 @@ export class BotSlackFront {
   }
 
   /** The reply of a `chat` session: to the thread or DM it came from (or the slash command's response_url), at most 3 times. */
-  async reply(sessionId: string, text: string): Promise<void> {
+  reply(sessionId: string, text: string): Promise<void> {
+    return this.serialize(`reply:${sessionId}`, () => this.replyNow(sessionId, text));
+  }
+
+  private async replyNow(sessionId: string, text: string): Promise<void> {
     let record = this.store.session(sessionId);
     const sleep = this.options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
     // The event's session is recorded just after `emit` returns, so a very fast reply waits briefly for the mapping.
@@ -222,8 +248,8 @@ export class BotSlackFront {
   async mirror(entry: DecisionEntry): Promise<boolean> {
     if (!this.ready) return false;
     const label = entry.kind === "question" ? "Question" : entry.kind === "gap" ? "Gap" : "Decision";
-    const headline = `${entry.kind === "question" ? this.mention() : ""}*${label}:* ${escapeForSlack(entry.text)}${entry.defaultTaken ? `\n_Default taken:_ ${escapeForSlack(entry.defaultTaken)}` : ""}`;
-    await this.sender.send(this.sender.channel(), headline.slice(0, 2900), { origin: "host", blocks: deskBlocks(entry, headline.slice(0, 2900)) });
+    const headline = sliceEscaped(`${entry.kind === "question" ? this.mention() : ""}*${label}:* ${escapeForSlack(entry.text)}${entry.defaultTaken ? `\n_Default taken:_ ${escapeForSlack(entry.defaultTaken)}` : ""}`, 2900);
+    await this.sender.send(this.sender.channel(), headline, { origin: "host", blocks: deskBlocks(entry, headline) });
     return true;
   }
 
@@ -232,7 +258,7 @@ export class BotSlackFront {
     if (!this.ready) return;
     const status = await this.ports.status(this.bot.entry.id);
     const kpis = await this.ports.kpis(this.bot.entry.id);
-    await this.postToChannel(`*${this.name} daily report*\n${status}\n${kpis}`.slice(0, 2900), "host");
+    await this.postToChannel(sliceEscaped(`*${escapeForSlack(this.name)} daily report*\n${status}\n${kpis}`, 2900), "host");
   }
 
   // ---- ingress ------------------------------------------------------------------------------------------------
@@ -246,14 +272,20 @@ export class BotSlackFront {
     if (!kind) return;
     if (event.bot_id || event.subtype || typeof event.user !== "string" || event.user === this.botUserId) return;
     const eventId = `${this.bot.entry.id}-${String(payload.event_id ?? `${event.channel}-${event.ts}`)}`;
-    if (this.store.hasEvent(eventId)) return;
+    if (this.inFlight.has(eventId) || this.store.hasEvent(eventId)) return;
+    this.inFlight.add(eventId);
     const threadTs = typeof event.thread_ts === "string" ? event.thread_ts : kind === "mention" ? String(event.ts) : undefined;
-    await this.intake(eventId, kind, {
-      channel: String(event.channel),
-      user: event.user,
-      text: String(event.text ?? ""),
-      ...(threadTs ? { threadTs } : {}),
-    });
+    try {
+      await this.intake(eventId, kind, {
+        channel: String(event.channel),
+        user: event.user,
+        text: String(event.text ?? ""),
+        messageTs: String(event.ts),
+        ...(threadTs ? { threadTs } : {}),
+      });
+    } finally {
+      this.inFlight.delete(eventId);
+    }
   }
 
   async onSlash(payload: Record<string, any>): Promise<void> {
@@ -264,20 +296,30 @@ export class BotSlackFront {
     const responseUrl = typeof payload.response_url === "string" ? payload.response_url : undefined;
     const eventId = `${this.bot.entry.id}-slash-${String(payload.trigger_id ?? Date.now())}`;
     if (!user || !responseUrl) return;
+    if (this.inFlight.has(eventId) || this.store.hasEvent(eventId)) return;
+    this.inFlight.add(eventId);
+    try {
+      await this.slash(eventId, user, channel, responseUrl, String(payload.text ?? ""));
+    } finally {
+      this.inFlight.delete(eventId);
+    }
+  }
+
+  private async slash(eventId: string, user: string, channel: string, responseUrl: string, text: string): Promise<void> {
     const verdict = await this.access.check(user);
     this.store.putEvent(eventId, { kind: "ask", channel, user, email: verdict.ok ? verdict.email : (verdict.email ?? ""), isOwner: verdict.ok && verdict.isOwner, responseUrl, at: this.context.now().toISOString() });
     const respond = (text: string) => this.sender.send(this.sender.eventResponse(eventId), text, { origin: "host" }).catch((error: unknown) => this.context.log(`slack ${this.bot.entry.id}: answer failed (${error instanceof Error ? error.message : String(error)})`));
     if (!verdict.ok) {
-      await respond(REFUSAL_TEXT);
+      await respond(refusalText(this.name));
       return;
     }
-    const result = await runCommand(parseCommand(String(payload.text ?? "")), { bot: this.bot.entry.id, handle: this.handle, senderEmail: verdict.email, isOwner: verdict.isOwner }, this.ports);
+    const result = await runCommand(parseCommand(text), { bot: this.bot.entry.id, handle: this.handle, senderEmail: verdict.email, isOwner: verdict.isOwner }, this.ports);
     if ("refused" in result) {
       await respond(result.refused);
       return;
     }
     if ("text" in result) {
-      await respond(result.text.slice(0, 2900));
+      await respond(sliceEscaped(result.text, 2900));
       return;
     }
     await this.intake(eventId, "ask", { channel, user, text: result.ask, responseUrl, known: verdict });
@@ -303,7 +345,7 @@ export class BotSlackFront {
     const entry = this.context.host.decisions.get(parsed.entryId);
     const title = entry?.options?.[parsed.index]?.title ?? `option ${parsed.index}`;
     if (answered.accepted && channel && ts) {
-      await this.sender.update(channel, ts, `${verdict.email} chose ${title}`).catch((error: unknown) => this.context.log(`slack ${this.bot.entry.id}: edit failed (${error instanceof Error ? error.message : String(error)})`));
+      await this.sender.update(channel, ts, `${verdict.email} chose ${escapeForSlack(title)}`).catch((error: unknown) => this.context.log(`slack ${this.bot.entry.id}: edit failed (${error instanceof Error ? error.message : String(error)})`));
     } else if (!answered.accepted) {
       await this.api.call("chat.postEphemeral", { channel, user, text: answered.error ?? "That question can't be answered now." }).catch(() => undefined);
     }
@@ -312,7 +354,7 @@ export class BotSlackFront {
   private async intake(
     eventId: string,
     kind: SlackEventKind,
-    input: { channel: string; user: string; text: string; threadTs?: string; responseUrl?: string; known?: Extract<SenderVerdict, { ok: true }> },
+    input: { channel: string; user: string; text: string; threadTs?: string; messageTs?: string; responseUrl?: string; known?: Extract<SenderVerdict, { ok: true }> },
   ): Promise<void> {
     const verdict = input.known ?? (await this.access.check(input.user));
     const record: EventRecord = {
@@ -334,7 +376,7 @@ export class BotSlackFront {
         .catch((error: unknown) => this.context.log(`slack ${this.bot.entry.id}: notice failed (${error instanceof SlackSendError ? error.code : String(error)})`));
     };
     if (!verdict.ok) {
-      await tell(REFUSAL_TEXT);
+      await tell(refusalText(this.name));
       return;
     }
     if (this.context.isPaused(this.bot.entry.id)) {
@@ -361,8 +403,7 @@ export class BotSlackFront {
     let thread: { name: string; text: string }[] = [];
     if (input.threadTs) {
       try {
-        const replies = await this.api.call<{ messages?: Record<string, any>[] }>("conversations.replies", { channel: input.channel, ts: input.threadTs, limit: 10 });
-        thread = (replies.messages ?? []).map((message) => ({ name: message.bot_id ? "bot" : String(message.user ?? "someone"), text: String(message.text ?? "") }));
+        thread = await this.threadContext(input.channel, input.threadTs, input.messageTs);
       } catch (error) {
         this.context.log(`slack ${this.bot.entry.id}: no thread context (${error instanceof SlackError ? error.code : String(error)})`);
       }
@@ -388,6 +429,31 @@ export class BotSlackFront {
     if (started.length === 0) {
       await tell(`${this.name} could not start a session for this (is the bot paused or its Slack agent missing?).`);
     }
+  }
+
+  /**
+   * The newest messages of a thread up to the one being answered (that one is its own block, so it is left out). Slack
+   * returns a thread oldest first, so the pages are read to the end and only the tail is kept.
+   */
+  private async threadContext(channel: string, threadTs: string, messageTs: string | undefined): Promise<{ name: string; text: string }[]> {
+    let tail: Record<string, any>[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 5; page += 1) {
+      const replies = await this.api.call<{ messages?: Record<string, any>[]; response_metadata?: { next_cursor?: string } }>("conversations.replies", {
+        channel,
+        ts: threadTs,
+        limit: 200,
+        ...(messageTs ? { latest: messageTs, inclusive: true } : {}),
+        ...(cursor ? { cursor } : {}),
+      });
+      tail = [...tail, ...(replies.messages ?? [])].slice(-(MAX_THREAD_MESSAGES + 1));
+      cursor = replies.response_metadata?.next_cursor || undefined;
+      if (!cursor) break;
+    }
+    return tail
+      .filter((message) => !messageTs || message.ts !== messageTs)
+      .slice(-MAX_THREAD_MESSAGES)
+      .map((message) => ({ name: message.bot_id ? "bot" : String(message.user ?? "someone"), text: String(message.text ?? "") }));
   }
 
   /** When a session ends: free its thread and, if it never replied, say so (the front's "no reply" line). */
@@ -417,12 +483,18 @@ export class BotSlackFront {
  * costs money `medium` or higher.
  */
 export async function runtimeCapabilityRisks(context: BotHostContext, names: readonly string[]): Promise<Map<string, string[]>> {
+  const wanted = new Set(names);
   const risks = new Map<string, string[]>();
-  for (const name of names) {
-    const found = (await context.host.search(name, 5)) as { matches?: { capability?: { name?: unknown; permissions?: unknown } }[] };
-    const capability = (found.matches ?? []).map((match) => match.capability).find((candidate) => candidate?.name === name);
-    if (capability && Array.isArray(capability.permissions)) risks.set(name, capability.permissions.map((permission) => String((permission as { risk?: unknown }).risk ?? "unknown")));
-  }
+  const take = (found: unknown) => {
+    for (const match of (found as { matches?: { capability?: { name?: unknown; permissions?: unknown } }[] } | undefined)?.matches ?? []) {
+      const capability = match.capability;
+      if (typeof capability?.name !== "string" || !wanted.has(capability.name) || risks.has(capability.name) || !Array.isArray(capability.permissions)) continue;
+      risks.set(capability.name, capability.permissions.map((permission) => String((permission as { risk?: unknown }).risk ?? "unknown")));
+    }
+  };
+  // One read of the whole catalog (the kernel's search without a query), then an exact-name search for what it missed.
+  take(await context.host.search("", 500).catch(() => undefined));
+  for (const name of names) if (!risks.has(name)) take(await context.host.search(name, 50));
   return risks;
 }
 
@@ -453,7 +525,7 @@ export function slackFrontPlugin(options: SlackFrontOptions): SlackFrontPlugin {
   const fronts = new Map<string, BotSlackFront>();
   const routes = new Map<string, SlackMirrorRoute>();
   /** The names of each Slack bot's own capabilities a `chat` session may call (read at start; none before). */
-  const chatCapabilities = new Map<string, readonly string[]>();
+  const chatCapabilities = new Map<string, { version: string; names: readonly string[] }>();
   const enabledFor = (bot: LoadedBot) => bot.entry.identity?.slack !== undefined && options.settingsOf(bot.entry.id) !== undefined;
 
   const frontOf = (bot: string | undefined) => {
@@ -499,7 +571,11 @@ export function slackFrontPlugin(options: SlackFrontOptions): SlackFrontPlugin {
     fronts,
     operations,
     reservedStatePrefixes: ["host/", "slack/"],
-    roleCapabilities: (bot, role) => (role === "chat" ? (chatCapabilities.get(bot.entry.id) ?? []) : []),
+    // A list read for another version of the bot's package is not trusted (a capability may have become `medium`).
+    roleCapabilities: (bot, role) => {
+      const read = role === "chat" ? chatCapabilities.get(bot.entry.id) : undefined;
+      return read && read.version === bot.version ? read.names : [];
+    },
     promptLines: (bot, role) => (!enabledFor(bot) ? [] : role === "chat" ? [CHAT_LINE] : role === "work" ? [WORK_LINE] : []),
     units(bot: LoadedBot, enabled: boolean): PluginUnit[] {
       if (!enabledFor(bot)) return [];
@@ -544,15 +620,19 @@ export function slackFrontPlugin(options: SlackFrontOptions): SlackFrontPlugin {
         try {
           const names = context.host.extensions.find((extension) => extension.identity === bot.identity)?.capabilities ?? [];
           const risks = await (options.capabilityRisks ?? runtimeCapabilityRisks)(context, names);
-          chatCapabilities.set(
-            bot.entry.id,
-            names.filter((name) => {
+          chatCapabilities.set(bot.entry.id, {
+            version: bot.version,
+            names: names.filter((name) => {
               const own = risks.get(name);
               return own !== undefined && own.length > 0 && own.every((risk) => risk === "low");
             }),
-          );
+          });
+          const unreadable = names.filter((name) => !risks.has(name));
+          if (unreadable.length) {
+            await context.gap(bot.entry.id, `The Slack chat agent of ${bot.entry.identity?.displayName ?? bot.entry.id} does not get ${unreadable.join(", ")}: their risk could not be read from the runtime's catalog.`);
+          }
         } catch (error) {
-          chatCapabilities.set(bot.entry.id, []);
+          chatCapabilities.set(bot.entry.id, { version: bot.version, names: [] });
           await context.gap(bot.entry.id, `The Slack chat agent of ${bot.entry.identity?.displayName ?? bot.entry.id} has no capabilities of its own (could not read their risk: ${error instanceof Error ? error.message : String(error)}).`);
         }
         const front = new BotSlackFront(bot, settings, context, options, ports);
