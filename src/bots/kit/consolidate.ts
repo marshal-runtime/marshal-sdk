@@ -15,6 +15,8 @@ const LIST_MAX_PAGES = 20;
 const LINKS_SHOWN = 8;
 
 const coded = (message: string, code: string) => Object.assign(new Error(message), { code });
+/** The desk gap for a page consolidation cannot trust (the job and the listing tell it once between them). */
+export const pageBadGap = (bot: string, problem: string) => `The playbook page of ${bot} cannot be trusted (${problem}); consolidation is off until the owner checks the page row.`;
 
 /** The consolidator's store for one bot: its slice route with the role that may write patterns and the page. */
 export function consolidatorStore(context: BotHostContext, bot: string, describe: BrainDescribe | undefined): BotMemoryStore {
@@ -62,6 +64,7 @@ export function classify(rows: readonly BrainMemory[], workspace: string, bot: s
       tier,
       scope: row.scope,
       content: row.content.slice(0, ROW_CHARS),
+      ...(row.content.length > ROW_CHARS ? { full: row.content } : {}),
       createdAt: row.createdAt,
       ...(row.updatedAt ? { updatedAt: row.updatedAt } : {}),
       ...(row.version !== undefined ? { version: row.version } : {}),
@@ -141,15 +144,19 @@ export async function listForConsolidator(
   input: { bot: string; sessionId: string },
   describe: BrainDescribe | undefined,
   runs: Map<string, RunRecord>,
+  /** A desk gap told once per bot and reason for the life of the host (the plugin's), so the job and the listing tell a bad page once. */
+  gapOnce: (bot: string, reason: string, text: string) => Promise<unknown> = (bot, _reason, text) => context.gap(bot, text),
 ): Promise<Record<string, unknown>> {
   const { bot, sessionId } = input;
+  // One listing per session: a second would reset the run's one-correction and one-plan rules.
+  if (runs.has(sessionId)) throw coded("This consolidation has listed its rows already; it takes one plan through marshal.bots.memory.apply.", "listed");
   const workspace = context.config.workspace.name;
   const store = consolidatorStore(context, bot, describe);
   const read = await readSlice(store, workspace, bot);
   if (!read.complete) throw coded("The slice could not be listed to its end; nothing is consolidated tonight.", "list_incomplete");
   const page = await store.page();
   if (page.state === "bad") {
-    await context.gap(bot, `The playbook page of ${bot} cannot be trusted (${page.problem}); consolidation is off until the owner checks the page row.`);
+    await gapOnce(bot, "page-bad", pageBadGap(bot, page.problem));
     throw coded(`The playbook page cannot be used: ${page.problem}.`, "page_unreadable");
   }
   const listed = classify(read.rows, workspace, bot);
@@ -309,6 +316,8 @@ export async function applyForConsolidator(
       if (op.op === "merge" || op.op === "promote") {
         const taken = op.ids.map((id) => record.rows.get(id)!);
         const { links, dropped } = unionLinks(taken);
+        // Re-homed patterns carry no graph link (they were saved before the link rule): a merge of only such patterns keeps their exemption.
+        const linkless = op.op === "merge" && taken.every((row) => row.tier === "pattern" && !row.links.some((link) => typeof link.nodeId === "string" && link.nodeId));
         const answer = await store.route.create({
           content: op.fact.trim(),
           category: "fact",
@@ -317,6 +326,7 @@ export async function applyForConsolidator(
           links,
           supersedes: op.ids[0]!,
           sessionId,
+          ...(linkless ? { rehomed: true } : {}),
         });
         const problem = createdProblem(answer, patternScope, record);
         if (problem) throw coded(problem, "create_mismatch");
@@ -324,13 +334,13 @@ export async function applyForConsolidator(
         createdRows.push({ id: answer.id, ...(answer.updatedAt ? { updatedAt: answer.updatedAt } : {}) });
         recurrences.set(answer.id, op.ids.length);
         retired.add(op.ids[0]!);
-        const others: string[] = [];
-        for (const id of op.ids.slice(1)) if (await retire(id, `${op.op === "merge" ? "merged" : "promoted"} into ${answer.id} by the nightly consolidation`)) others.push(id);
-        receipts.push({ op: index, kind: op.op, ok: true, ids: op.ids, created: answer.id, before: versions(record.rows, op.ids), after: { [answer.id]: answer.version ?? null }, ...(dropped ? { droppedLinks: dropped } : {}) });
+        const kept: string[] = [];
+        for (const id of op.ids.slice(1)) if (!(await retire(id, `${op.op === "merge" ? "merged" : "promoted"} into ${answer.id} by the nightly consolidation`))) kept.push(id);
+        receipts.push({ op: index, kind: op.op, ok: true, ids: op.ids, created: answer.id, before: versions(record.rows, op.ids), after: { [answer.id]: answer.version ?? null }, ...(dropped ? { droppedLinks: dropped } : {}), ...(kept.length ? { notRetired: kept } : {}) });
       } else if (op.op === "rehome") {
         const row = record.rows.get(op.id)!;
         const answer = await store.route.create({
-          content: `[re-homed] ${row.content}`.slice(0, 7_900),
+          content: `[re-homed] ${row.full ?? row.content}`.slice(0, 7_900),
           category: "fact",
           scope: patternScope,
           alwaysOn: false,
@@ -342,15 +352,18 @@ export async function applyForConsolidator(
         if (problem) throw coded(problem, "create_mismatch");
         made.set(index, answer.id);
         createdRows.push({ id: answer.id, ...(answer.updatedAt ? { updatedAt: answer.updatedAt } : {}) });
-        await retire(op.id, `re-homed into ${answer.id} by the nightly consolidation`);
-        receipts.push({ op: index, kind: "rehome", ok: true, ids: [op.id], created: answer.id, before: versions(record.rows, [op.id]), after: { [answer.id]: answer.version ?? null } });
+        const gone = await retire(op.id, `re-homed into ${answer.id} by the nightly consolidation`);
+        receipts.push({ op: index, kind: "rehome", ok: true, ids: [op.id], created: answer.id, before: versions(record.rows, [op.id]), after: { [answer.id]: answer.version ?? null }, ...(gone ? {} : { notRetired: [op.id] }) });
       } else if (op.op === "retire") {
         await retire(op.id, `replaced by the newer row ${op.newerId} (nightly consolidation)`);
         receipts.push({ op: index, kind: "retire", ok: retired.has(op.id), ids: [op.id], before: versions(record.rows, [op.id]) });
       }
     } catch (error) {
       const code = (error as { code?: unknown }).code;
-      receipts.push({ op: index, kind: op.op, ok: false, ids: "ids" in op ? op.ids : "id" in op ? [op.id] : [], code: typeof code === "string" && code ? code : "failed" });
+      const ids = "ids" in op ? op.ids : "id" in op ? [op.id] : [];
+      // A create that landed before a later step threw is still recorded, with the source rows that were not retired.
+      const created = made.get(index);
+      receipts.push({ op: index, kind: op.op, ok: false, ids, code: typeof code === "string" && code ? code : "failed", ...(created ? { created, notRetired: ids.filter((id) => !retired.has(id)) } : {}) });
     }
   }
 

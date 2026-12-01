@@ -40,7 +40,10 @@ export interface ListedRow {
   id: string;
   tier: "episode" | "pattern" | "legacy";
   scope: string;
+  /** The text as shown to the consolidator (cut to `ROW_CHARS`). */
   content: string;
+  /** The whole stored text when it is longer than the cut, for a re-home copy; never shown. */
+  full?: string;
   createdAt: string;
   updatedAt?: string;
   version?: number;

@@ -613,6 +613,49 @@ test("apply writes nothing while the Brain's signed-in person is not the owner, 
   assert.equal(r.gaps.length, 1);
 });
 
+test("a rehome copies the legacy row whole, not the 600-character cut the consolidator was shown", async () => {
+  const r = rig();
+  const long = `incident write-up ${"x".repeat(1_700)} END`;
+  const legacy = r.seed(SLICE, long, { links: [] });
+  await r.list();
+  const out = await r.apply(plan([{ op: "rehome", id: legacy.id }], [rule("The old note holds", [legacy.id])]));
+  assert.equal(out.receipts[0].ok, true);
+  assert.equal(r.writes("memory.create")[0]!.input.content, `[re-homed] ${long}`);
+});
+
+test("a session lists once: listing again after two failed plans does not reopen the run", async () => {
+  const r = rig();
+  r.seed(EPISODE, "an episode");
+  await r.list();
+  const bad = plan([{ op: "retire", id: "nope", newerId: "alsonope" }]);
+  await r.apply(bad);
+  await r.apply(bad);
+  await assert.rejects(() => r.list(), (error: unknown) => (error as { code?: string }).code === "listed");
+  await assert.rejects(() => r.apply(plan([])), /closed/);
+  assert.equal(r.writes().length, 0);
+});
+
+test("a merge whose other source is already gone keeps the new pattern in the receipt and names the row not retired", async () => {
+  const r = rig();
+  const a = r.seed(EPISODE, "run scheduled__2026-11-01T00:00:00+00:00 a");
+  const b = r.seed(EPISODE, "incident INC-1 b");
+  await r.list();
+  r.records.delete(b.id);
+  const out = await r.apply(plan([{ op: "merge", ids: [a.id, b.id], fact: "f" }]));
+  assert.ok(out.receipts[0].created, JSON.stringify(out.receipts[0]));
+  assert.deepEqual(out.receipts[0].notRetired, [b.id]);
+});
+
+test("re-homed patterns without graph links can be merged", async () => {
+  const r = rig();
+  const a = r.seed(PATTERN, "[re-homed] note one", { links: [] });
+  const b = r.seed(PATTERN, "[re-homed] note two", { links: [] });
+  await r.list();
+  const out = await r.apply(plan([{ op: "merge", ids: [a.id, b.id], fact: "one note" }]));
+  assert.equal(out.receipts[0].ok, true, JSON.stringify(out.receipts[0]));
+  assert.equal(r.writes("memory.create")[0]!.input.rehomed, undefined, "the flag never reaches the Brain");
+});
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Promotion
 
@@ -731,6 +774,65 @@ test("Keep in the bot writes nothing; an unanswered question closes as Keep afte
   blocked.setBlocked(false);
   await blocked.job("bot.promotion");
   assert.equal(blocked.writes("memory.create").filter((each) => each.input.scope === "workspace:zyg").length, 1, "the poll settles it once writes are on");
+});
+
+const teamWrites = (r: ReturnType<typeof rig>) => r.writes("memory.create").filter((each) => each.input.scope === "workspace:zyg").length;
+
+test("an approved promotion waiting on blocked writes raises one desk gap, not one per poll", async () => {
+  const r = rig();
+  r.seed(PATTERN, "p");
+  await proposal(r);
+  const q = [...r.entries.values()][0]!;
+  await r.context.host.decisions.answer({ questionId: q.id, choice: 0, route: "slack" });
+  r.setBlocked(true);
+  const before = r.gaps.length;
+  await r.job("bot.promotion");
+  await r.job("bot.promotion");
+  await r.job("bot.promotion");
+  assert.equal(r.gaps.length - before, 1);
+  assert.equal(teamWrites(r), 0);
+});
+
+test("a settled question is remembered: a kept version is not asked again, a promoted pattern never is, and an answer that waited is settled, not overwritten", async () => {
+  const keep = rig();
+  keep.seed(PATTERN, "p");
+  const { p1 } = await proposal(keep, "s1");
+  await keep.plugin.start!(keep.context);
+  const q = [...keep.entries.values()][0]!;
+  await keep.context.host.decisions.answer({ questionId: q.id, choice: 1, route: "slack" });
+  await keep.plugin.settlePromotion(keep.entries.get(q.id)!);
+  await proposal(keep, "s2");
+  assert.equal(keep.entries.size, 1, "the kept version is not asked again");
+  keep.records.get(p1.id)!.version = 2;
+  await proposal(keep, "s3");
+  assert.equal(keep.entries.size, 2, "a new version is");
+
+  const promoted = rig();
+  promoted.seed(PATTERN, "p");
+  const first = await proposal(promoted, "s1");
+  const asked = [...promoted.entries.values()][0]!;
+  // The owner answers Promote; the next night's proposal of the same pattern comes before any poll settles it.
+  await promoted.context.host.decisions.answer({ questionId: asked.id, choice: 0, route: "slack" });
+  await proposal(promoted, "s2");
+  assert.equal(teamWrites(promoted), 1, "the waiting answer was settled");
+  assert.equal(promoted.entries.size, 1, "and not asked again");
+  promoted.records.get(first.p1.id)!.version = 2;
+  await proposal(promoted, "s3");
+  assert.equal(promoted.entries.size, 1, "a promoted pattern is never proposed again");
+  assert.equal(teamWrites(promoted), 1);
+});
+
+test("two settles of one answer at once write one team memory", async () => {
+  const r = rig();
+  r.seed(PATTERN, "p");
+  await proposal(r);
+  await r.plugin.start!(r.context);
+  const q = [...r.entries.values()][0]!;
+  await r.context.host.decisions.answer({ questionId: q.id, choice: 0, route: "slack" });
+  const entry = r.entries.get(q.id)!;
+  const results = await Promise.all([r.plugin.settlePromotion(entry), r.plugin.settlePromotion(entry)]);
+  assert.equal(results.filter((each) => each.settled).length, 1);
+  assert.equal(teamWrites(r), 1);
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -871,6 +973,13 @@ test("each bot gets a consolidate job (02:30 UTC by default, or the config's), t
   assert.ok(declaredUnits(loaded(), false, [plugin]).filter((unit) => unit.source.startsWith("consolidate")).every((unit) => unit.input.enabled === false));
   assert.equal(declaredUnits(loaded(), false, [plugin]).find((unit) => unit.source === "consolidate")!.signature, units[0]!.signature, "a pause does not change a unit's signature");
   assert.equal(declaredUnits(loaded({ memory: { playbook: false } }), true, [plugin]).filter((unit) => ["consolidate", "consolidateRun", "promotion"].includes(unit.source)).length, 0);
+  assert.equal(declaredUnits(loaded({ memory: { slice: false } }), true, [plugin]).filter((unit) => ["consolidate", "consolidateRun", "promotion"].includes(unit.source)).length, 0, "no slice, no consolidation");
+  assert.deepEqual(run.eventMatch, { bot: "databot" }, "the consolidator's event starts this bot's only");
+});
+
+test("the consolidator's event is one only the host emits", async () => {
+  const { RESERVED_EVENT_PREFIXES } = await import("../src/automations.js");
+  assert.ok(RESERVED_EVENT_PREFIXES.some((prefix) => "bot.kit.consolidate".startsWith(prefix)));
 });
 
 test("the kit package declares one consolidator agent with no tools, and the plugin hands its root to the host", async () => {
@@ -958,4 +1067,31 @@ test("a page that fails to read never fails the turn: the block holds the other 
   await memory.warm(SESSION, (line) => lines.push(line), "task");
   assert.ok(lines.some((line) => /no opening entries.*the Brain is down/.test(line)));
   assert.deepEqual(memory.promptContext(SESSION)!.entries.map((entry) => entry.fact), ["an episode"]);
+});
+
+test("a consolidator session's prompt holds no memory block: only the rows memory.list shows reach it", async () => {
+  const b = brain();
+  b.seed(EPISODE, "an episode");
+  b.seed("workspace:zyg", "a team row", { access: ["staff"] });
+  const store = botMemoryStore(b.call, { workspace: "zyg", bot: "databot", owner: OWNER, role: "consolidator" });
+  const memory = new HostMemory({ store: () => store }, sessions);
+  const session = { id: "s10", title: "Consolidate", labels: { bot: "databot", botRole: "consolidator" } } as unknown as SessionRecord;
+  await memory.warm(session, () => undefined, "consolidate the bot's memory");
+  assert.equal(memory.promptContext(session), undefined);
+  assert.equal(b.calls.filter((each) => each.capability === "memory.list" || each.capability === "memory.search").length, 0, "nothing was read for the prompt");
+});
+
+test("a page over the playbook's limits is not rendered", async () => {
+  const long = brain();
+  long.seed(PAGE, serializePlaybook(page({ rules: [{ id: "r1", text: "x".repeat(400), cites: ["p"], recurred: 1 }] })));
+  const problems: string[] = [];
+  const store = botMemoryStore(long.call, { workspace: "zyg", bot: "databot", owner: OWNER, role: "work", onOpeningProblem: (reason) => problems.push(reason) });
+  assert.deepEqual(await store.opening!(), []);
+  assert.match(problems[0]!, /longer than 300 characters/);
+
+  const many = brain();
+  many.seed(PAGE, serializePlaybook(page({ rules: Array.from({ length: 40 }, (_, index) => ({ id: `r${index + 1}`, text: "y".repeat(290), cites: ["p"], recurred: 1 })) })));
+  const big = botMemoryStore(many.call, { workspace: "zyg", bot: "databot", owner: OWNER, role: "work", onOpeningProblem: (reason) => problems.push(reason) });
+  assert.deepEqual(await big.opening!(), []);
+  assert.match(problems[1]!, /over 6144 bytes/);
 });

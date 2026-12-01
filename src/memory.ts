@@ -183,6 +183,8 @@ export interface MemoryStore {
    * a store that has a page implements it; a failure renders nothing and never fails the turn.
    */
   opening?: () => Promise<{ id: string; text: string }[]>;
+  /** False: the store's rows never enter the prompt's memory block (a bot's consolidator sees only the rows it listed, r4 m9). */
+  inPrompt?: false;
 }
 
 export interface MemoryOptions {
@@ -692,7 +694,7 @@ export class HostMemory {
    * answer reads that home only: the workspace's memories (other people's always-on rows among them) never fill the gap.
    */
   private promptStoresOf(session: SessionRecord | undefined): MemoryStore[] {
-    const stores = this.storesOf(session);
+    const stores = this.storesOf(session).filter((store) => store.inPrompt !== false);
     if (!this.startRouteOf(session) || (session && this.starts.has(session.id))) return stores;
     const own = stores.filter((store) => store.home === "personal");
     return own.length ? own : stores;

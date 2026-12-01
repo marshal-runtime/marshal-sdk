@@ -10,7 +10,7 @@ import type { SessionRecord } from "../../session-store.js";
 import type { BotHostContext, BotHostPlugin, BotOperation, PluginUnit } from "../host/plugins.js";
 import type { LoadedBot } from "../host/reconcile.js";
 import type { RunRow } from "../types.js";
-import { applyForConsolidator, classify, consolidatorStore, deferredOf, listForConsolidator, readSlice, recordConsolidation, skipReason, type RunRecord } from "./consolidate.js";
+import { applyForConsolidator, classify, consolidatorStore, deferredOf, listForConsolidator, pageBadGap, readSlice, recordConsolidation, skipReason, type RunRecord } from "./consolidate.js";
 import { pollPromotions, settlePromotion, type Settled } from "./promotion.js";
 
 /** The kit package's identity: its agent is every bot's consolidator. */
@@ -25,6 +25,8 @@ export const PROMOTION_POLL_SCHEDULE = "*/10 * * * *";
 export const KIT_EVENT = "bot.kit.consolidate";
 /** The consolidator's own time limit (its agent profile, minutes) and what the job waits beyond it. */
 const CONSOLIDATOR_TIMEOUT_MS = (12 + 3) * 60_000;
+/** How long the record of a consolidator session nobody waits on is kept after it ends. */
+const RUN_RECORD_GRACE_MS = 60_000;
 
 /** The one prompt line the kit adds to a work session of a bot whose playbook is on (v3 §2.5, "The prompt layer"). */
 export const PLAYBOOK_LINE = "Your playbook opens your memory block. To correct a rule, save an episode that cites its id.";
@@ -139,7 +141,7 @@ export function botKitPlugin(options: { schedule?: string; root?: string } = {})
     return found?.matches?.find((match) => match.capability?.name === name)?.capability;
   };
   const storeFor = (context: BotHostContext) => (bot: string) => consolidatorStore(context, bot, describeOf(context));
-  const enabledFor = (bot: LoadedBot) => bot.entry.memory?.playbook !== false;
+  const enabledFor = (bot: LoadedBot) => bot.entry.memory?.slice !== false && bot.entry.memory?.playbook !== false;
   /** One desk gap per bot and reason for the life of this host. */
   const gapOnce = async (context: BotHostContext, bot: string, reason: string, text: string) => {
     if (told.has(`${bot}:${reason}`)) return;
@@ -154,7 +156,7 @@ export function botKitPlugin(options: { schedule?: string; root?: string } = {})
     const name = bot.entry.identity?.displayName ?? bot.entry.id;
     return [
       unit("consolidate", schedule, { name: `${name} consolidate`, job: { id: KIT_JOBS.consolidate, input: { bot: bot.entry.id } }, triggerType: "schedule", schedule, timezone: "UTC", enabled }),
-      unit("consolidateRun", KIT_EVENT, { name: `${name} consolidator`, extension: { id: BOT_KIT_IDENTITY, agent: "consolidator", input: { target: bot.entry.id } }, triggerType: "event", event: KIT_EVENT, enabled }),
+      unit("consolidateRun", KIT_EVENT, { name: `${name} consolidator`, extension: { id: BOT_KIT_IDENTITY, agent: "consolidator", input: { target: bot.entry.id } }, triggerType: "event", event: KIT_EVENT, eventMatch: { bot: bot.entry.id }, enabled }),
       unit("promotion", PROMOTION_POLL_SCHEDULE, { name: `${name} promotion`, job: { id: KIT_JOBS.promotion, input: { bot: bot.entry.id } }, triggerType: "schedule", schedule: PROMOTION_POLL_SCHEDULE, timezone: "UTC", enabled }),
     ];
   };
@@ -219,7 +221,7 @@ export function botKitPlugin(options: { schedule?: string; root?: string } = {})
     if (!read.complete) return failed("the slice could not be listed to its end");
     const page = await store.page();
     if (page.state === "bad") {
-      await gapOnce(context, bot, "page-bad", `The playbook page of ${bot} cannot be trusted (${page.problem}); consolidation is off until the owner checks the page row.`);
+      await gapOnce(context, bot, "page-bad", pageBadGap(bot, page.problem));
       return failed(`the playbook page cannot be used: ${page.problem}`);
     }
     const rows = classify(read.rows, workspace, bot).map((row) => ({ id: row.id, ...(row.updatedAt ? { updatedAt: row.updatedAt } : {}) }));
@@ -300,7 +302,7 @@ export function botKitPlugin(options: { schedule?: string; root?: string } = {})
       output: LIST_OUTPUT,
       run: async (call, context) => {
         if (!call.sessionId) throw new Error("memory.list needs a calling session.");
-        return listForConsolidator(context, { bot: call.bot!, sessionId: call.sessionId }, describeOf(context), runs);
+        return listForConsolidator(context, { bot: call.bot!, sessionId: call.sessionId }, describeOf(context), runs, (bot, reason, text) => gapOnce(context, bot, reason, text));
       },
     },
     "marshal.bots.memory.apply": {
@@ -335,7 +337,11 @@ export function botKitPlugin(options: { schedule?: string; root?: string } = {})
     reservedStatePrefixes: ["kit/"],
     promptLines: (bot, role) => (role === "work" && bot.entry.memory?.slice !== false && enabledFor(bot) ? [PLAYBOOK_LINE] : []),
     onSessionEvent(type: "session.idle" | "session.failed", _payload: Record<string, unknown>, session: SessionRecord) {
-      waiters.get(session.id)?.(type === "session.failed" ? "failed" : "idle");
+      const waiter = waiters.get(session.id);
+      waiter?.(type === "session.failed" ? "failed" : "idle");
+      // A run the job waits on is dropped by the job after reading it; one started another way (an owner runNow) is dropped here,
+      // listed texts and all, a minute later (the job may not have started waiting yet when a session ends at once).
+      if (!waiter && runs.has(session.id)) setTimeout(() => (waiters.has(session.id) ? undefined : runs.delete(session.id)), RUN_RECORD_GRACE_MS).unref?.();
     },
     async start(context) {
       current = context;
