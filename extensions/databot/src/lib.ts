@@ -243,7 +243,7 @@ async function startNextQueued(state: BotState, emit: Emit, now: () => Date): Pr
 
 /**
  * Frees the slots of open incidents past their lease (state `stale`, no diagnosis) and starts queued ones in their
- * place. Called by every incidents capability, so a stuck slot is freed at the next watcher run at the latest.
+ * place. Called by `open`, `close` and the watcher's `sweep`, so a stuck slot is freed at the next watcher run at the latest.
  */
 export async function expireStale(state: BotState, emit: Emit, now: () => Date): Promise<string[]> {
   const at = now();
@@ -258,6 +258,19 @@ export async function expireStale(state: BotState, emit: Emit, now: () => Date):
   }
   if (expired.length) while (await startNextQueued(state, emit, now));
   return expired;
+}
+
+/**
+ * The incident book as `expireStale` would leave it, without writing or emitting: an open incident past its lease reads
+ * as `stale`. `databot.incidents.list` answers from this, so a `low` (chat-reachable) read never starts an investigation.
+ */
+export function incidentsView(state: BotState, now: () => Date): Incident[] {
+  const at = now();
+  return incidentsIn(state).map((incident) => {
+    if (incident.state !== "open") return incident;
+    const since = Date.parse(incident.openedAt ?? incident.createdAt);
+    return Number.isFinite(since) && at.getTime() - since > INCIDENT_LEASE_MS ? { ...incident, state: "stale" } : incident;
+  });
 }
 
 /** Writes the incident, then emits the event; an emit that fails leaves it `pending` for the next watcher run. */
