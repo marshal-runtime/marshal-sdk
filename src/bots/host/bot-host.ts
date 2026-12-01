@@ -682,6 +682,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       botOfSession: (id) => botNameOf(sessionOf(id)),
       roleOfSession: (id) => roleOf(sessionOf(id)),
       isPaused: (name) => paused.get(name) === true,
+      memoryWritesBlocked: (name) => ownerMismatch.has(name),
     };
     reconcileRef = reconcile;
     await reconcile();

@@ -8,6 +8,7 @@ import {
   type BrainMemoryLink,
   type BrainMemoryRoute,
   errorCodeOf,
+  NOT_FOUND_CODES,
   type MemoryOptions,
   type MemoryScope,
   type MemoryStore,
@@ -82,7 +83,6 @@ interface SliceContext {
 
 const KNOWN_ROLE = new Set<string>(BOT_ROLES);
 const KIND_TTL_MS = 60 * 60 * 1000;
-const NOT_FOUND_CODES = new Set(["not_found", "not-found", "node_not_found"]);
 
 /** A node kind as an answer states it: `kind`, or `entityKind`. */
 const kindOfNode = (node: unknown): unknown => (node && typeof node === "object" ? ((node as { kind?: unknown }).kind ?? (node as { entityKind?: unknown }).entityKind) : undefined);
@@ -202,9 +202,9 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     try {
       return await run();
     } catch (error) {
-      // The route's own checks have passed by now: a Brain refusal of the text (its screen answers invalid-request) is the write refused.
+      // The route's own checks have passed by now: the Brain rejecting the write (the extension's `cloud_brain_rejected`, or `invalid-request` from an older one or an in-process route) is the write refused.
       const code = errorCodeOf(error);
-      if (code === "invalid-request" || /^memory_/.test(code)) throw Object.assign(new Error((error as Error).message), { code: BOT_WRITE_REFUSED, cause: error });
+      if (code === "cloud_brain_rejected" || code === "invalid-request" || /^memory_/.test(code)) throw Object.assign(new Error((error as Error).message), { code: BOT_WRITE_REFUSED, cause: error });
       throw error;
     }
   };

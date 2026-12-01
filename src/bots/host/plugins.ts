@@ -72,7 +72,7 @@ export interface BotHostContext {
   botOfSession(id: string | undefined): string | undefined;
   roleOfSession(id: string | undefined): BotRole | undefined;
   isPaused(bot: string): boolean;
-  /** True while the Brain's signed-in person is not the bot's owner (r4 N9.2); a plugin job skips its memory writes then. The host wires it. */
+  /** True while the Brain's signed-in person is not the bot's owner (r4 N9.2); a plugin job skips its memory writes then. The host wires it (the bot host's owner-mismatch set). */
   memoryWritesBlocked?(bot: string): boolean;
 }
 
@@ -90,7 +90,11 @@ export interface BotOperation {
   roles?: readonly BotRole[];
   /** For `caller: "bot"`: a broker check on the input. */
   check?(input: Record<string, unknown>): { reason: string; code: string } | undefined;
-  /** It writes to the Brain as the caller, so the host denies it while the Brain's signed-in person is not the bot's owner (r4 N9.2). */
+  /**
+   * It writes to the Brain as the caller, so it must not run while the Brain's signed-in person is not the bot's owner
+   * (r4 N9.2). This flag only records that; the broker and provider deny for it (`pluginMemoryWriters`) lands with the Slack
+   * front's PR (#201), and until then a plugin job checks `BotHostContext.memoryWritesBlocked` itself.
+   */
   writesMemory?: true;
   /** An owner operation's `bot`, when given, names a bot of this host (the host checks it before `run`). */
   run(call: { bot?: string; sessionId?: string; by: string; input: Json }, context: BotHostContext): Promise<Json>;

@@ -71,7 +71,7 @@ function rig(options: RigOptions = {}) {
       }
       case "memory.get": {
         const record = records.get(String(input.id)) ?? [...records.values()].find((each) => `cloud:${each.id}` === input.id);
-        if (!record) throw hostError("not_found", "memory.get failed: not found");
+        if (!record) throw hostError("cloud_brain_not_found", "memory.get failed: not found");
         return { memory: record };
       }
       case "memory.restore":
@@ -219,27 +219,30 @@ test("a link to a memory node is no link: the answer's node kind refuses it, and
 });
 
 test("a not-found knowledge.context in the host's real error shape is a missing link; any other failure is rethrown", async () => {
-  const notFound = rig({ contextError: hostError("not_found", "knowledge.context failed: not found") });
+  const notFound = rig({ contextError: hostError("cloud_brain_not_found", "knowledge.context failed: not found") });
   await assert.rejects(() => notFound.store().route.create(create()), refusal(BOT_LINK_REFUSAL));
+  // An older extension's codes keep working.
+  for (const code of ["not_found", "not-found", "node_not_found"]) await assert.rejects(() => rig({ contextError: hostError(code) }).store().route.create(create()), refusal(BOT_LINK_REFUSAL), code);
   const down = rig({ contextError: hostError("operation-failed", "knowledge.context failed: the Brain is down") });
   await assert.rejects(() => down.store().route.create(create()), /the Brain is down/);
   assert.equal(notFound.writes().length + down.writes().length, 0);
 });
 
-test("a Brain refusal of the text (invalid-request, in the host's real error shape) maps to a fixed code on create and update, with the cause kept", async () => {
-  const refused = hostError("invalid-request", "memory.create failed: this Brain does not keep that text");
+test("a Brain rejection of the write (cloud_brain_rejected, in the host's real error shape) maps to a fixed code on create and update, with the cause kept", async () => {
+  const refused = hostError("cloud_brain_rejected", "memory.create failed: this Brain does not keep that text");
   const { store } = rig({ createError: refused, updateError: refused, records: mixed() });
   const mapped = (error: unknown) => (error as { code?: string }).code === BOT_WRITE_REFUSED && (error as { cause?: unknown }).cause === refused;
   await assert.rejects(() => store().route.create(create()), mapped);
   await assert.rejects(() => store().route.update({ id: "episode", scopes: [], content: "x" }), mapped);
-  // A plain `code` (an in-process route) and a memory_* code are refused text too; any other failure keeps its own error.
+  // An older extension's invalid-request, a plain `code` (an in-process route) and a memory_* code are the same; any other failure keeps its own error.
+  await assert.rejects(() => rig({ createError: hostError("invalid-request") }).store().route.create(create()), (error: unknown) => (error as { code?: string }).code === BOT_WRITE_REFUSED);
   await assert.rejects(() => rig({ createError: Object.assign(new Error("screen"), { code: "memory_screen" }) }).store().route.create(create()), (error: unknown) => (error as { code?: string }).code === BOT_WRITE_REFUSED);
   const down = hostError("operation-failed", "memory.create failed: the Brain is down");
   await assert.rejects(() => rig({ createError: down }).store().route.create(create()), (error: unknown) => error === down);
 });
 
 test("the route's own refusals are not mapped to a screen refusal", async () => {
-  const { store } = rig({ createError: hostError("invalid-request") });
+  const { store } = rig({ createError: hostError("cloud_brain_rejected") });
   await assert.rejects(() => store().route.create(create({ category: "preference" })), refusal(BOT_SLICE_REFUSAL));
 });
 

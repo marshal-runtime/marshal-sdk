@@ -116,7 +116,22 @@ function knowledgeProvider(owner: string) {
   return () => ({ id: "fixture.knowledge", version: "0.1.0", list: () => [descriptor], get: (name: string) => (name === descriptor.name ? descriptor : undefined), invoke: async () => ({ output: answer }) }) as never;
 }
 
-function setup(extra: { owner?: string } = {}) {
+/** A package with no bot that offers `knowledge.schema`, naming the Brain's signed-in person (the host's owner check calls it). */
+function schemaPackage(root: string, caller: string): string {
+  const dir = path.join(root, "schema-fixture");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "runtime-extension.json"), JSON.stringify({ schemaVersion: 1, identity: "@fixture/schema", version: "0.1.0", displayName: "Fixture schema", entrypoint: "runtime.cjs", moduleFormat: "commonjs-bundle-v1", contributes: { capabilities: ["knowledge.schema"] } }));
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "@fixture/schema", version: "0.1.0", private: true, type: "commonjs", main: "runtime.cjs" }));
+  fs.writeFileSync(
+    path.join(dir, "runtime.cjs"),
+    `const descriptor = { protocolVersion: "1.0.0", name: "knowledge.schema", version: "0.1.0", title: "schema", description: "schema", inputSchema: { type: "object" }, outputSchema: { type: "object", additionalProperties: false, properties: { caller: { type: "string" } } }, permissions: [{ permission: "knowledge.schema", risk: "low" }] };
+module.exports = { activate() { return { capabilityProviders: [{ id: "@fixture/schema", version: "0.1.0", list: () => [descriptor], get: (name) => (name === descriptor.name ? descriptor : undefined), async invoke() { return { output: { caller: ${JSON.stringify(caller)} } }; } }] }; } };
+`,
+  );
+  return dir;
+}
+
+function setup(extra: { owner?: string; caller?: string } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "marshal-sdk-bots-")));
   const workspace = path.join(root, "workspace");
   fs.mkdirSync(workspace);
@@ -124,7 +139,7 @@ function setup(extra: { owner?: string } = {}) {
   fs.writeFileSync(tokenFile, "token-one");
   fs.writeFileSync(`${tokenFile}.expires`, new Date(START + 3 * 3_600_000).toISOString());
   const config: BotsConfig = parseBotsConfig({
-    packages: [fixturePackage(root)],
+    packages: [fixturePackage(root), ...(extra.caller ? [schemaPackage(root, extra.caller)] : [])],
     workspace: { name: "fixture", root: workspace },
     stateRoot: path.join(root, "state"),
     outRoot: path.join(root, "out"),
@@ -283,6 +298,21 @@ test("bot host: a bot session cannot run a TypeScript block unless a plugin rule
   assert.equal(module?.status, "denied", JSON.stringify(module));
   assert.equal(module.error.code, "bot_not_allowed");
   await botHost.dispose();
+});
+
+test("bot host: the plugin context's memoryWritesBlocked is true for a bot whose owner does not match the Brain's signed-in person, and false otherwise", async () => {
+  const blockedFor = async (caller: string) => {
+    const { config } = setup({ caller });
+    let context: Parameters<NonNullable<BotHostPlugin["start"]>>[0] | undefined;
+    const botHost = await createBotHost({ config, query: backend().query, now: clock().now, kit: false, startScheduler: false, env: {}, plugins: [{ id: "probe", start: async (given) => void (context = given) }] });
+    try {
+      return { fx: context!.memoryWritesBlocked!("fx"), other: context!.memoryWritesBlocked!("nobody") };
+    } finally {
+      await botHost.dispose();
+    }
+  };
+  assert.deepEqual(await blockedFor("someone.else@example.com"), { fx: true, other: false });
+  assert.deepEqual(await blockedFor(OWNER), { fx: false, other: false });
 });
 
 test("bot host: knowledge answers lose the memories a bot may not see (the owner's override applies), and the runtime really marks a TypeScript block's call as nested", async () => {

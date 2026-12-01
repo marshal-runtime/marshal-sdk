@@ -511,10 +511,13 @@ export function errorCodeOf(error: unknown): string {
   return typeof code === "string" ? code : "";
 }
 
+/** Codes of a failed Brain call that mean no such record: the extension's `cloud_brain_not_found`, and the older spellings. */
+export const NOT_FOUND_CODES: ReadonlySet<string> = new Set(["cloud_brain_not_found", "not_found", "not-found", "node_not_found"]);
+
 /** The Brain extension does not have that capability (yet), or has no such record. */
 const missing = (error: unknown): boolean => {
   const code = errorCodeOf(error);
-  return code === "not_found" || code === "not-found" || /capability_not_found|not registered|unknown capability/i.test(String((error as Error)?.message ?? ""));
+  return NOT_FOUND_CODES.has(code) || /capability_not_found|not registered|unknown capability/i.test(String((error as Error)?.message ?? ""));
 };
 
 const unavailable = () => Object.assign(new Error("This session has no memory store: the host connects no Brain."), { code: "unavailable" });
