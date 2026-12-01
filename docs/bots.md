@@ -62,6 +62,7 @@ Every path is absolute. Unknown keys fail.
 | `claude.tokenFile` | A file holding a Claude subscription OAuth access token, with an optional `<tokenFile>.expires` holding an ISO time. |
 | `claude.configDir` | The `CLAUDE_CONFIG_DIR` every Claude process gets, kept apart from the machine's own `~/.claude`. |
 | `link` | Optional. Serves the host over HTTP (`POST /v1/invoke`) with the bearer token in `tokenFile`. |
+| `slack.<bot>` | Optional, one entry per Slack-enabled bot (see "Slack front"): `botTokenFile`, `appTokenFile`, `allow` (emails besides the owner), `channel` (`private` default or `public`). |
 | `overrides` | Test-only. `budgetUsd` replaces a bot's monthly budget; `fixtures` passes fixture files to a bot's capabilities; `scheduler: false` keeps schedules from firing. The host logs every override it applies. |
 
 ### Claude: the token file
@@ -130,9 +131,25 @@ The ledger is append-only JSONL under `<stateRoot>/ledger/`, one file per UTC mo
 - **KPIs.** Each KPI job calls the KPI's measure capability and writes a `kpi` row with the value, sample size and window. Two nulls in a row raise a gap.
 - **Report card.** The daily job writes `<outRoot>/<bot>/report-card.md` and `report-card.json`.
 
+## Slack front
+
+A bot whose manifest has `identity.slack {appId, agent}` and whose `bots.json` has a `slack.<bot>` entry gets its own Slack app, one private channel (`#bot-<id>`) and a chat agent. The host runs one Socket Mode connection per bot, never a model, until a person writes.
+
+```json
+"slack": { "databot": { "botTokenFile": "/srv/secrets/databot-slack-bot-token", "appTokenFile": "/srv/secrets/databot-slack-app-token" } }
+```
+
+- **Tokens.** Two files, mode 600, outside the workspace and every bot's output folder. The host refuses to start if a token file, `stateRoot`, `claude.tokenFile`, `link.tokenFile` or `brain.credentialsFile` sits under a folder a bot session's native `Read` reaches (the workspace root, a bot's `outDir`). A token for another app than the manifest's `appId` keeps the front off with a desk gap.
+- **Who may talk to the bot.** The owner. `slack.<bot>.allow` adds addresses only once the host filters Brain memories by who is asking; until then a non-empty `allow` is ignored and the host raises a gap. A sender must be a full, non-bot member of the app's workspace whose Slack email matches.
+- **Where it answers.** In the thread of the message that mentioned it, or in a DM; `/<handle> status|kpis|incidents` answer from the host at $0, `/<handle> ask` and `pause`/`resume` (owner only) are the rest. Daily and hourly caps apply; more than 20 session starts in an hour stops the front and raises a gap.
+- **The chat session** starts from the event `bot.<id>.slack` and gets a `chat` role: it reads (`knowledge.*`, `marshal.tool.recall`, `marshal.bots.self`, its package's capabilities that are `low` risk), may call `marshal.bots.slack.reply` at most 3 times (destination fixed by the host), writes nothing and has no memory, state or desk tools. Its native `Read`, `Grep` and `Glob` stop at the workspace root: the bot's output folder (its desk and findings) is out of reach. Message text reaches it only inside `untrusted` blocks.
+- **A `low` capability is reachable from Slack by every allowed sender.** An extension author must therefore mark any capability that writes state, emits events or costs money `medium` or higher in its descriptor `permissions`; the Slack front gives a chat session only the bot's own capabilities whose every permission is `low`. The work role (routines and events) keeps all of them.
+- **Work sessions** may post incident lines to the channel with `marshal.bots.channel.post` (30 a day), nowhere else.
+- **Owner check.** Outside test mode the Brain caller (`knowledge.schema`'s `caller`) must equal the bot's owner; otherwise the bot's sessions are refused `marshal.tool.remember` / `forget` (`bot_owner_mismatch`) and the owner's desk gets a gap. `overrides.owner.<bot>` (test only, logged) changes the owner for a run and skips this comparison.
+
 ## Delivery
 
-Each bot has one owner route, `bot:<id>`. Its decisions, questions and gaps are written as files to `<outRoot>/<bot>/desk/outbox`. No bot sends Slack, email or any message to a person.
+Each bot has one owner route, `bot:<id>`. Its decisions, questions and gaps are written as files to `<outRoot>/<bot>/desk/outbox`. No bot sends email or a message of its own to a person. With the Slack front on, the host also mirrors that route into the bot's channel (the file is written first, the Slack post is best-effort).
 
 ## Stopping
 
