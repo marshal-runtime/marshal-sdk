@@ -220,6 +220,37 @@ test("links are stored by the id the check resolved, so a search hit's cloud: fo
   assert.equal(writes().length, before);
 });
 
+test("edges the Brain sets on a bot's row (written_by_bot, bot_wrote, on_behalf_of) are never written back, and do not count as the link a row needs", async () => {
+  const { store, writes } = rig({ nodes: ["zyg:airflow_dag:daily", "zyg:bot:databot"] });
+  const route = store("consolidator").route;
+  const serverSet = [
+    { nodeId: "zyg:bot:databot", rel: "written_by_bot" },
+    { nodeId: "zyg:bot:databot", rel: " Bot_Wrote " },
+    { personId: OWNER, rel: "on_behalf_of" },
+  ];
+  const created = await route.create(create({ scope: PATTERN, links: [...serverSet, { nodeId: "zyg:airflow_dag:daily", rel: "about" }] }));
+  assert.deepEqual(writes().at(-1)!.input.links, [{ nodeId: "zyg:airflow_dag:daily", rel: "about" }]);
+  await route.update({ id: created.id, scopes: [], content: "better", links: [...serverSet, ...LINKED] });
+  assert.deepEqual(writes().at(-1)!.input.links, LINKED);
+  const before = writes().length;
+  await assert.rejects(() => route.create(create({ scope: PATTERN, links: serverSet })), refusal(BOT_LINK_REFUSAL), "the bot's own node is not what a row is about");
+  await assert.rejects(() => route.update({ id: created.id, scopes: [], links: serverSet }), refusal(BOT_LINK_REFUSAL));
+  const linked = await route.link({ id: created.id, scopes: [], links: serverSet });
+  assert.equal(linked.id, created.id, "a link call left with nothing to add writes nothing");
+  assert.equal(writes().length, before);
+});
+
+test("a promotion carries the pattern's links to the team row without the edges the Brain set on the bot's row", async () => {
+  const { store, writes } = rig({ nodes: ["zyg:airflow_dag:daily", "zyg:bot:databot"], records: [row("p1", PATTERN, MINE, { version: 1 })] });
+  await store("consolidator").route.promote({
+    patternId: "p1",
+    expect: "v1",
+    content: "c",
+    links: [{ nodeId: "zyg:bot:databot", rel: "written_by_bot" }, { personId: OWNER, rel: "on_behalf_of" }, ...LINKED],
+  });
+  assert.deepEqual(writes().at(-1)!.input.links, LINKED);
+});
+
 test("normalizeNodeId drops the hit prefix and the route tag in any order, repeatedly, as the extension's reader does", () => {
   assert.equal(normalizeNodeId("[brain]cloud:zyg:table:x"), "zyg:table:x");
   assert.equal(normalizeNodeId("cloud:[a]cloud:[b]zyg:table:x"), "zyg:table:x");

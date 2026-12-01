@@ -37,6 +37,14 @@ export const BOT_WRITE_REFUSED = "bot_write_refused";
 /** The words a session sees for that refusal: the tool error keeps the message, not the code, so the prompts quote this. */
 export const BOT_WRITE_REFUSAL = "The Brain refused this text";
 
+/**
+ * Edges the Brain adds to a bot's row itself (who wrote it, for whom). A read hands them back with the row's links, and the
+ * Brain refuses a write that names them, so a write that carries a row's links forward leaves them out.
+ */
+const SERVER_SET_RELS = new Set(["written_by_bot", "bot_wrote", "on_behalf_of"]);
+/** Whether a link is an edge only the Brain sets, by its relation name. */
+export const isServerSetLink = (link: BrainMemoryLink): boolean => typeof link.rel === "string" && SERVER_SET_RELS.has(link.rel.trim().toLowerCase());
+
 const refuse = (message = BOT_SLICE_REFUSAL) => Object.assign(new Error(message), { code: "invalid-request" });
 
 export const workspaceScope = (workspace: string): MemoryScope => ({ id: "workspace", key: {}, name: workspace });
@@ -202,10 +210,14 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     if (found) linkCache.add(node);
     return found;
   };
-  /** The Brain stores a link's id as given and checks nothing, so a search hit's `cloud:`/`[route]` form would make a dangling edge: links are stored by the id the check resolved. */
+  /**
+   * The Brain stores a link's id as given and checks nothing, so a search hit's `cloud:`/`[route]` form would make a dangling edge: links are stored by the id the check resolved.
+   * Edges the Brain sets itself are left out.
+   */
   const storedLinks = (links: readonly BrainMemoryLink[] | undefined) =>
     links
-      ?.map((link) => (typeof link.nodeId === "string" ? { ...link, nodeId: normalizeNodeId(link.nodeId) } : link))
+      ?.filter((link) => !isServerSetLink(link))
+      .map((link) => (typeof link.nodeId === "string" ? { ...link, nodeId: normalizeNodeId(link.nodeId) } : link))
       .filter((link) => link.nodeId !== "");
   const pathCache = new Set<string>();
   /** Whether the Brain opens a path link as indexed code: a traverse starts from a link's path the way it does from a node id. */
@@ -242,7 +254,7 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     return given.filter((_, index) => open[index]);
   };
   const requireLink = async (links: readonly BrainMemoryLink[] | undefined) => {
-    for (const link of links ?? []) if (typeof link.nodeId === "string" && link.nodeId && (await resolves(link.nodeId))) return;
+    for (const link of storedLinks(links) ?? []) if (typeof link.nodeId === "string" && link.nodeId && (await resolves(link.nodeId))) return;
     throw refuse(BOT_LINK_REFUSAL);
   };
 
@@ -373,8 +385,10 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     },
     link: async (input) => {
       const record = (await fenced(input.id))!;
-      for (const link of storedLinks(input.links) ?? []) if (typeof link.nodeId === "string" && !(await resolves(link.nodeId))) throw refuse(BOT_LINK_REFUSAL);
-      return inner.link({ ...input, links: storedLinks(input.links) ?? input.links, id: record.id, scopes: [slice] });
+      const links = storedLinks(input.links) ?? [];
+      for (const link of links) if (typeof link.nodeId === "string" && !(await resolves(link.nodeId))) throw refuse(BOT_LINK_REFUSAL);
+      if (!links.length) return record;
+      return inner.link({ ...input, links, id: record.id, scopes: [slice] });
     },
     delete: async (input) => {
       const record = await fenced(input.id, { missingOk: true });

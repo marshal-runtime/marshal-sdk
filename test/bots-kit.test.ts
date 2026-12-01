@@ -451,6 +451,16 @@ test("the union of links is capped at 50, most shared first, with the dropped co
   assert.deepEqual(links[0], shared, "the shared link comes first");
 });
 
+test("the union leaves out the edges the Brain set on the bot's rows, so they take no place under the cap", () => {
+  const bot = [{ nodeId: "zyg:bot:databot", rel: "written_by_bot" }, { personId: "omer@zyg.com", rel: "on_behalf_of" }];
+  const one = listed("a", "episode", "", "2026-11-01T00:00:00.000Z", { links: [...bot, ...Array.from({ length: 30 }, (_, index) => ({ nodeId: `zyg:a${index}` }))] });
+  const two = listed("b", "episode", "", "2026-11-02T00:00:00.000Z", { links: [...bot, ...Array.from({ length: 20 }, (_, index) => ({ nodeId: `zyg:b${index}` }))] });
+  const { links, dropped } = unionLinks([one, two]);
+  assert.equal(links.length, 50);
+  assert.equal(dropped, 0);
+  assert.ok(!links.some((link) => link.rel), "no server-set edge is carried");
+});
+
 // ---------------------------------------------------------------------------------------------------------------------
 // memory.apply
 
