@@ -1097,6 +1097,20 @@ export class HostMemory {
     }
   }
 
+  /**
+   * A writer that does not go through these tools (the bots kit's consolidator, over its own slice route) changed the scopes
+   * at or under `scopePrefix`: their cached rows and read times go, so the next turn reads them again before it renders, and
+   * the ids it removed stay out of a background read that started before.
+   */
+  invalidate(scopePrefix: string, removed: readonly string[] = []): void {
+    for (const id of removed) this.forgotten.add(id);
+    for (const key of [...this.cache.keys(), ...this.readAt.keys()]) {
+      if (!key.endsWith(`|${scopePrefix}`) && !key.includes(`|${scopePrefix}/`)) continue;
+      this.cache.delete(key);
+      this.readAt.delete(key);
+    }
+  }
+
   /** The stores to try for a memory by id: the one whose cache holds it first, then the rest in home order. */
   private storesFor(session: SessionRecord | undefined, id: string): MemoryStore[] {
     const stores = this.requireStores(session);

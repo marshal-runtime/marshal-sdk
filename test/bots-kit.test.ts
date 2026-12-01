@@ -1207,6 +1207,26 @@ test("a page that fails to read never fails the turn: the block holds the other 
   assert.deepEqual(memory.promptContext(SESSION)!.entries.map((entry) => entry.fact), ["an episode"]);
 });
 
+test("after a consolidation the next bot session reads the slice again: retired and merged rows are not served from the host cache (E18 bug 6)", async () => {
+  const r = rig();
+  const older = r.seed(EPISODE, "the loader times out");
+  const a = r.seed(EPISODE, "the loader is fine; the source was late");
+  const merged = r.seed(EPISODE, "the source was late again").id;
+  const store = botMemoryStore(r.call, { workspace: "zyg", bot: "databot", owner: OWNER, role: "work" });
+  const memory = new HostMemory({ store: () => store }, sessions);
+  (r.context.host as unknown as { memory: HostMemory }).memory = memory;
+  await memory.warm(SESSION, () => undefined, "task");
+  assert.ok(memory.promptContext(SESSION)!.entries.some((entry) => /loader times out/.test(entry.fact)), "the cache holds the slice before the run");
+  await r.list();
+  const out = await r.apply(plan([{ op: "retire", id: older.id, newerId: a.id }, { op: "merge", ids: [a.id, merged], fact: "A late source looks like a loader timeout" }]));
+  assert.equal(out.applied, true);
+  const next = { ...SESSION, id: `${SESSION.id}-next` } as SessionRecord;
+  await memory.warm(next, () => undefined, "task");
+  const facts = memory.promptContext(next)!.entries.map((entry) => entry.fact);
+  assert.ok(!facts.some((fact) => /loader times out|source was late again/.test(fact)), facts.join(" | "));
+  assert.ok(facts.some((fact) => /A late source looks like a loader timeout/.test(fact)), facts.join(" | "));
+});
+
 test("a consolidator session's prompt holds no memory block: only the rows memory.list shows reach it", async () => {
   const b = brain();
   b.seed(EPISODE, "an episode");
