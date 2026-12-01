@@ -36,6 +36,9 @@ import { botKitPlugin } from "../kit/plugin.js";
 import { mergePluginMaps, pluginMemoryWriters, pluginToolRules, type BotHostContext, type BotHostPlugin } from "./plugins.js";
 import { BOT_JOBS, reconcileBots, setBotEnabled, type LoadedBot, type ReconcileResult } from "./reconcile.js";
 
+/** Operations whose answers come from the bot's own slice route, already filtered there; the knowledge filter skips them. */
+const SLICE_READS = /^(marshal\.tool\.recall|marshal\.bots\.memory\.[a-z][a-zA-Z0-9]*)$/;
+
 /** The Slack front's options in the default plugin list (exported so a test can see `memoryFilter`). */
 export function defaultSlackFrontOptions(config: BotsConfig): SlackFrontOptions {
   return { settingsOf: (bot) => config.slack?.[bot], ports: hostCommandPorts, memoryFilter: true };
@@ -562,6 +565,9 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       const result = await next();
       const name = botNameOf(session);
       if (!name || call.tool !== "runtime_exec") return result;
+      // The slice route already filters the bot's own memory reads (v3 N1): its rows carry no scope or access, so the
+      // knowledge filter would drop every one. Only a direct operation call is exempt; a TypeScript block stays filtered.
+      if (call.args.targetType === "operation" && typeof call.args.target === "string" && SLICE_READS.test(call.args.target)) return result;
       const workspaceScope = `workspace:${config.workspace.name}`;
       return filterKnowledgeResult(result, { workspaceScope, slice: `${workspaceScope}/bot=${name}`, owner: bots.get(name)!.entry.owner });
     },

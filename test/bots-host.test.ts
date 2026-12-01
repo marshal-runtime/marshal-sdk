@@ -333,6 +333,44 @@ test("bot host: a bot session with an unknown role label gets chat, the narrowes
   }
 });
 
+test("bot host: the bot's own slice reads (marshal.bots.memory.*) skip the knowledge filter; a knowledge answer in the same session is still filtered", async () => {
+  const boss = "boss@example.com";
+  const { config } = setup({ owner: boss });
+  const rows = [
+    { id: "mem_slice_a", text: "pattern a", createdAt: "2026-12-01T00:00:00.000Z", links: [] },
+    { id: "mem_slice_b", text: "pattern b", createdAt: "2026-12-01T00:00:00.000Z", links: [] },
+  ];
+  const plugin: BotHostPlugin = {
+    id: "memlist",
+    operations: {
+      "marshal.bots.memory.list": {
+        title: "List",
+        description: "Lists the slice.",
+        caller: "bot",
+        risk: "low",
+        roles: ["work"],
+        input: { type: "object", additionalProperties: false, properties: {} },
+        output: { type: "object", additionalProperties: false, properties: { rows: { type: "array" } } },
+        run: async () => ({ rows }),
+      },
+    },
+  };
+  const { query, seen } = backend([{ target: "marshal.bots.memory.list" }, { target: "knowledge.context", input: { target: { kind: "node", id: "zyg:table:orders" } } }]);
+  const botHost = await createBotHost({ config, query, now: clock().now, kit: false, startScheduler: false, env: {}, providerSources: [knowledgeProvider(boss)], plugins: [plugin] });
+  try {
+    const [sessionId] = (await botHost.api.runNow("fx", { routine: "r1" })).sessionIds;
+    await idle(botHost, sessionId!);
+    await settle();
+    const listed = seen.calls.find((call) => call.target === "marshal.bots.memory.list")?.result;
+    assert.equal(listed?.status, "success", JSON.stringify(listed));
+    assert.deepEqual(listed.result.output.rows.map((row: { id: string }) => row.id), ["mem_slice_a", "mem_slice_b"], "slice rows carry no scope or access; the slice route filtered them already");
+    const answer = seen.calls.find((call) => call.target === "knowledge.context")?.result;
+    assert.deepEqual(answer?.result.output.nodes.map((node: { id: string }) => node.id), ["zyg:table:orders", "mem_team", "mem_mine"], "a knowledge answer is still filtered");
+  } finally {
+    await botHost.dispose();
+  }
+});
+
 test("bot host: knowledge answers lose the memories a bot may not see (the owner's override applies), and the runtime really marks a TypeScript block's call as nested", async () => {
   const boss = "boss@example.com";
   const { config } = setup({ owner: boss });
