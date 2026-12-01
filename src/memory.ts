@@ -784,7 +784,7 @@ export class HostMemory {
     return value;
   }
 
-  private async read(store: MemoryStore, scope: string): Promise<Held> {
+  private async read(store: MemoryStore, scope: string, attempt = 0): Promise<Held> {
     const key = this.cacheKey(store, scope);
     const startedAt = Date.now();
     const epoch = this.epoch.get(key) ?? 0;
@@ -805,7 +805,9 @@ export class HostMemory {
       if (left > 0) this.reading.set(key, left);
       else this.reading.delete(key);
     }
-    if ((this.epoch.get(key) ?? 0) !== epoch) return this.read(store, scope);
+    // Invalidated while the lists ran: read again, at most twice; a third stale answer is kept without a read time, so the next turn reads it again.
+    const stale = (this.epoch.get(key) ?? 0) !== epoch;
+    if (stale && attempt < 2) return this.read(store, scope, attempt + 1);
     // The personal home keeps only the scope it was asked for: another scope through that route is not this person's block.
     const ofScope = (records: BrainMemory[]) => (store.home === "personal" ? records.filter((record) => record.scope === scope) : records);
     const alwaysOn = ofScope(listedOn);
@@ -820,7 +822,8 @@ export class HostMemory {
       recent: [...newer(held?.recent, recent), ...kept(recent)],
     };
     this.cache.set(key, merged);
-    this.readAt.set(key, Date.now());
+    if (stale) this.readAt.delete(key);
+    else this.readAt.set(key, Date.now());
     return merged;
   }
 
