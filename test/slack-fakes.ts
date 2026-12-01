@@ -131,6 +131,7 @@ export interface FakeContext extends BotHostContext {
   sessionStates: Map<string, "running" | "idle" | "failed">;
   paused: boolean;
   answers: any[];
+  decisionEntries: Map<string, any>;
   nextSessionId: string;
   noSessions: boolean;
 }
