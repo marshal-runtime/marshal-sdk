@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-
-
+import { test } from "node:test";
+import { botPromptLayer } from "../src/bots/host/prompt-layer.js";
 
 const text = (speaks?: boolean, role?: "work" | "chat") =>
   botPromptLayer({ displayName: "Databot", owner: "owner@example.com", monthToDateUsd: 0, ...(role ? { role } : {}), ...(speaks ? { speaks } : {}) }).sections!.map((section) => section.text).join("\n");
