@@ -10,6 +10,14 @@
 // layer they reach, and their declarations. The only packages left external are the ones the host already has:
 // `@marshal/agent-runtime-claude` and `zod` at runtime, `@anthropic-ai/claude-agent-sdk` for types. They are peers, so
 // the host's own copies (its own patched runtime packs) are the ones used. Any other external import fails the pack.
+//
+// A fifth entry, `@marshal/sdk/bots` (bots v3 Z1), holds the bot core (types, manifest parsing, ledger, run state,
+// budget, KPIs, report card, desk route, prompt layer) for a host that runs bot units on its own engine. It is built
+// apart, `yaml` bundled and `zod` its only external, and checked against allow-lists. The pack fails on:
+//   - any other external, including the peers that start Claude;
+//   - any package input but `yaml`;
+//   - any source file outside the pure bot core.
+// So it never reaches the SDK's host (`createMarshalHost`), the bot host, a model, or `@marshal/runtime`.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -28,6 +36,18 @@ const entries = {
   "session-server": "src/session-server.ts",
   "session-prompt": "src/session-prompt.ts",
 };
+// Built in its own pass (no shared chunks with the entries above). Allow-lists, not deny-lists: a new import that
+// reaches anything else fails here (and in test/bots-portable.test.ts), whatever it would have pulled in.
+const portableEntries = { bots: "src/bots/portable.ts" };
+const portableExternals = ["zod"];
+const portablePackages = new Set(["yaml"]);
+const portableSources = [
+  /^src\/bots\/(portable|types)\.ts$/,
+  /^src\/bots\/core\/(?!memory-slice\.ts$)[^/]+\.ts$/,
+  /^src\/bots\/host\/prompt-layer\.ts$/,
+  /^src\/bots\/host\/slack\/(envelope|sender|commands|scan)\.ts$/,
+  /^src\/(agent-entries|prompt-layers|native-tools|routine-file|tenant-zone)\.ts$/,
+];
 // Bundled, not a peer: the session prompt is the text of the SDK's own pin of the prompt package, whatever the host has.
 const bundled = ["@marshal/agent-runtime-prompt"];
 const bundledResolver = {
@@ -68,6 +88,34 @@ const builtins = new Set((await import("node:module")).builtinModules);
 const stray = [...external].filter((name) => !builtins.has(name) && !Object.keys(peers).some((peer) => name === peer || name.startsWith(`${peer}/`)));
 if (stray.length) throw new Error(`The agent port reaches packages a host does not provide: ${stray.join(", ")}`);
 
+const portable = await build({
+  entryPoints: Object.fromEntries(Object.entries(portableEntries).map(([name, source]) => [name, path.join(root, source)])),
+  outdir: path.join(stage, "dist"),
+  bundle: true,
+  format: "esm",
+  platform: "node",
+  target: "node22",
+  external: Object.keys(peers).flatMap((peer) => [peer, `${peer}/*`]),
+  // A bundled CommonJS dependency may call require() on a Node built-in from ESM output.
+  banner: { js: 'import { createRequire as __marshalCreateRequire } from "node:module"; const require = __marshalCreateRequire(import.meta.url);' },
+  metafile: true,
+  logLevel: "warning",
+});
+const packageOf = (input) => input.match(/.*node_modules\/((?:@[^/]+\/)?[^/]+)/)?.[1];
+const portableInputs = Object.keys(portable.metafile.inputs).map((input) => path.relative(root, path.resolve(process.cwd(), input)).split(path.sep).join("/"));
+const outsideCore = portableInputs.filter((input) => (packageOf(input) ? !portablePackages.has(packageOf(input)) : !portableSources.some((allowed) => allowed.test(input))));
+if (outsideCore.length) throw new Error(`@marshal/sdk/bots reaches files outside the bot core: ${outsideCore.join(", ")}`);
+const portableStray = [
+  ...new Set(
+    Object.values(portable.metafile.outputs)
+      .flatMap((output) => output.imports)
+      .filter((entry) => entry.external && !entry.path.startsWith("node:") && !builtins.has(entry.path) && !portableExternals.some((name) => entry.path === name || entry.path.startsWith(`${name}/`)))
+      .map((entry) => entry.path),
+  ),
+];
+if (portableStray.length) throw new Error(`@marshal/sdk/bots imports packages beyond ${portableExternals.join(", ")}: ${portableStray.join(", ")}`);
+const allEntries = { ...entries, ...portableEntries };
+
 // Declarations: tsc writes every file of the closure (the desktop-only typings of the provider layer report errors but
 // still emit); only the files the two entries reach are packed.
 const declarations = path.join(stage, "declarations");
@@ -77,7 +125,7 @@ try {
     [
       path.join(root, "node_modules", "typescript", "bin", "tsc"),
       "--ignoreConfig",
-      ...Object.values(entries),
+      ...Object.values(allEntries),
       "--declaration",
       "--emitDeclarationOnly",
       "--outDir",
@@ -106,7 +154,7 @@ try {
 }
 // A provider-layer module tsc could not declare (desktop-only typings) is packed as an empty module: its types read as
 // `any` in a host with skipLibCheck. The two entries themselves must be declared.
-const entryDeclarations = Object.values(entries).map((source) => path.join(declarations, source.replace(/\.ts$/, ".d.ts")));
+const entryDeclarations = Object.values(allEntries).map((source) => path.join(declarations, source.replace(/\.ts$/, ".d.ts")));
 for (const file of entryDeclarations) if (!fs.existsSync(file)) throw new Error(`tsc wrote no declaration ${path.relative(declarations, file)}`);
 const reached = new Set();
 const pending = [...entryDeclarations];
@@ -136,10 +184,10 @@ fs.rmSync(declarations, { recursive: true, force: true });
 const manifest = {
   name: sdk.name,
   version: `${sdk.version}-port.${sha.slice(0, 7)}`,
-  description: "The Marshal SDK's Claude agent port, session store, session marshal server and default session prompt, for hosts that bring their own runtime packs.",
+  description: "The Marshal SDK's Claude agent port, session store, session marshal server, default session prompt and bot core, for hosts that bring their own runtime packs.",
   type: "module",
   exports: Object.fromEntries(
-    Object.entries(entries).map(([name, source]) => [
+    Object.entries(allEntries).map(([name, source]) => [
       `./${name}`,
       { types: `./types/${source.replace(/\.ts$/, ".d.ts")}`, import: `./dist/${name}.js` },
     ]),
