@@ -8,7 +8,7 @@ import { PLAYBOOK_CONTRACT, serializePlaybook, sourceHashOf, type PlaybookPage }
 import type { DecisionEntry } from "../src/decisions.js";
 import { botKitPlugin, checkPlan, KEEP_OPTION, PLAYBOOK_LINE, PlanSchema, PROMOTE_OPTION, runIdsIn, unionLinks, type ListedRow, type Plan } from "../src/bots/kit/index.js";
 import { resetDroppedGaps } from "../src/bots/kit/consolidate.js";
-import { pollPromotions } from "../src/bots/kit/promotion.js";
+import { MAX_SETTLE_FAILURES, pollPromotions } from "../src/bots/kit/promotion.js";
 import { pluginToolRules, type BotHostContext } from "../src/bots/host/plugins.js";
 import { declaredUnits, type LoadedBot } from "../src/bots/host/reconcile.js";
 import type { BotRole, LedgerRow } from "../src/bots/types.js";
@@ -976,6 +976,24 @@ test("an answer the poll cannot settle does not hold up the next one, and the ow
   broken = false;
   assert.equal(await pollPromotions(r.context, "databot", () => own), 1);
   assert.equal(teamWrites(r), 1);
+});
+
+test("an answer that keeps failing is kept in the bot after five tries, with one more gap, and its record does not come back", async () => {
+  const r = rig();
+  r.seed(PATTERN, "load fails on Mondays");
+  await proposal(r, "s1");
+  await r.plugin.start!(r.context);
+  const question = [...r.entries.values()][0]!;
+  await r.context.host.decisions.answer({ questionId: question.id, choice: 0, route: "slack" });
+  const own = botMemoryStore(r.call, { workspace: "zyg", bot: "databot", owner: OWNER, role: "consolidator" });
+  const failing = { ...own, route: { ...own.route, get: async () => { throw Object.assign(new Error("the Brain answered something odd"), { code: "operation-failed" }); } } };
+  for (let poll = 0; poll < MAX_SETTLE_FAILURES - 1; poll++) assert.equal(await pollPromotions(r.context, "databot", () => failing as never), 0);
+  assert.equal(await pollPromotions(r.context, "databot", () => failing as never), 1);
+  assert.equal(r.gaps.filter((gap) => /could not be settled/.test(gap)).length, 1);
+  assert.equal(r.gaps.filter((gap) => /failed 5 times and was kept/.test(gap)).length, 1);
+  assert.deepEqual(await r.context.runState.list("databot", "kit/promotion/"), []);
+  assert.equal(await pollPromotions(r.context, "databot", () => failing as never), 0);
+  assert.equal(teamWrites(r), 0);
 });
 
 test("asking about a newer version closes the open question about the older one on the desk", async () => {

@@ -34,7 +34,12 @@ export interface PendingPromotion {
   blockedTold?: boolean;
   /** A settle failed and the owner was told; later failures of this question are not told again. */
   failTold?: boolean;
+  /** Settles of this answer that failed so far; at `MAX_SETTLE_FAILURES` it is kept in the bot. */
+  failures?: number;
 }
+
+/** Failed settles of one approved answer before it is kept in the bot: a failure that never clears does not hold the record forever. */
+export const MAX_SETTLE_FAILURES = 5;
 
 /** Run-state prefix of the settled promotions of a bot: what each pattern's last question ended as, so it is not asked again. */
 export const SETTLED_STATE_PREFIX = "kit/promotion-settled/";
@@ -242,9 +247,24 @@ export async function pollPromotions(context: BotHostContext, bot: string, store
         const result = await settlePromotion(context, store, entry);
         if (result.settled) settled += 1;
       } catch (error) {
-        if (!pending.failTold) {
-          await context.gap(bot, `An approved promotion for ${bot} (pattern ${pending.patternId}) could not be settled: ${error instanceof Error ? error.message : String(error)}. It is tried again on the next poll.`);
-          await context.runState.put(bot, key, { ...pending, failTold: true } satisfies PendingPromotion);
+        const why = error instanceof Error ? error.message : String(error);
+        context.log(`bot-kit: the promotion of ${bot} pattern ${pending.patternId} could not be settled: ${why}`);
+        try {
+          // The record as it is now: the settle may have deleted it or flagged it before it failed.
+          const now = await context.runState.get(bot, key);
+          if (!isPending(now)) continue;
+          const failures = (now.failures ?? 0) + 1;
+          if (failures >= MAX_SETTLE_FAILURES) {
+            await markSettled(context, bot, now, "kept");
+            await context.runState.delete(bot, key);
+            await context.gap(bot, `An approved promotion for ${bot} (pattern ${now.patternId}) failed ${failures} times and was kept in the bot: ${why}. Nothing was shared.`);
+            settled += 1;
+            continue;
+          }
+          if (!now.failTold) await context.gap(bot, `An approved promotion for ${bot} (pattern ${now.patternId}) could not be settled: ${why}. It is tried again on the next poll.`);
+          await context.runState.put(bot, key, { ...now, failTold: true, failures } satisfies PendingPromotion);
+        } catch (inner) {
+          context.log(`bot-kit: could not record the failed promotion of ${bot} pattern ${pending.patternId}: ${inner instanceof Error ? inner.message : String(inner)}`);
         }
       }
       continue;
