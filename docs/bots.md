@@ -137,3 +137,14 @@ Each bot has one owner route, `bot:<id>`. Its decisions, questions and gaps are 
 ## Stopping
 
 Pause each bot (`marshal.bots.pause`) and then stop the process with SIGTERM. The host disposes the runtime and stops the liveness file; the pause stays recorded for the next start.
+
+## Another engine: `@marshal/sdk/bots`
+
+A host that runs its own sessions (zyg-agents' engine) uses the bot core without `bots serve`. The entry exports:
+- the types and `readExtensionBots`;
+- the ledger and run-state stores;
+- the budget, KPI and report-card functions;
+- `BotRoute`;
+- the bot prompt layer.
+
+Nothing in it starts a host, a scheduler or a model, and it never reaches `@marshal/runtime`. A host serves Brain memory through its own bridge, so the SDK's memory slice store is not part of the entry. `scripts/pack-agent-port.mjs` packs it as `./bots` beside the agent port, with every package but the peers bundled in. The pack fails if the entry reaches `createMarshalHost`, the bot host, `automations.ts`, `agent-provider.ts`, `memory.ts` or a `@marshal/runtime` package. `test/bots-portable.test.ts` checks the same rule on the compiled files.
