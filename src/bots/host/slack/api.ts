@@ -34,15 +34,22 @@ const MAX_RETRIES = 2;
 const MAX_RETRY_WAIT_MS = 10_000;
 
 /**
- * A Web API call's form body. Slack's read methods (`bots.info`, `users.info`, `conversations.info`, `conversations.replies`)
- * ignore a JSON body, so every method is sent as a form; objects and arrays (`blocks`) go as JSON text, which Slack reads.
+ * A Web API call's form body. Slack's read methods (`bots.info`, `users.info`, `users.lookupByEmail`, `conversations.info`,
+ * `conversations.replies`) ignore a JSON body, so every method is sent as a form; objects and arrays (`blocks`) go as JSON text, which Slack reads.
  */
 export function formBody(body: Record<string, unknown>): string {
   return new URLSearchParams(
     Object.entries(body)
-      .filter(([, value]) => value !== undefined)
-      .map(([key, value]) => [key, typeof value === "string" ? value : typeof value === "object" && value !== null ? JSON.stringify(value) : String(value)]),
+      .filter(([, value]) => value !== undefined && value !== null)
+      .map(([key, value]) => [key, typeof value === "string" ? value : typeof value === "object" ? JSON.stringify(value) : String(value)]),
   ).toString();
+}
+
+/** The content type and body the transport sends: a form for Web API calls, JSON for a `response_url`. */
+export function requestShape(request: Pick<SlackRequest, "form" | "body">): { contentType: string; body: string } {
+  return request.form
+    ? { contentType: "application/x-www-form-urlencoded", body: formBody(request.body ?? {}) }
+    : { contentType: "application/json; charset=utf-8", body: JSON.stringify(request.body ?? {}) };
 }
 
 /** The real transport over `node:https`. Tokens go in the header only and never into an error. */
@@ -50,14 +57,14 @@ export function httpsTransport(): SlackTransport {
   return (request) =>
     new Promise((resolve, reject) => {
       const url = new URL(request.url ?? `https://slack.com/api/${request.method}`);
-      const body = request.form ? formBody(request.body ?? {}) : JSON.stringify(request.body ?? {});
+      const { contentType, body } = requestShape(request);
       const req = https.request(
         {
           method: "POST",
           hostname: url.hostname,
           path: `${url.pathname}${url.search}`,
           headers: {
-            "Content-Type": request.form ? "application/x-www-form-urlencoded" : "application/json; charset=utf-8",
+            "Content-Type": contentType,
             "Content-Length": Buffer.byteLength(body),
             ...(request.token ? { Authorization: `Bearer ${request.token}` } : {}),
           },
