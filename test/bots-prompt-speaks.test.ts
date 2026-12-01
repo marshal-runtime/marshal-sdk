@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { test } from "node:test";
 import { botPromptLayer } from "../src/bots/host/prompt-layer.js";
 
@@ -18,6 +20,15 @@ test("bot prompt: a Slack bot's consolidator session has no Slack tool, so it ke
   const consolidator = text(true, "consolidator");
   assert.match(consolidator, /You never act outward: no messages, PRs or production writes\./);
   assert.doesNotMatch(consolidator, /You speak only through/);
+});
+
+test("databot: the watcher posts the opened line and the investigator the closed line (v3 §3.5, E25)", () => {
+  const prompt = (name: string) => fs.readFileSync(path.resolve("extensions/databot/prompts", `${name}.md`), "utf8");
+  assert.match(prompt("watcher"), /marshal\.bots\.channel\.post \{text: "Opened incident/);
+  assert.match(prompt("investigator"), /marshal\.bots\.channel\.post \{text: "Closed incident/);
+  assert.doesNotMatch(prompt("investigator"), /no messages,/);
+  for (const name of ["watcher", "investigator"]) assert.match(prompt(name), /If your rules say you speak in Slack/, `${name} posts only as a Slack bot`);
+  assert.match(prompt("watcher"), /other than `marshal\.bots\.channel\.post` fails/, "a failed post doesn't stop the watcher");
 });
 
 test("bot prompt: a chat session keeps its reply-only line whether or not the bot speaks in Slack", () => {
