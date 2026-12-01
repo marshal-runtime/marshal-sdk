@@ -177,6 +177,8 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
   const offline = new Set<string>();
   const active = () => plugins.filter((plugin) => !offline.has(plugin.id));
   const operationPlugin = new Map(plugins.flatMap((plugin) => Object.keys(plugin.operations ?? {}).map((name) => [name, plugin.id] as const)));
+  /** Answers from the bot's own slice route, already filtered there; the knowledge filter skips them. An exact set of names the host serves, so a bot package's own `marshal.bots.memory.*` capability stays filtered. */
+  const sliceReads: ReadonlySet<string> = new Set(["marshal.tool.recall", ...[...operationPlugin.keys()].filter((name) => name.startsWith("marshal.bots.memory."))]);
   /** The bot's own capabilities a session of each role may call: all for `work`, what active plugins grant otherwise. */
   const capabilitiesFor = (bot: HostedBot, role: BotRole): ReadonlySet<string> =>
     role === "work" ? bot.capabilities : new Set(active().flatMap((plugin) => plugin.roleCapabilities?.(bot, role) ?? []).filter((name) => bot.capabilities.has(name)));
@@ -594,6 +596,9 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       const result = await next();
       const name = botNameOf(session);
       if (!name || call.tool !== "runtime_exec") return result;
+      // The slice route already filters the bot's own memory reads (v3 N1): its rows carry no scope or access, so the
+      // knowledge filter would drop every one. Only a direct operation call is exempt; a TypeScript block stays filtered.
+      if (call.args.targetType === "operation" && typeof call.args.target === "string" && sliceReads.has(call.args.target)) return result;
       const workspaceScope = `workspace:${config.workspace.name}`;
       return filterKnowledgeResult(result, { workspaceScope, slice: `${workspaceScope}/bot=${name}`, owner: bots.get(name)!.entry.owner });
     },
