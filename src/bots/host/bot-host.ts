@@ -579,7 +579,8 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
           monthToDateUsd: spend.get(name)?.spentUsd ?? 0,
           ...(budgetUsd ? { budgetUsd } : {}),
           role,
-          ...(config.slack?.[name] ? { speaks: true } : {}),
+          // The Slack front's own gate (front.ts enabledFor): a manifest Slack identity plus host settings.
+          ...(bot.entry.identity?.slack !== undefined && config.slack?.[name] !== undefined ? { speaks: true } : {}),
           lines: active().flatMap((plugin) => plugin.promptLines?.(bot, role) ?? []),
         });
       },
