@@ -157,14 +157,15 @@ One explicit table per role: its host tools by name, plus a filter over the surf
 | `routine-tier1`, `routine-tier2` | as `worker` | the whole surface |
 | `routine-tier3` | `state`, `result.flag`, `self` | only the capabilities its task names (the `charterTask` session label) |
 | `kpi` | none | `low`-risk capabilities only |
-| `consolidator` | none (v3's plugin rules) | none |
+| `consolidator` | v3's, unchanged (the kit's operations and tool table; a charter bot's consolidator session is not a charter role) | none |
 
 Rules for every role:
 
 - **Never served**, whatever a table or a profile says: `marshal.tool.createAutomation`, `updateAutomation`, `deleteAutomation`, `runAutomationNow`; `forget`, `messageSession`, `startLane`, `updateSettings`, `goalSet`; `marshal.bots.pause`, `resume`, `runNow`.
 - A `marshal.bots.*` call that names another bot is refused. State keys and prefixes under `host/` are refused: the store, the notebook and the people files are written only by the host.
 - `decideBotCall`'s argument checks apply to every role that has the tool: `remember` only into the bot's slice with no `preference` and no `alwaysOn`; `knowledge.search` needs explicit non-memory kinds; `knowledge.context`, `impact` and `path` are not called from inside TypeScript and never on a memory node.
-- **Native tools on this host:** `Read`, `Grep` and `Glob` under the bot's roots, for every role. `Bash`, `Edit` and `Write` are refused, because nothing here confines a shell. zyg-agents' rule (DESIGN-v4 §4) is different and is enforced by its engine (V5): `Bash` only inside the agent-user sandbox, `Edit` and `Write` only when the profile says `repoWrite: true`.
+- **Native tools on this host (§4):** `Read`, `Grep` and `Glob` under the bot's roots for `worker` and `routine-tier1`/`tier2` only; the composer, `routine-tier3`, `kpi` and the consolidator get none. `Bash`, `Edit` and `Write` are refused, because nothing here confines a shell. zyg-agents' rule (DESIGN-v4 §4) is different and is enforced by its engine (V5): `Bash` only inside the agent-user sandbox, `Edit` and `Write` only when the profile says `repoWrite: true`.
+- A charter bot's session with no charter role label is refused every call.
 - v3 package bots keep `ROLE_TOOLS` and their guards unchanged.
 
 ### Conversations (M1)
@@ -173,11 +174,11 @@ A composer session belongs to one conversation: `dm:<slack user>`, `slack:<chann
 
 The sender rule is v3's: the owner plus `senders`, matched by verified email.
 
-**n10 (decision):** a composer writes memory and state only in a conversation whose latest sender is the owner. In any other conversation the write is **refused** (`bot_not_owner_conversation`); it is not stored as an episode. Reads and the reply stay open.
+**n10 (decision):** a composer writes memory and state only in a conversation the owner alone has written into: the flag turns false when anyone else speaks and never returns to true. In any other conversation the write is **refused** (`bot_not_owner_conversation`); it is not stored as an episode. Reads and the reply stay open.
 
 ### The notebook (n9)
 
-`host/notebook.json` is written by the host from the ledger and the store; no session tool writes it. It holds open asks, routines and their last results, KPIs with their latest values, workers in flight and the last 10 notable results. A session sees its own person's open asks plus those bot-level facts, never another person's asks. `slack.reply {text, ask?}`: the host records `ask` as an open ask, at most one per person per day (a second is dropped, the reply still goes out); the person's next message closes it.
+`host/notebook.json` is written by the host from the ledger and the store; no session tool writes it. It holds open asks, routines and their last results, KPIs with their latest values, workers in flight and the last 10 notable results. A DM session sees its own person's open asks plus those bot-level facts; thread and channel sessions see the bot-level facts only. Never another person's asks. `slack.reply {text, ask?}`: the host records `ask` as an open ask, at most one per person per day (a second is dropped, the reply still goes out); the person's next message closes it.
 
 ### The prompt
 

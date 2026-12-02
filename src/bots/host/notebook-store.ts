@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -11,9 +12,9 @@ import { emptyNotebook, recordAsk, closeAsks, type Notebook } from "../core/note
 const SLACK_USER = /^[A-Za-z0-9]{1,32}$/;
 
 function writeAtomic(file: string, content: string): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const temp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(temp, content);
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  fs.writeFileSync(temp, content, { mode: 0o600 });
   fs.renameSync(temp, file);
 }
 

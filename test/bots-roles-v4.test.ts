@@ -8,6 +8,8 @@ import { charterPromptLayer, charterRoleText, preferencesVisible } from "../src/
 import {
   CHARTER_HOST_TOOLS,
   CHARTER_ROLES,
+  charterReadRoots,
+  charterRoleFor,
   NEVER_SERVED,
   REPLY_CAP_DEFAULT,
   composerCapabilityProblems,
@@ -51,23 +53,7 @@ const info = (role: CharterRole, extra: Partial<CharterSessionInfo> = {}): Chart
 const allowed = (role: CharterRole, name: string, input: Record<string, unknown> = {}, extra: Partial<CharterSessionInfo> = {}) => decideCharterCall(info(role, extra), name, input).decision === "allow";
 
 test("never served: every item is refused for every role, whatever the table says", () => {
-  assert.deepEqual(
-    [...NEVER_SERVED].sort(),
-    [
-      "marshal.bots.pause",
-      "marshal.bots.resume",
-      "marshal.bots.runNow",
-      "marshal.tool.createAutomation",
-      "marshal.tool.deleteAutomation",
-      "marshal.tool.forget",
-      "marshal.tool.goalSet",
-      "marshal.tool.messageSession",
-      "marshal.tool.runAutomationNow",
-      "marshal.tool.startLane",
-      "marshal.tool.updateAutomation",
-      "marshal.tool.updateSettings",
-    ],
-  );
+  for (const name of ["marshal.bots.pause", "marshal.bots.resume", "marshal.bots.runNow", "marshal.tool.createAutomation", "marshal.tool.deleteAutomation", "marshal.tool.forget", "marshal.tool.goalSet", "marshal.tool.messageSession", "marshal.tool.runAutomationNow", "marshal.tool.startLane", "marshal.tool.updateAutomation", "marshal.tool.updateSettings"]) assert.ok(NEVER_SERVED.has(name), name);
   for (const role of CHARTER_ROLES) {
     for (const name of NEVER_SERVED) {
       const decision = decideCharterCall(info(role, { taskCapabilities: new Set([name]) }), name, {});
@@ -195,11 +181,11 @@ test("another bot's state or slice is refused", () => {
 });
 
 test("native tools on the SDK host: Read, Grep and Glob only; Bash, Edit and Write are refused for every role", async () => {
-  for (const tool of ["Read", "Grep", "Glob"]) assert.equal(decideNativeTool(tool).decision, "allow");
-  for (const tool of ["Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "Task"]) assert.equal(decideNativeTool(tool).decision, "deny", tool);
+  for (const tool of ["Read", "Grep", "Glob"]) assert.equal(decideNativeTool(tool, "worker").decision, "allow");
+  for (const role of CHARTER_ROLES) for (const tool of ["Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "Task"]) assert.equal(decideNativeTool(tool, role).decision, "deny", `${role} ${tool}`);
   // Through the real handler, for a session of each role.
   for (const role of CHARTER_ROLES) {
-    const handler = botCanUseTool(() => ({ bot: "fx", role: "work", ownCapabilities: new Set(), readRoots: ["/w"] }), "/w");
+    const handler = botCanUseTool(() => ({ bot: "fx", role: "work", ownCapabilities: new Set(), readRoots: charterReadRoots(role, ["/w"]) }), "/w");
     const kind = async (request: Record<string, unknown>) => (await handler(request as never, { sessionId: `s-${role}` })).kind;
     assert.equal(await kind({ kind: "shell", toolName: "Bash", command: "echo hi" }), "reject", role);
     assert.equal(await kind({ kind: "write", toolName: "Edit", path: "/w/a" }), "reject", role);
@@ -372,4 +358,41 @@ test("preferences appear only when the caller passes them, in the composer promp
   const prompt = assemble("composer", { preferences: ["Answer in Hebrew", "Short"] });
   assert.ok(prompt.content.includes("- Answer in Hebrew") && prompt.content.includes("What this person asked of you"));
   assert.ok(prompt.content.includes("higher is better, target 20, primary") && prompt.content.includes("owned by owner@example.com") && prompt.content.includes("Keep the storefront honest."));
+});
+
+test("native reads follow §4: a composer, tier3 and kpi session cannot Read, Grep or Glob; a worker and tier1/2 can, under their roots", async () => {
+  const roots = ["/w", "/out/fx"];
+  for (const role of CHARTER_ROLES) {
+    const handler = botCanUseTool(() => ({ bot: "fx", role: "work", ownCapabilities: new Set(), readRoots: charterReadRoots(role, roots) }), "/w");
+    const kind = async (request: Record<string, unknown>) => (await handler(request as never, { sessionId: "s" })).kind;
+    const reads = ["worker", "routine-tier1", "routine-tier2"].includes(role);
+    const expected = reads ? "approve-once" : "reject";
+    assert.equal(await kind({ kind: "read", toolName: "Read", path: "/w/a.py" }), expected, `${role} Read`);
+    assert.equal(await kind({ kind: "custom-tool", toolName: "Grep", arguments: { pattern: "x" } }), expected, `${role} Grep`);
+    assert.equal(await kind({ kind: "custom-tool", toolName: "Glob", arguments: { pattern: "*.md" } }), expected, `${role} Glob`);
+    assert.equal(await kind({ kind: "read", toolName: "Read", path: "/etc/passwd" }), "reject", `${role} outside the roots`);
+    assert.equal(await kind({ kind: "custom-tool", toolName: "runtime_exec", arguments: {} }), "approve-once", `${role} keeps the marshal tools`);
+  }
+});
+
+test("the consolidator of a charter bot is v3's; a charter session with no or an unknown role label is refused everything", () => {
+  assert.equal(charterRoleFor(true, "consolidator"), undefined, "v3's tables and the kit's operations apply");
+  assert.equal(charterRoleFor(false, "composer"), undefined, "a package bot is not a charter bot");
+  assert.equal(charterRoleFor(true, "composer"), "composer");
+  for (const label of [undefined, "nonsense", "work", "chat"]) {
+    const role = charterRoleFor(true, label)!;
+    for (const name of ["marshal.tool.remember", "marshal.tool.recall", "marshal.bots.state.get", "marshal.bots.slack.reply", "a.read", "knowledge.search"]) assert.equal(allowed(role, name, { kinds: ["code"], key: "k" }), false, `${label} ${name}`);
+  }
+  // With no charter info the broker falls through to v3's broker, which is where a consolidator session is decided.
+  const inner = { decide: () => ({ decision: "allow" as const }) };
+  const broker = charterBroker(() => undefined, inner as never);
+  assert.equal(broker.decide({ context: { scope: { sessionId: "c" } }, capability: { name: "marshal.bots.memory.consolidate" }, request: { input: {} } } as never).decision, "allow");
+});
+
+test("the never-served list also covers the host tools that reach outside the bot", () => {
+  for (const name of ["marshal.tool.messageSubagent", "marshal.tool.messageForks", "marshal.tool.messageParent", "marshal.tool.goalUpdateContext", "marshal.tool.goalProposeTransition", "marshal.tool.requestPermissionEscalation", "marshal.tool.sendNotification", "marshal.tool.createSkill", "marshal.tool.registerWorkspace", "memory.create"]) {
+    assert.ok(NEVER_SERVED.has(name), name);
+    const hostile: ProfileSurface = { ...profileA, capabilities: new Map([[name, "low"]]), composerCapabilities: new Set([name]) };
+    for (const role of CHARTER_ROLES) assert.equal(allowed(role, name, {}, { profile: hostile, taskCapabilities: new Set([name]) }), false, `${role} ${name}`);
+  }
 });

@@ -25,7 +25,7 @@ import {
 } from "../core/index.js";
 import { BOT_LABEL, BOT_ROLE_LABEL, BOT_ROLES, type BotEntry, type BotRole, type BudgetRow, type ControlRow, type CostRow, type KpiRow, type LedgerRow, type LedgerStore, type MonthToDate, type ReportCard, type RunStateStore } from "../types.js";
 import { charterEntry } from "../core/charter.js";
-import { CHARTER_ROLE_ASBOT, CHARTER_TASK_LABEL, isCharterRole, type CharterRole, type CharterSessionInfo, type ProfileSurface } from "../core/charter-roles.js";
+import { CHARTER_ROLE_ASBOT, CHARTER_TASK_LABEL, charterReadRoots, charterRoleFor, isCharterRole, type CharterRole, type CharterSessionInfo, type ProfileSurface } from "../core/charter-roles.js";
 import { charterPromptLayer, preferencesVisible } from "../core/charter-prompt.js";
 import { notebookViewFor, renderNotebook } from "../core/notebook.js";
 import { sdkBotRoot } from "../core/bot-store.js";
@@ -255,14 +255,17 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     const label = session?.labels?.[BOT_ROLE_LABEL];
     // An unknown role label gets the narrowest role, never the widest: chat (no memory or state writes).
     // Since M3 the consolidator writes patterns and pages, so it is not the narrowest.
-    if (label !== undefined && isCharterRole(label) && bots.get(botNameOf(session)!)?.identity === "charter") return CHARTER_ROLE_ASBOT[label];
+    if (bots.get(botNameOf(session)!)?.identity === "charter") {
+      // A charter bot's session without a charter role label gets the narrowest role (its calls are all refused, see charterRoleOf).
+      return label !== undefined && isCharterRole(label) ? CHARTER_ROLE_ASBOT[label] : "chat";
+    }
     return label === undefined ? "work" : (BOT_ROLES as readonly string[]).includes(label) ? (label as BotRole) : "chat";
   };
   /** v4: the charter role of a charter bot's session (its `botRole` label); undefined for v3 package bots. */
   const charterRoleOf = (session: SessionRecord | undefined): CharterRole | undefined => {
     const name = botNameOf(session);
     const label = session?.labels?.[BOT_ROLE_LABEL];
-    return name && bots.get(name)?.identity === "charter" && isCharterRole(label) ? label : undefined;
+    return name ? charterRoleFor(bots.get(name)?.identity === "charter", label) : undefined;
   };
   const profiles = new Map<string, ProfileSurface>();
   const slackPlugin = (): SlackFrontPlugin | undefined => plugins.find((plugin): plugin is SlackFrontPlugin => plugin.id === "slack-front");
@@ -281,7 +284,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       profile,
       ...(task ? { taskCapabilities: new Set(task.split(",").map((item) => item.trim()).filter(Boolean)) } : {}),
       ...(conversation ? { conversation: { key: conversation.key, owner: conversation.owner } } : {}),
-      readRoots: role === "composer" ? [config.workspace.root] : [config.workspace.root, bot.outDir],
+      readRoots: charterReadRoots(role, [config.workspace.root, bot.outDir]),
     };
   };
   const infoOf = (session: SessionRecord | undefined): BotSessionInfo | undefined => {
@@ -289,6 +292,8 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     if (!name) return undefined;
     const bot = bots.get(name)!;
     const role = roleOf(session)!;
+    const charterRole = charterRoleOf(session);
+    if (charterRole) return { bot: name, role, ownCapabilities: new Set(), readRoots: charterReadRoots(charterRole, [config.workspace.root, bot.outDir]) };
     return { bot: name, role, ownCapabilities: capabilitiesFor(bot, role), // A Slack chat turn reads the workspace only: the bot's output folder holds its desk and findings (r4 N9, review of #197).
       readRoots: role === "chat" ? [config.workspace.root] : [config.workspace.root, bot.outDir] };
   };
@@ -302,7 +307,9 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     if (!stored) return undefined;
     const conversation = slackPlugin()?.conversationOf(session.id);
     const root = sdkBotRoot(config.stateRoot, name);
-    const notebook = role === "composer" ? renderNotebook(notebookViewFor(new NotebookStore(root, now).read(), conversation?.user)) : undefined;
+    // Asks show only in a DM session (n9): a thread or channel session holds more than one person's text.
+    const person = conversation && conversation.key === `dm:${conversation.user}` ? conversation.user : undefined;
+    const notebook = role === "composer" ? renderNotebook(notebookViewFor(new NotebookStore(root, now).read(), person)) : undefined;
     const preferences = role === "composer" && preferencesVisible(conversation?.key, conversation?.user) && conversation?.user ? readPerson(root, conversation.user)?.preferences : undefined;
     return charterPromptLayer({ role, charter: stored.charter, soul: stored.soul, soulVersion: stored.version, ...(notebook ? { notebook } : {}), ...(preferences?.length ? { preferences } : {}), ...(config.slack?.[name]?.replyMaxChars !== undefined ? { replyCap: config.slack[name]!.replyMaxChars } : {}) });
   };

@@ -537,3 +537,36 @@ test("should-fix 2: the owner can decline a proposal (Not yet); a declined propo
   assert.equal(store.read("syncbot")!.version, 1);
   assert.equal(store.read("syncbot")!.soul, "Be brief.");
 });
+
+test("host: a charter bot's roles at the session level: consolidator stays v3's, composer is a work-tier writer, an unlabelled session gets the narrowest role", async () => {
+  const root = tmp();
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace);
+  const tokenFile = path.join(root, "token");
+  fs.writeFileSync(tokenFile, "token-one");
+  fs.writeFileSync(`${tokenFile}.expires`, new Date(Date.now() + 3 * 3_600_000).toISOString());
+  const config = parseBotsConfig({
+    packages: [measurePackage(root)],
+    charters: [seedDir(root)],
+    profiles: { "zygstinct-data": { extensions: [] } },
+    creators: [CREATOR],
+    workspace: { name: "fixture", root: workspace },
+    stateRoot: path.join(root, "state"),
+    outRoot: path.join(root, "out"),
+    claude: { tokenFile, configDir: path.join(root, "claude-home") },
+    overrides: { scheduler: false },
+  });
+  let context: { roleOfSession(id: string | undefined): string | undefined } | undefined;
+  const query: QueryFn = () => (async function* () {})();
+  const botHost = await createBotHost({ config, query, kit: false, startScheduler: false, env: {}, plugins: [{ id: "probe", start: async (given: never) => void (context = given) }] });
+  try {
+    const roleWith = (labels: Record<string, string>) => context!.roleOfSession(botHost.host.sessions.create({ title: "t", runtime: "claude", native: { kind: "claude", cwd: workspace }, labels }).id);
+    assert.equal(roleWith({ bot: "syncbot", botRole: "consolidator" }), "consolidator");
+    assert.equal(roleWith({ bot: "syncbot", botRole: "composer" }), "work");
+    assert.equal(roleWith({ bot: "syncbot", botRole: "kpi" }), "chat");
+    assert.equal(roleWith({ bot: "syncbot" }), "chat", "no role label: not the widest");
+    assert.equal(roleWith({ bot: "syncbot", botRole: "nonsense" }), "chat");
+  } finally {
+    await botHost.dispose();
+  }
+});

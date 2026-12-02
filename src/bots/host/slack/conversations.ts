@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -41,10 +42,11 @@ export class ConversationSessions {
 
   set(key: string, row: ConversationRow): void {
     this.rows[key] = row;
-    fs.mkdirSync(this.dir, { recursive: true });
+    fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     const file = path.join(this.dir, SAFE_FILE);
-    fs.writeFileSync(`${file}.tmp`, JSON.stringify(this.rows, null, 1));
-    fs.renameSync(`${file}.tmp`, file);
+    const temp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    fs.writeFileSync(temp, JSON.stringify(this.rows, null, 1), { mode: 0o600 });
+    fs.renameSync(temp, file);
   }
 
   /** The key and row a session holds, if it is a conversation's session. */

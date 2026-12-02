@@ -11,7 +11,7 @@ const dm = (user: string, text: string, ts: string) => ({ type: "message", chann
 const mention = (user: string, text: string, ts: string, threadTs?: string) => ({ type: "app_mention", channel: "CWORK", user, text, ts, ...(threadTs ? { thread_ts: threadTs } : {}) });
 
 /** A charter bot's front over the same fakes the v3 front tests use; `agents.send` records the resumed messages. */
-async function charterRig(replyMaxChars?: number) {
+async function charterRig(replyMaxChars?: number, allow: string[] = []) {
   const dir = tmpDir();
   const secrets = path.join(dir, "secrets");
   fs.mkdirSync(secrets);
@@ -27,7 +27,7 @@ async function charterRig(replyMaxChars?: number) {
   };
   const sockets: FakeSocket[] = [];
   const plugin: SlackFrontPlugin = slackFrontPlugin({
-    settingsOf: () => ({ botTokenFile: tokenFile(secrets, "bot", "xoxb-test-bot"), appTokenFile: tokenFile(secrets, "app", "xapp-1-test"), allow: [], channel: "private", ...(replyMaxChars ? { replyMaxChars } : {}) }),
+    settingsOf: () => ({ botTokenFile: tokenFile(secrets, "bot", "xoxb-test-bot"), appTokenFile: tokenFile(secrets, "app", "xapp-1-test"), allow, channel: "private", ...(replyMaxChars ? { replyMaxChars } : {}) }),
     memoryFilter: true,
     capabilityRisks: async () => new Map(),
     ports: () => ({ status: async () => "", kpis: async () => "", incidents: async () => "", pause: async () => undefined, resume: async () => undefined }),
@@ -128,4 +128,46 @@ test("a v3 package bot's front is unchanged: no conversation index, no notebook"
   assert.equal(front.conversations, undefined);
   assert.equal(front.notebook, undefined);
   assert.equal(plugin.operations!["marshal.bots.slack.reply"]!.charterRoles?.join(), "composer");
+});
+
+test("n10: once a non-owner has written into a conversation, its owner flag stays false, so the composer's memory write is refused", async () => {
+  const { context, front, deliver, plugin } = await charterRig(undefined, ["Colleague@Example.com"]);
+  await settle();
+  await deliver(mention("UOWN", "<@UBOT> start", "9.9"));
+  assert.equal(front.conversations!.get("slack:CWORK:9.9")!.owner, true);
+  await deliver(mention("UCOL", "<@UBOT> me too", "9.10", "9.9"));
+  assert.equal(front.conversations!.get("slack:CWORK:9.9")!.owner, false, "a colleague spoke");
+  await deliver(mention("UOWN", "<@UBOT> and me again", "9.11", "9.9"));
+  assert.equal(context.emitted.length, 1, "one session throughout");
+  assert.equal(front.conversations!.get("slack:CWORK:9.9")!.owner, false, "the owner's later message does not reset it");
+  assert.equal(plugin.conversationOf("sess-1")!.owner, false);
+  // The guard reads that flag.
+  const { decideCharterCall } = await import("../src/bots/core/charter-roles.js");
+  const profile = { id: "a", capabilities: new Map(), composerCapabilities: new Set<string>() };
+  const flag = plugin.conversationOf("sess-1")!;
+  assert.equal(decideCharterCall({ bot: "fx", role: "composer", profile, conversation: { key: flag.key, owner: flag.owner }, readRoots: [] }, "marshal.tool.remember", { fact: "x" }).decision, "deny");
+});
+
+test("DMs with the owner keep the flag true; conversations.json is private", async () => {
+  const { dir, front, deliver } = await charterRig();
+  await settle();
+  await deliver(dm("UOWN", "one", "5.5"));
+  await deliver(dm("UOWN", "two", "5.6"));
+  assert.equal(front.conversations!.get("dm:UOWN")!.owner, true);
+  const folder = path.join(dir, "state", "bots", "fx", "host", "conversations");
+  assert.equal(fs.statSync(path.join(folder, "conversations.json")).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(folder).mode & 0o777, 0o700);
+  assert.deepEqual(fs.readdirSync(folder), ["conversations.json"], "no temp file is left behind");
+});
+
+test("n9: a thread shows bot-level facts only, with asks only in a DM session (the notebook asks of whoever started the thread stay out)", async () => {
+  const { front } = await charterRig();
+  await settle();
+  front.notebook!.recordAsk({ person: "UOWN", text: "Private question for the owner?", key: "dm:UOWN" });
+  const { notebookViewFor, renderNotebook } = await import("../src/bots/core/notebook.js");
+  const book = front.notebook!.read();
+  // The host's rule (bot-host charterLayerOf): a person is named only for a `dm:` conversation key.
+  const personFor = (key: string, user: string) => (key === `dm:${user}` ? user : undefined);
+  assert.ok(renderNotebook(notebookViewFor(book, personFor("dm:UOWN", "UOWN"))).includes("Private question"));
+  assert.ok(!renderNotebook(notebookViewFor(book, personFor("slack:CWORK:9.9", "UOWN"))).includes("Private question"));
 });

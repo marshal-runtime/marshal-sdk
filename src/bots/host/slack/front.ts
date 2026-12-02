@@ -449,7 +449,8 @@ export class BotSlackFront {
       if (held && state !== undefined && state !== "failed") {
         try {
           this.context.host.agents.send(held.sessionId, payload.task, "queue");
-          this.conversations.set(conversation.key, { sessionId: held.sessionId, owner: conversation.owner, user: input.user });
+          // n10: once anyone but the owner has written into a conversation it is no longer only the owner's; the flag never returns to true.
+          this.conversations.set(conversation.key, { sessionId: held.sessionId, owner: held.owner && conversation.owner, user: input.user });
           this.store.putSession(held.sessionId, eventId);
           this.activeThreads.set(threadKey, held.sessionId);
           void this.watch(held.sessionId, eventId, record, threadKey);

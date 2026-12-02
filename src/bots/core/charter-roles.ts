@@ -26,6 +26,19 @@ export const CHARTER_ROLE_ASBOT: Readonly<Record<CharterRole, "work" | "chat" | 
   consolidator: "consolidator",
 };
 
+/** The role with empty tables, for a charter bot's session that has no charter role: every call is refused. */
+export const DENY_ALL_ROLE: CharterRole = "consolidator";
+
+/**
+ * The charter role a session is checked as: undefined for the consolidator (v3's tables and the kit's operations apply
+ * unchanged, DESIGN-v4 §3) and for a bot that is not a charter bot; the deny-all role for a charter bot's session whose
+ * label is missing or unknown, so a wrong label can never widen a table.
+ */
+export function charterRoleFor(isCharterBot: boolean, label: string | undefined): CharterRole | undefined {
+  if (!isCharterBot || label === "consolidator") return undefined;
+  return isCharterRole(label) ? label : DENY_ALL_ROLE;
+}
+
 export const isCharterRole = (value: unknown): value is CharterRole => (CHARTER_ROLES as readonly string[]).includes(value as string);
 
 const STATE = ["marshal.bots.state.get", "marshal.bots.state.put", "marshal.bots.state.delete", "marshal.bots.state.list"] as const;
@@ -82,6 +95,17 @@ export const NEVER_SERVED: ReadonlySet<string> = new Set([
   "marshal.bots.pause",
   "marshal.bots.resume",
   "marshal.bots.runNow",
+  // Host tools that reach outside the bot; a profile that lists a host-tools extension must not serve them either.
+  "marshal.tool.messageSubagent",
+  "marshal.tool.messageForks",
+  "marshal.tool.messageParent",
+  "marshal.tool.goalUpdateContext",
+  "marshal.tool.goalProposeTransition",
+  "marshal.tool.requestPermissionEscalation",
+  "marshal.tool.sendNotification",
+  "marshal.tool.createSkill",
+  "marshal.tool.registerWorkspace",
+  "memory.create",
 ]);
 
 export type CapabilityRisk = "low" | "medium" | "high";
@@ -173,9 +197,16 @@ export function decideCharterCall(info: CharterSessionInfo, name: string, input:
 /** Native tools on the SDK host: the three read tools, under the bot's roots (the path check is the guards'). Everything else is refused. */
 export const SDK_NATIVE_TOOLS: ReadonlySet<string> = new Set(["Read", "Grep", "Glob"]);
 
-export function decideNativeTool(tool: string): Decision {
+/** §4's native column: only workers and tier1/tier2 routines read files. The composer (the role that reads other people's Slack text), tier3 and kpi get none. */
+export const NATIVE_READ_ROLES: ReadonlySet<CharterRole> = new Set(["worker", "routine-tier1", "routine-tier2"]);
+
+export function decideNativeTool(tool: string, role: CharterRole): Decision {
+  if (!NATIVE_READ_ROLES.has(role)) return deny(`A ${role} session has no native tools.`, "bot_native_tool");
   return SDK_NATIVE_TOOLS.has(tool) ? { decision: "allow" } : deny(`${tool} is not available to a bot session on this host (no sandbox).`, "bot_native_tool");
 }
+
+/** The roots a charter session's native reads may reach: none for a role without native tools, which the v3 handlers then refuse. */
+export const charterReadRoots = (role: CharterRole, roots: readonly string[]): readonly string[] => (NATIVE_READ_ROLES.has(role) ? roots : []);
 
 /** `slack.reply`'s default length cap per bot; only the owner raises it (m12). */
 export const REPLY_CAP_DEFAULT = 700;
