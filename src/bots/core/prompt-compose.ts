@@ -1,4 +1,7 @@
-import type { AssembledAgentPrompt } from "../../prompt.js";
+import type { assembleHostPrompt } from "../../prompt.js";
+
+/** What `assembleHostPrompt` returns. */
+export type AssembledAgentPrompt = ReturnType<typeof assembleHostPrompt>;
 
 /** One section of an assembled prompt, as `assembleHostPrompt` returns it. */
 export interface ComposedSection {
