@@ -7,10 +7,13 @@
 import { RUNTIME_PROTOCOL_VERSION, type CapabilityProvider, type InvocationContext } from "@marshal/runtime";
 
 import { callerSessionId } from "./agent-provider.js";
+import { scopeString, type BrainMemoryLink, type MemoryScope } from "./memory-shapes.js";
 import type { JevAskRequest } from "./models/jev/api.js";
 import type { JudgeResult } from "./models/judge.js";
 import type { PromptMemoryEntry, SessionPromptContext } from "./prompt.js";
 import type { SessionRecord, SessionStore } from "./session-store.js";
+
+export { scopeString, type BrainMemoryLink, type MemoryScope };
 
 export const MEMORY_CATEGORIES = ["preference", "decision", "fact", "context"] as const;
 export type MemoryCategory = (typeof MEMORY_CATEGORIES)[number];
@@ -22,37 +25,6 @@ export type MemoryCategory = (typeof MEMORY_CATEGORIES)[number];
  */
 export const MEMORY_HOMES = ["personal", "workspace"] as const;
 export type MemoryHome = (typeof MEMORY_HOMES)[number];
-
-/**
- * A place memories are kept for, inside one Brain store. Marley: `{id: "brand", key: {brand}}` and
- * `{id: "person", key: {brand, member}}`; a single-workspace host: `{id: "workspace", key: {workspace}}`.
- */
-export interface MemoryScope {
-  /** The scope's name as sessions use it (`appliesTo`): lower-case letters, digits, `-`, `_`. */
-  id: string;
-  key: Record<string, string>;
-  /**
-   * A single bare value instead of `key`: the scope string is `<id>:<name>`, the name as given. The workspace home uses
-   * it (`workspace:<workspace name>`), byte for byte the desktop's `workspaceScope` and the Brain extension's default.
-   */
-  name?: string;
-  /**
-   * A scope this one nests in: the scope string is `<under's string>/<key parts or name>`, e.g. a bot's slice
-   * `workspace:zyg/bot=databot` under the workspace home. Without it the string is unchanged.
-   */
-  under?: MemoryScope;
-}
-
-/** One edge from a memory: exactly one target (a graph node, a code path with an optional symbol, a session, a person). */
-export interface BrainMemoryLink {
-  nodeId?: string;
-  path?: string;
-  symbol?: string;
-  sessionId?: string;
-  personId?: string;
-  /** The edge's relation, e.g. `about`, `explains`, `learned_in`. The Brain picks one when absent. */
-  rel?: string;
-}
 
 /** A memory node as the Brain returns it. */
 export interface BrainMemory {
@@ -358,20 +330,6 @@ export function decideRelevance(judge: JudgeCall, options: { threshold?: number;
 }
 
 const SCOPE_ID = /^[a-z0-9][a-z0-9_-]{0,39}$/;
-// `@` stays so a person scope is `person:email=<email>`, the form the Brain checks the writer against.
-const KEY_PART = /[^A-Za-z0-9._@-]+/g;
-
-/** `<id>:<k>=<v>/...`: the scope as the Brain stores it, an opaque equality key. */
-export function scopeString(scope: MemoryScope): string {
-  const parts =
-    scope.name ??
-    Object.entries(scope.key)
-      .sort(([left], [right]) => left.localeCompare(right))
-      .map(([key, value]) => `${key.replace(KEY_PART, "-")}=${String(value).replace(KEY_PART, "-")}`)
-      .join("/");
-  return scope.under ? `${scopeString(scope.under)}/${parts}` : `${scope.id}:${parts}`;
-}
-
 /** Runs one Brain capability (the host's runtime, as the host). */
 export type BrainCall = (capability: string, input: Record<string, unknown>) => Promise<unknown>;
 

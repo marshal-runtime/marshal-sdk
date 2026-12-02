@@ -2,11 +2,14 @@ import { listAll, scopeString, type BrainDescribe, type BrainMemory } from "../.
 import { untrusted } from "../../kit/call.js";
 import { botMemoryStore, botPageScope, botSliceScope, botTierScope, type BotMemoryStore } from "../core/memory-slice.js";
 import { isServerSetLink } from "../core/server-links.js";
-import { checkPlaybook, DEFAULT_MAX_ROWS, MAX_AGE_MS, playbookKey, ROW_CHARS, serializePlaybook, sourceHashOf, type PlaybookPage } from "../core/playbook/index.js";
+import { checkPlaybook, DEFAULT_MAX_ROWS, playbookKey, serializePlaybook, type PlaybookPage } from "../core/playbook/index.js";
 import type { BotHostContext } from "../host/plugins.js";
 import type { ConsolidationReceipt, ConsolidationRow, LedgerRow } from "../types.js";
+import { classify, hashOfRows, skipReason } from "./compile.js";
 import { checkPlan, consumption, pageOf, PlanSchema, schemaProblems, unionLinks, type ListedRow, type Op, type Plan } from "./plan.js";
 import { proposeTeam } from "./promotion.js";
+
+export { classify, hashOfRows, skipReason };
 
 /** The run-state key of the host's own consolidation notes (`kit/` is reserved: no bot session reads or writes it). */
 export const CONSOLIDATE_STATE_KEY = "kit/consolidate";
@@ -49,44 +52,6 @@ export async function readSlice(store: BotMemoryStore, workspace: string, bot: s
   const seen = new Map<string, BrainMemory>();
   for (const row of memories) if (!row.retiredAt) seen.set(row.id, row);
   return { complete, rows: [...seen.values()], dropped: store.foreignRows() - before };
-}
-
-/** A slice row as the consolidator sees it, classified by its stored scope; rows outside the tiers and the bare slice are not listed. */
-export function classify(rows: readonly BrainMemory[], workspace: string, bot: string): ListedRow[] {
-  const scopes = { episode: scopeString(botTierScope(workspace, bot, "episode")), pattern: scopeString(botTierScope(workspace, bot, "pattern")), slice: scopeString(botSliceScope(workspace, bot)) };
-  const page = scopeString(botPageScope(workspace, bot));
-  const out: ListedRow[] = [];
-  for (const row of rows) {
-    if (row.scope === page || row.scope.startsWith(`${page}/`)) continue;
-    const tier = row.scope === scopes.episode ? "episode" : row.scope === scopes.pattern ? "pattern" : row.scope === scopes.slice ? "legacy" : undefined;
-    if (!tier) continue;
-    out.push({
-      id: row.id,
-      tier,
-      scope: row.scope,
-      content: row.content.slice(0, ROW_CHARS),
-      ...(row.content.length > ROW_CHARS ? { full: row.content } : {}),
-      createdAt: row.createdAt,
-      ...(row.updatedAt ? { updatedAt: row.updatedAt } : {}),
-      ...(row.version !== undefined ? { version: row.version } : {}),
-      links: row.links ?? [],
-    });
-  }
-  return out;
-}
-
-/** The hash the skip check compares: every live row outside the page (tier scopes and the bare slice), by id and `updatedAt`. */
-export const hashOfRows = (rows: readonly { id: string; updatedAt?: string }[]): string => sourceHashOf(rows);
-
-/** Why a night's consolidation need not run, or undefined when it should. No model is asked. */
-export function skipReason(input: { read: { id: string; updatedAt?: string }[]; page: { state: string; page?: PlaybookPage }; deferred: number; now: number }): string | undefined {
-  const hash = hashOfRows(input.read);
-  if (input.page.state === "none" && input.read.length === 0) return "the slice holds nothing to consolidate";
-  const page = input.page.page;
-  if (input.page.state === "ok" && page && page.sourceHash === hash && input.now - Date.parse(page.compiledAt) < MAX_AGE_MS && input.deferred === 0) {
-    return "nothing changed since the playbook was compiled, and it is under 7 days old";
-  }
-  return undefined;
 }
 
 /** Appends a consolidation row to the ledger. */
