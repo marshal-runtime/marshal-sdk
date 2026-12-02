@@ -153,7 +153,8 @@ function loadCharterBots(config: BotsConfig, log: (line: string) => void, bots: 
     if (bots.has(entry.id)) throw new Error(`Bot id "${entry.id}" is declared by ${bots.get(entry.id)!.identity} and by the charter in ${dir}; bot ids are unique per host.`);
     for (const kpi of entry.kpis ?? []) if (!capabilities.has(kpi.measure.capability)) throw new Error(`charter "${entry.id}": KPI "${kpi.id}" measures ${kpi.measure.capability}, which no listed package provides.`);
     bots.set(entry.id, {
-      entry: config.overrides?.owner?.[entry.id] ? { ...entry, owner: config.overrides.owner[entry.id]! } : entry,
+      // `overrides.owner` (a test knob) does not apply to charter bots: the store's owner is the one the click check uses.
+      entry,
       identity: "charter",
       version: String(stored.version),
       packageRoot: dir,

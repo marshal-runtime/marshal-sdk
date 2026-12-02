@@ -75,7 +75,7 @@ export interface Proposal {
   by: string;
   digest: string;
   baseVersion: number;
-  status: "open" | "applied";
+  status: "open" | "applied" | "declined";
   createdAt: string;
   appliedVersion?: number;
 }
@@ -110,6 +110,7 @@ export interface BotStore {
   propose(bot: string, input: { kind: ProposalKind; after: unknown; why: string; by: string }): Proposal;
   readProposal(bot: string, id: string): Proposal | undefined;
   apply(bot: string, proposalId: string, digest: string, options: { clicker: string }): HistoryRow;
+  decline(bot: string, proposalId: string, options: { clicker: string }): Proposal;
   history(bot: string): HistoryRow[];
   routines(bot: string): ImportedRoutine[];
 }

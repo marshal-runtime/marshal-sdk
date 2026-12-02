@@ -33,6 +33,9 @@ interface CharterFile {
 }
 
 const same = (left: unknown, right: unknown) => canonicalJson(left) === canonicalJson(right);
+/** Emails compare without regard to case: a verified Slack email may differ in case from the address in the charter. */
+const sameEmail = (left: string, right: string) => left.toLowerCase() === right.toLowerCase();
+const lower = (values: readonly string[]) => values.map((value) => value.toLowerCase());
 
 export interface FileBotStoreOptions {
   /** Emails that may change a bot's `owner` or `senders`, and only through a `factory` change (M4.5). */
@@ -57,7 +60,7 @@ export class FileBotStore implements BotStore {
     readonly stateRoot: string,
     options: FileBotStoreOptions = {},
   ) {
-    this.creators = new Set(options.creators ?? []);
+    this.creators = new Set(lower(options.creators ?? []));
     this.now = options.now ?? (() => new Date());
   }
 
@@ -97,21 +100,29 @@ export class FileBotStore implements BotStore {
     }
   }
 
-  /** Creates a file that must not exist: the exclusive create that decides a race. Returns false when it exists. */
+  /**
+   * Creates a file that must not exist, whole or not at all: the text goes to a temp file in the same folder and is flushed,
+   * then `link` puts it at the final name atomically and fails with EEXIST when another writer got there first (this is
+   * what decides a race). A crash leaves at most a stray `.tmp` file, which nothing reads. Returns false when the file exists.
+   */
   private create(file: string, text: string): boolean {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: DIR_MODE });
+    const temporary = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
     try {
-      const handle = fs.openSync(file, "wx", FILE_MODE);
+      const handle = fs.openSync(temporary, "wx", FILE_MODE);
       try {
         fs.writeFileSync(handle, text, "utf8");
         fs.fsyncSync(handle);
       } finally {
         fs.closeSync(handle);
       }
+      fs.linkSync(temporary, file);
       return true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
       throw error;
+    } finally {
+      fs.rmSync(temporary, { force: true });
     }
   }
 
@@ -127,7 +138,13 @@ export class FileBotStore implements BotStore {
     const current = this.readJson<CharterFile>(this.file(bot, keys.charter));
     const version = current?.version ?? 0;
     // A history row one ahead of charter.json is a write that won its version and crashed before the commit: finish it.
-    const ahead = this.readJson<HistoryRow>(this.file(bot, keys.history(version + 1)));
+    let ahead: HistoryRow | undefined;
+    try {
+      ahead = this.readJson<HistoryRow>(this.file(bot, keys.history(version + 1)));
+    } catch {
+      // A row that does not parse never won its version (rows are created whole); it must not make the store unreadable.
+      ahead = undefined;
+    }
     if (ahead) {
       this.commit(bot, ahead);
       return this.snapshotOf(ahead.after, ahead.version, ahead.by, ahead.at);
@@ -161,8 +178,8 @@ export class FileBotStore implements BotStore {
       if (!cleaned.ok) throw new BotStoreError("invalid", `soul: ${cleaned.reason}.`);
       soul = cleaned.text;
     }
-    if (before && (before.charter.owner !== charter.owner || !same(before.charter.senders, charter.senders))) {
-      const allowed = options.source.kind === "factory" && this.creators.has(options.by);
+    if (before && (!sameEmail(before.charter.owner, charter.owner) || !same(lower(before.charter.senders), lower(charter.senders)))) {
+      const allowed = options.source.kind === "factory" && this.creators.has(options.by.toLowerCase());
       if (!allowed) throw new BotStoreError("refused", `owner and senders change only through the factory, by an allowlisted creator (not "${options.by}" through ${options.source.kind}).`);
     }
     const version = currentVersion + 1;
@@ -210,20 +227,46 @@ export class FileBotStore implements BotStore {
     const current = this.read(bot);
     if (!current) throw new BotStoreError("not-found", `${bot} has no charter.`);
     if (!["soul", "kpi", "charter", "routine"].includes(input.kind)) throw new BotStoreError("invalid", `Unknown proposal kind "${String(input.kind)}".`);
+    const after = this.normalized(bot, current, input.kind, input.after);
     const id = randomBytes(12).toString("hex");
     const proposal: Proposal = {
       id,
       kind: input.kind,
-      after: input.after,
+      after,
       why: input.why,
       by: input.by,
-      digest: proposalDigest(input.after),
+      digest: proposalDigest(after),
       baseVersion: current.version,
       status: "open",
       createdAt: this.now().toISOString(),
     };
     if (!this.create(this.file(bot, botStoreKeys(bot).proposal(id)), `${JSON.stringify(proposal, null, 1)}\n`)) throw new BotStoreError("conflict", "A proposal with that id exists.");
     return proposal;
+  }
+
+  /**
+   * The value a proposal pins: cleaned and validated now, so the card shows exactly what Apply writes, and a value that could
+   * never apply is refused at propose time (n3).
+   */
+  private normalized(bot: string, current: StoredBot, kind: ProposalKind, after: unknown): unknown {
+    try {
+      switch (kind) {
+        case "soul": {
+          const cleaned = cleanSoulText(after);
+          if (!cleaned.ok) throw new BotStoreError("invalid", `soul: ${cleaned.reason}.`);
+          return cleaned.text;
+        }
+        case "kpi":
+          return this.checked(bot, { ...current.charter, kpis: after as Charter["kpis"] }).kpis;
+        case "charter":
+          return this.checked(bot, after as Charter);
+        default:
+          return after;
+      }
+    } catch (error) {
+      if (error instanceof BotStoreError) throw error;
+      throw new BotStoreError("invalid", error instanceof Error ? error.message : String(error));
+    }
   }
 
   readProposal(bot: string, id: string): Proposal | undefined {
@@ -242,12 +285,25 @@ export class FileBotStore implements BotStore {
     if (!proposal) throw new BotStoreError("not-found", `${bot} has no proposal ${proposalId}.`);
     if (proposal.status !== "open") throw new BotStoreError("refused", `Proposal ${proposalId} is already ${proposal.status}.`);
     if (digest !== proposal.digest || proposalDigest(proposal.after) !== proposal.digest) throw new BotStoreError("refused", `Proposal ${proposalId}: the digest does not match the stored text, so it is not applied.`);
-    if (options.clicker !== current.charter.owner) throw new BotStoreError("refused", `Only the bot's owner applies a proposal (not "${options.clicker}").`);
+    if (!sameEmail(options.clicker, current.charter.owner)) throw new BotStoreError("refused", `Only the bot's owner applies a proposal (not "${options.clicker}").`);
     if (proposal.baseVersion !== current.version) throw new BotStoreError("conflict", `Proposal ${proposalId} was made on version ${proposal.baseVersion}; ${bot} is at ${current.version}.`);
     const change = this.changeOf(current, proposal);
     const row = this.write(bot, change, { expectedVersion: proposal.baseVersion, by: options.clicker, source: { kind: "click", proposalId } });
     this.replace(this.file(bot, botStoreKeys(bot).proposal(proposalId)), `${JSON.stringify({ ...proposal, status: "applied", appliedVersion: row.version }, null, 1)}\n`);
     return row;
+  }
+
+  /** The owner's "Not yet": closes an open proposal without writing the bot. Same owner check and digest pin as apply. */
+  decline(bot: string, proposalId: string, options: { clicker: string }): Proposal {
+    const current = this.read(bot);
+    if (!current) throw new BotStoreError("not-found", `${bot} has no charter.`);
+    const proposal = this.readProposal(bot, proposalId);
+    if (!proposal) throw new BotStoreError("not-found", `${bot} has no proposal ${proposalId}.`);
+    if (proposal.status !== "open") throw new BotStoreError("refused", `Proposal ${proposalId} is already ${proposal.status}.`);
+    if (!sameEmail(options.clicker, current.charter.owner)) throw new BotStoreError("refused", `Only the bot's owner declines a proposal (not "${options.clicker}").`);
+    const declined: Proposal = { ...proposal, status: "declined" };
+    this.replace(this.file(bot, botStoreKeys(bot).proposal(proposalId)), `${JSON.stringify(declined, null, 1)}\n`);
+    return declined;
   }
 
   private changeOf(current: StoredBot, proposal: Proposal): BotChange {

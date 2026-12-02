@@ -416,7 +416,7 @@ test("host: a charter-only bot starts, is listed with no agents or routines, and
     stateRoot: path.join(root, "state"),
     outRoot: path.join(root, "out"),
     claude: { tokenFile, configDir: path.join(root, "claude-home") },
-    overrides: { scheduler: false },
+    overrides: { scheduler: false, owner: { syncbot: "someone-else@example.com" } },
   });
   const query: QueryFn = () => (async function* () {})();
   const botHost = await createBotHost({ config, query, kit: false, startScheduler: false, env: {}, log: (line) => logs.push(line) });
@@ -458,4 +458,81 @@ test("v3 bots are unaffected: a package bot with agents still reads with its age
   const entry = declared.bots.find((bot) => bot.id === "databot")!;
   assert.deepEqual(entry.agents, ["watcher", "investigator", "chat"]);
   assert.deepEqual(entry.routines, ["routines/watch.yaml", "routines/investigate.yaml"]);
+});
+
+test("must-fix 1: a crash while writing a history row leaves the store readable and the write retryable; stray temp files are ignored", () => {
+  const { root, store } = seeded();
+  const host = path.join(root, "bots", "syncbot", "host");
+  // The crash probe: the process dies after the temp file is written and flushed, before the row is linked into place.
+  const realLink = fs.linkSync;
+  (fs as { linkSync: unknown }).linkSync = () => {
+    throw new Error("simulated crash");
+  };
+  try {
+    assert.throws(() => store.write("syncbot", { soul: "Never lands." }, { expectedVersion: 1, by: OWNER, source: { kind: "click" } }), /simulated crash/);
+  } finally {
+    (fs as { linkSync: unknown }).linkSync = realLink;
+  }
+  assert.ok(!fs.existsSync(path.join(host, "history", "2.json")), "no partial row under the final name");
+  const fresh = new FileBotStore(root, { creators: [CREATOR] });
+  assert.equal(fresh.read("syncbot")!.version, 1);
+  assert.equal(fresh.read("syncbot")!.soul, "Be brief.");
+  // A stray temp file (the crash left one behind in an older process) is ignored by reads, history and the next write.
+  fs.writeFileSync(path.join(host, "history", "2.json.9999.dead.tmp"), '{"version": 2, "by"');
+  assert.deepEqual(fresh.history("syncbot").map((row) => row.version), [1]);
+  const row = fresh.write("syncbot", { soul: "Lands now." }, { expectedVersion: 1, by: OWNER, source: { kind: "click" } });
+  assert.equal(row.version, 2);
+  assert.equal(fresh.read("syncbot")!.soul, "Lands now.");
+  // Even a torn row under the final name (written by an older build) does not make the store unreadable.
+  fs.writeFileSync(path.join(host, "history", "3.json"), '{"version": 3, "by"');
+  assert.equal(fresh.read("syncbot")!.version, 2);
+  assert.equal(fresh.read("syncbot")!.soul, "Lands now.");
+});
+
+test("must-fix 2: a proposal pins the cleaned value, so the card shows exactly what apply writes; an invalid value is refused at propose time", () => {
+  const { store } = seeded();
+  const proposal = store.propose("syncbot", { kind: "soul", after: "  Be\u0000 playful.\u2028 \n", why: "x", by: "bot" });
+  assert.equal(proposal.after, "Be  playful.");
+  assert.equal(proposal.digest, proposalDigest("Be  playful."));
+  const row = store.apply("syncbot", proposal.id, proposal.digest, { clicker: OWNER });
+  assert.equal(row.after.soul, proposal.after, "the text shown is the text written");
+  assert.equal(store.read("syncbot")!.soul, proposal.after);
+
+  assert.throws(() => store.propose("syncbot", { kind: "soul", after: "x".repeat(2_001), why: "x", by: "bot" }), (error: unknown) => error instanceof BotStoreError && error.code === "invalid");
+  assert.throws(() => store.propose("syncbot", { kind: "soul", after: 7, why: "x", by: "bot" }), BotStoreError);
+  assert.throws(() => store.propose("syncbot", { kind: "kpi", after: [{ id: "k", question: "q", unit: "furlongs", better: "up" }], why: "x", by: "bot" }), BotStoreError);
+  assert.throws(() => store.propose("syncbot", { kind: "charter", after: { ...store.read("syncbot")!.charter, agents: ["a"] }, why: "x", by: "bot" }), BotStoreError);
+  assert.deepEqual(fs.readdirSync(path.join(store.stateRoot, "bots", "syncbot", "host", "proposals")).length, 1, "refused proposals leave no file");
+
+  const kpi = store.propose("syncbot", { kind: "kpi", after: [{ id: "k9", question: "Backlog", unit: "count", better: "down" }], why: "x", by: "bot" });
+  assert.deepEqual(kpi.after, [{ id: "k9", question: "Backlog", unit: "count", better: "down" }]);
+  store.apply("syncbot", kpi.id, kpi.digest, { clicker: OWNER });
+  assert.deepEqual(store.read("syncbot")!.charter.kpis, kpi.after);
+});
+
+test("should-fix 1: emails compare without regard to case (clicker, creators, owner and senders)", () => {
+  const { store, plain } = seeded({ creators: ["Creator@Example.com"] });
+  const proposal = store.propose("syncbot", { kind: "soul", after: "Cased.", why: "x", by: "bot" });
+  store.apply("syncbot", proposal.id, proposal.digest, { clicker: "OWNER@Example.COM" });
+  assert.equal(store.read("syncbot")!.soul, "Cased.");
+  // A case-only difference in owner or senders is not a change, so no factory is needed.
+  store.write("syncbot", { charter: { ...plain, owner: "Owner@EXAMPLE.com", senders: ["A@example.com"] } }, { expectedVersion: 2, by: OWNER, source: { kind: "click" } });
+  // A real change by a creator whose case differs from the allowlist goes through the factory.
+  store.write("syncbot", { charter: { ...plain, owner: "new@example.com" } }, { expectedVersion: 3, by: "CREATOR@example.com", source: { kind: "factory" } });
+  assert.equal(store.read("syncbot")!.charter.owner, "new@example.com");
+  assert.throws(() => store.apply("syncbot", store.propose("syncbot", { kind: "soul", after: "No.", why: "x", by: "bot" }).id, proposalDigest("No."), { clicker: "owner@example.com" }), /owner/, "the old owner no longer applies");
+});
+
+test("should-fix 2: the owner can decline a proposal (Not yet); a declined proposal never applies", () => {
+  const { store } = seeded();
+  const proposal = store.propose("syncbot", { kind: "soul", after: "Not wanted.", why: "x", by: "bot" });
+  assert.throws(() => store.decline("syncbot", proposal.id, { clicker: "intruder@example.com" }), /owner/);
+  assert.equal(store.readProposal("syncbot", proposal.id)!.status, "open");
+  const declined = store.decline("syncbot", proposal.id, { clicker: "Owner@example.com" });
+  assert.equal(declined.status, "declined");
+  assert.equal(store.readProposal("syncbot", proposal.id)!.status, "declined");
+  assert.throws(() => store.apply("syncbot", proposal.id, proposal.digest, { clicker: OWNER }), /already declined/);
+  assert.throws(() => store.decline("syncbot", proposal.id, { clicker: OWNER }), /already declined/);
+  assert.equal(store.read("syncbot")!.version, 1);
+  assert.equal(store.read("syncbot")!.soul, "Be brief.");
 });
