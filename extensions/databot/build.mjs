@@ -63,6 +63,8 @@ async function buildEngine(source, out) {
     prompts: Object.fromEntries(files("prompt").map((file) => [file, engineText(file, read(file))])),
     tasks: Object.fromEntries(files("task").map((file) => [file, engineText(file, read(file))])),
     names: { bridge: SERVED_BRIDGE_NAMES, brainTools: BRAIN_TOOLS },
+    // The kit's consolidator is the same for every bot; it ships in this bundle so the engine vendors one file.
+    consolidator: { prompt: readFileSync(path.join(root, "..", "bot-kit", "prompts", "consolidator.md"), "utf8"), task: readFileSync(path.join(root, "..", "bot-kit", "tasks", "consolidator.md"), "utf8") },
   };
   mkdirSync(path.join(out, "dist"), { recursive: true });
   await build({

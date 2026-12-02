@@ -1,23 +1,18 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { builtinModules, createRequire } from "node:module";
 import path from "node:path";
 import { test } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 
-// The zyg-agents build of databot (`dist/engine.cjs`): every outside read and every write goes through EngineDeps, so
-// these tests run it against fakes and show that http and gcloud are never touched.
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
-const extension = path.join(root, "extensions", "databot");
-const enginePath = path.join(extension, "out", "package", "dist", "engine.cjs");
-if (!fs.existsSync(enginePath)) execFileSync(process.execPath, [path.join(extension, "build.mjs")], { stdio: "inherit" });
+import { MAX_FACT_CHARS, MAX_LINKS } from "../src/bots/kit/plan.js";
+import { BRAND_A, BRAND_B, DAG_FIXTURE, NOW, PIPELINE, PROJECT, RUN_NEW, RUN_OLD, STORAGE_ROWS, TABLE_STORAGE, UNPAUSED, ensureDatabotBuilt, enginePath, extension, rawDataset, supersededDataset, table, zygstinctAirflow, zygstinctBigQuery } from "./databot-fixtures.js";
+
+// The zygstinct build of databot (`dist/engine.cjs`): every outside read and every write goes through EngineDeps, so
+// these tests run it against zygstinct-shaped fakes and show that http, gcloud and the filesystem are never touched.
+ensureDatabotBuilt();
 const engineBundle: any = createRequire(import.meta.url)(enginePath);
 const { createEngineDatabot, createDatabot, lib } = engineBundle;
-
-const NOW = new Date("2026-12-01T12:00:00.000Z");
-const table = (datasetId: string, tableId: string, projectId = "zyg-ecom-prod") => ({ projectId, datasetId, tableId });
-const DBT = table("infra_pipeline_tables", "dbt_hourly_test_results");
 
 /** The records bucket as the port promises it: generation-conditional writes, a typed conflict, `null` meaning create-only. */
 function memoryPort() {
@@ -61,21 +56,35 @@ interface Harness {
   clock: { now: Date };
 }
 
-function engine(options: { bigquery?: (sql: string, dryRun: boolean) => any; airflow?: (call: { method: string; path: string; body?: any }) => { status?: number; body?: unknown } | Error; state?: ReturnType<typeof memoryPort> } = {}): Harness {
+type AirflowAnswer = { status?: number; body?: unknown } | Error;
+
+function engine(
+  options: {
+    bigquery?: (sql: string, dryRun: boolean) => any;
+    airflow?: (call: { method: string; path: string }) => AirflowAnswer;
+    state?: ReturnType<typeof memoryPort>;
+    watch?: Record<string, unknown>;
+  } = {},
+): Harness {
   const state = options.state ?? memoryPort();
   const bq: Harness["bq"] = [];
   const airflow: Harness["airflow"] = [];
   const findings: any[] = [];
   const emitted: Harness["emitted"] = [];
   const clock = { now: NOW };
+  const fixture = zygstinctAirflow();
+  const storage = zygstinctBigQuery();
   const deps = {
     bigquery: async (sql: string, o: { dryRun: boolean }) => {
       bq.push({ sql, dryRun: o.dryRun });
-      return (options.bigquery ?? ((_sql: string, dryRun: boolean) => (dryRun ? { rows: [], bytes: 1000, referencedTables: [DBT] } : { rows: [{ status: "pass", n: "9" }, { status: "fail", n: "1" }], bytes: 1000 })))(sql, o.dryRun);
+      return options.bigquery ? options.bigquery(sql, o.dryRun) : storage.bigquery(sql, o);
     },
-    airflow: async (method: "GET" | "POST", p: string, body?: any, o?: { accept?: string }) => {
+    airflow: async (method: "GET", p: string, body?: any, o?: { accept?: string }) => {
       airflow.push({ method, path: p, ...(body !== undefined ? { body } : {}), ...(o?.accept ? { accept: o.accept } : {}) });
-      const answer: { status?: number; body?: unknown } | Error = (options.airflow ?? (() => ({ body: { dag_runs: [], total_entries: 0 } })))({ method, path: p, body });
+      const answer: AirflowAnswer = options.airflow ? options.airflow({ method, path: p }) : (() => {
+        const found = fixture.respond(p);
+        return { status: found.status, body: found.body };
+      })();
       if (answer instanceof Error) throw answer;
       const text = typeof answer.body === "string" ? answer.body : JSON.stringify(answer.body ?? {});
       return { status: answer.status ?? 200, body: text };
@@ -91,42 +100,60 @@ function engine(options: { bigquery?: (sql: string, dryRun: boolean) => any; air
     },
     now: () => clock.now,
   };
-  const instance = createEngineDatabot(deps);
+  const instance = createEngineDatabot(deps, options.watch ? { watch: options.watch } : {});
   const provider = instance.capabilityProviders[0];
   return { invoke: async (name, input = {}) => (await provider.invoke(name, input)).output, instance, state, bq, airflow, findings, emitted, clock };
 }
 
-const diagnosis = (runIds: string[]) => ({ summary: "load job failed", rootCause: "quota exceeded", evidence: [{ kind: "log", ref: "d/r/t/try1" }], fix: "raise the quota", confidence: "high", runIds });
+const diagnosis = (runIds: string[]) => ({ summary: "brand build failed", rootCause: "a not_null test failed", evidence: [{ kind: "log", ref: "d/r/t/try1" }], fix: "fix the model", confidence: "high", runIds });
+const kinds = (signals: any[]) => signals.map((signal) => signal.kind).sort();
 
-test("databot.bq.query in the engine build maps the rows and keeps the table gate, dry run first", async () => {
-  const h = engine();
-  const result = await h.invoke("databot.bq.query", { sql: "SELECT status, COUNT(*) n FROM `zyg-ecom-prod.infra_pipeline_tables.dbt_hourly_test_results` GROUP BY status" });
+// ---- BigQuery ----------------------------------------------------------------------------------------------------
+
+test("databot.bq.query maps the rows and keeps the gate: prod datasets and the region's TABLE_STORAGE, dry run first", async () => {
+  const sql = `SELECT table_schema FROM \`${PROJECT}\`.\`region-us\`.INFORMATION_SCHEMA.TABLE_STORAGE LIMIT 5`;
+  const h = engine({ bigquery: (_sql, dryRun) => (dryRun ? { rows: [], bytes: 1000, referencedTables: [TABLE_STORAGE], statementType: "SELECT" } : { rows: [{ table_schema: "zyg_layer" }], bytes: 1000 }) });
+  const result = await h.invoke("databot.bq.query", { sql });
   assert.equal(result.ok, true);
-  assert.deepEqual([result.rowCount, result.bytesProcessed], [2, 1000]);
-  assert.deepEqual(JSON.parse(result.untrusted.text), [{ status: "pass", n: "9" }, { status: "fail", n: "1" }]);
+  assert.deepEqual([result.rowCount, result.bytesProcessed], [1, 1000]);
+  assert.deepEqual(JSON.parse(result.untrusted.text), [{ table_schema: "zyg_layer" }]);
   assert.deepEqual(h.bq.map((call) => call.dryRun), [true, false], "the dry run, then the read");
 
-  const outside = engine({ bigquery: (_sql, dryRun) => ({ rows: [], bytes: 10, referencedTables: [table("analytics", "orders")] }) });
-  const refused = await outside.invoke("databot.bq.query", { sql: "SELECT 1 FROM x" });
-  assert.equal(refused.ok, false);
-  assert.match(refused.refused, /not on the allow-list/);
-  assert.deepEqual(outside.bq.map((call) => call.dryRun), [true], "a refused dry run never reads");
+  const allowed = engine({ bigquery: (_s, dryRun) => ({ rows: [], bytes: 10, referencedTables: [table("dbt_staging", "stg_orders"), table("zyg_layer", "orders")], statementType: "SELECT" }) });
+  assert.equal((await allowed.invoke("databot.bq.query", { sql: "SELECT 1 FROM t" })).ok, true);
 
-  const empty = await engine({ bigquery: () => ({ rows: [], bytes: 1 }) }).invoke("databot.bq.query", { sql: "SELECT 1" });
-  assert.match(empty.refused, /references no tables/);
-  const over = await engine({ bigquery: () => ({ rows: [], bytes: lib.MAX_BYTES + 1, referencedTables: [DBT] }) }).invoke("databot.bq.query", { sql: "SELECT 1 FROM t" });
-  assert.match(over.refused, /over the limit/);
+  const refuse = async (referencedTables: unknown[], pattern: RegExp, extra: Record<string, unknown> = {}) => {
+    const h2 = engine({ bigquery: () => ({ rows: [], bytes: 10, referencedTables, statementType: "SELECT", ...extra }) });
+    const refused = await h2.invoke("databot.bq.query", { sql: "SELECT 1 FROM x" });
+    assert.equal(refused.ok, false, JSON.stringify(referencedTables));
+    assert.match(refused.refused, pattern);
+    assert.deepEqual(h2.bq.map((call) => call.dryRun), [true], "a refused dry run never reads");
+  };
+  await refuse([table("analytics", "orders")], /not on the allow-list/);
+  await refuse([table("infra_pipeline_tables", "dbt_hourly_test_results")], /not on the allow-list/);
+  await refuse([table("dbt_marley_omer", "stg_orders")], /not on the allow-list/);
+  await refuse([table("dbt_w1_x", "t"), table("zyg_layer", "orders")], /not on the allow-list/);
+  await refuse([table("leads_x", "t")], /not on the allow-list/);
+  await refuse([table("zyg_layer", "__TABLES__")], /meta table/);
+  await refuse([table("region-us", "INFORMATION_SCHEMA.TABLES")], /not allowed/);
+  await refuse([table("region-us", "INFORMATION_SCHEMA.JOBS_BY_PROJECT")], /not allowed/);
+  await refuse([table("zyg_layer", "INFORMATION_SCHEMA.COLUMNS")], /not allowed/);
+  await refuse([table("zyg_layer", "orders", "zyg-ecom-prod")], /outside project/);
+  await refuse([], /references no tables/);
+  await refuse([table("zyg_layer", "orders")], /over the limit/, { bytes: lib.MAX_BYTES + 1 });
+  await refuse([table("zyg_layer", "orders")], /INSERT is not SELECT/, { statementType: "INSERT" });
+
   const external = await h.invoke("databot.bq.query", { sql: "SELECT * FROM EXTERNAL_QUERY('c', 'x')" });
   assert.match(external.refused, /EXTERNAL_QUERY/);
   assert.equal(h.bq.length, 2, "an early refusal calls nothing");
 });
 
-test("the engine build drops the region INFORMATION_SCHEMA views and keeps the dataset's own", async () => {
-  const region = engine({ bigquery: () => ({ rows: [], bytes: 5, referencedTables: [table("region-us", "INFORMATION_SCHEMA.TABLES")] }) });
-  assert.match((await region.invoke("databot.bq.query", { sql: "SELECT 1 FROM t" })).refused, /region-us|not allowed/);
-  const own = engine({ bigquery: (_sql, dryRun) => ({ rows: dryRun ? [] : [{ column_name: "a" }], bytes: 5, referencedTables: [table("infra_pipeline_tables", "INFORMATION_SCHEMA.COLUMNS")] }) });
-  assert.equal((await own.invoke("databot.bq.query", { sql: "SELECT 1 FROM t" })).ok, true);
-  assert.equal(lib.gateDryRun({ statistics: { query: { statementType: "SELECT", referencedTables: [table("region-us", "INFORMATION_SCHEMA.TABLES")], totalBytesProcessed: "1" } } }).ok, true, "the host build still allows them");
+test("a dry run that gives no statement type is refused, not read as a SELECT", async () => {
+  const h = engine({ bigquery: () => ({ rows: [], bytes: 10, referencedTables: [table("zyg_layer", "orders")] }) });
+  const result = await h.invoke("databot.bq.query", { sql: "SELECT 1 FROM t" });
+  assert.equal(result.ok, false);
+  assert.match(result.refused, /no statement type/);
+  assert.deepEqual(h.bq.map((call) => call.dryRun), [true]);
 });
 
 test("a failing BigQuery reader is a refusal with the error text, not a crash", async () => {
@@ -136,76 +163,192 @@ test("a failing BigQuery reader is a refusal with the error text, not a crash", 
   assert.match(result.refused, /403/);
 });
 
-test("Airflow reads pass through the engine reader: a GET, a list POST and the log with its Accept header", async () => {
-  const h = engine({
-    bigquery: (_sql, dryRun) => ({ rows: [], bytes: 10, ...(dryRun ? { referencedTables: [DBT] } : {}) }),
-    airflow: ({ method, path: p }) => {
-      if (p.includes("/logs/")) return { body: "log line 1\nTHE-END" };
-      if (method === "GET") return { body: { dag_runs: [{ dag_run_id: "r1", state: "failed", start_date: "s", end_date: "e", run_type: "scheduled" }] } };
-      return { body: { dag_runs: [], total_entries: 0 } };
-    },
-  });
-  const runs = await h.invoke("databot.airflow.dagRuns", { dagId: "orders_scheduled_prod", limit: 5 });
-  assert.equal(runs.ok, true);
-  assert.deepEqual(h.airflow[0], { method: "GET", path: "/api/v1/dags/orders_scheduled_prod/dagRuns?limit=5&order_by=-start_date" });
-  assert.equal(JSON.parse(runs.untrusted.text)[0].runId, "r1");
+// ---- Airflow (GET only) ------------------------------------------------------------------------------------------
 
-  const log = await h.invoke("databot.airflow.taskLog", { dagId: "d_scheduled_prod", runId: "scheduled__2026-12-01T00:00:00+00:00", taskId: "load", tryNumber: 2 });
+test("Airflow reads are GETs through the engine reader: runs, mapped instances, XCom and a log with its Accept header", async () => {
+  const h = engine();
+  const runs = await h.invoke("databot.airflow.dagRuns", { dagId: PIPELINE, limit: 5 });
+  assert.equal(runs.ok, true);
+  assert.deepEqual(h.airflow[0], { method: "GET", path: `/api/v1/dags/${PIPELINE}/dagRuns?limit=5&order_by=-start_date` });
+  assert.equal(JSON.parse(runs.untrusted.text)[0].runId, RUN_NEW);
+
+  const mapped = await h.invoke("databot.airflow.taskInstances", { dagId: PIPELINE, runId: RUN_NEW, taskId: "alone.brand_build" });
+  assert.equal(mapped.ok, true);
+  assert.match(h.airflow.at(-1)!.path, /\/taskInstances\/alone\.brand_build\/listMapped\?limit=100$/);
+  assert.deepEqual(JSON.parse(mapped.untrusted.text).map((task: any) => [task.mapIndex, task.state]), [[0, "failed"]]);
+
+  const xcom = await h.invoke("databot.airflow.xcom", { dagId: PIPELINE, runId: RUN_OLD, taskId: "dbt_build" });
+  assert.equal(xcom.ok, true);
+  assert.equal(JSON.parse(JSON.parse(xcom.untrusted.text).value).tested, true);
+  const alone = await h.invoke("databot.airflow.xcom", { dagId: PIPELINE, runId: RUN_NEW, taskId: "brands_alone" });
+  assert.equal(JSON.parse(JSON.parse(alone.untrusted.text).value)[0].brand_id, BRAND_B);
+  await h.invoke("databot.airflow.xcom", { dagId: PIPELINE, runId: RUN_NEW, taskId: "alone.brand_build", mapIndex: 0 });
+  assert.match(h.airflow.at(-1)!.path, /\/taskInstances\/alone\.brand_build\/xcomEntries\/return_value\?map_index=0$/);
+
+  const log = await h.invoke("databot.airflow.taskLog", { dagId: PIPELINE, runId: RUN_NEW, taskId: "alone.brand_build", tryNumber: 3, mapIndex: 0 });
   assert.equal(log.ok, true);
-  assert.ok(log.untrusted.text.endsWith("THE-END"));
+  assert.match(log.untrusted.text, /not_null_orders_id/);
   assert.equal(h.airflow.at(-1)!.accept, "text/plain");
-  assert.match(h.airflow.at(-1)!.path, /\/logs\/2$/);
+  assert.match(h.airflow.at(-1)!.path, /\/logs\/3\?map_index=0$/);
+  assert.equal((await h.invoke("databot.airflow.taskLog", { dagId: PIPELINE, runId: RUN_NEW, taskId: "t", mapIndex: -1 })).ok, false);
+  assert.equal((await h.invoke("databot.airflow.xcom", { dagId: "../x", runId: "r", taskId: "t" })).ok, false);
 
   const wrapped = engine({ airflow: () => ({ body: { content: "from the JSON form", continuation_token: "x" } }) });
-  assert.equal((await wrapped.invoke("databot.airflow.taskLog", { dagId: "d_scheduled_prod", runId: "r", taskId: "t" })).untrusted.text, "from the JSON form");
-
-  const snapshot = await h.invoke("databot.signals.snapshot", { hours: 24 });
-  assert.equal(snapshot.ok, true, JSON.stringify(snapshot));
-  const posts = h.airflow.filter((call) => call.method === "POST").map((call) => call.path);
-  assert.ok(posts.includes("/api/v1/dags/~/dagRuns/list"));
-  assert.ok(posts.includes("/api/v1/dags/~/dagRuns/~/taskInstances/list"));
-  assert.ok(h.airflow.some((call) => call.method === "GET" && call.path.startsWith("/api/v1/importErrors")));
-  assert.equal(h.airflow.find((call) => call.method === "POST")!.body.states[0], "failed");
+  assert.equal((await wrapped.invoke("databot.airflow.taskLog", { dagId: "d", runId: "r", taskId: "t" })).untrusted.text, "from the JSON form");
+  assert.ok(h.airflow.every((call) => call.method === "GET"), "databot only ever reads");
 });
 
-test("a not-granted Airflow reader keeps the dbt signals and says what it could not read", async () => {
-  const dbtRows = (dryRun: boolean) => (dryRun ? { rows: [], bytes: 10, referencedTables: [DBT] } : { rows: [{ test_unique_id: "test.x", test_name: "x", tested_node: "m", pipeline: "p", status: "fail", failures: "3", message: "bad", run_hour_epoch: "1796119200" }], bytes: 10 });
+// ---- the signals -------------------------------------------------------------------------------------------------
+
+test("databot.signals.snapshot reads the watched DAGs, names a brand's failed build with its log tail, and flags a stale brand", async () => {
+  const h = engine();
+  const result = await h.invoke("databot.signals.snapshot", { hours: 24 });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal("airflow" in result, false);
+  const signals = JSON.parse(result.untrusted.text);
+  assert.deepEqual(kinds(signals), ["brand_build", "brand_stale", "dag_run"]);
+  assert.deepEqual(result.counts, { dag_run: 1, brand_build: 1, brand_stale: 1 });
+
+  const build = signals.find((signal: any) => signal.kind === "brand_build");
+  assert.deepEqual([build.dagId, build.runId, build.taskId, build.mapIndex, build.brandId, build.state], [PIPELINE, RUN_NEW, "alone.brand_build", 0, BRAND_B, "failed"]);
+  assert.match(build.logTail, /dbt build failed with a non-transient error, not retrying: test\.not_null_orders_id; model\.orders/);
+  assert.equal(build.id, `${PIPELINE}/${RUN_NEW}/alone.brand_build/0`);
+
+  const stale = signals.find((signal: any) => signal.kind === "brand_stale");
+  assert.deepEqual([stale.brandId, stale.dataset, stale.maxAgeHours], [BRAND_B, rawDataset(BRAND_B), 6]);
+  assert.equal(signals.some((signal: any) => signal.brandId === BRAND_A && signal.kind === "brand_stale"), false, "brand A changed an hour ago");
+  assert.equal(signals.some((signal: any) => signal.kind === "mart_stale"), false);
+
+  // The live dataset is the newest check's, never a superseded copy.
+  const read = h.bq.find((call) => !call.dryRun)!;
+  assert.match(read.sql, new RegExp(`'${rawDataset(BRAND_A)}'`));
+  assert.doesNotMatch(read.sql, new RegExp(supersededDataset(BRAND_A)));
+  assert.match(read.sql, /'zyg_layer', 'zyg_analytics'/);
+
+  assert.deepEqual(result.watching.paused.includes("triple_whale_pull"), true);
+  assert.equal(result.watching.dags, UNPAUSED.length);
+  const pipeline = JSON.parse(result.pipeline.text);
+  assert.equal(pipeline.runId, RUN_NEW);
+  assert.deepEqual(pipeline.builds.map((entry: any) => [entry.lane, entry.state, entry.tested]), [["shared", "success", true], ["alone", "failed", undefined]]);
+  assert.equal(pipeline.dailyTests.state, "success");
+  assert.equal(result.fingerprint, lib.fingerprintOf(signals.map((signal: any) => signal.id)));
+  assert.ok(h.airflow.every((call) => call.method === "GET"));
+  assert.ok(h.airflow.every((call) => !/\/list(\?|$)/.test(call.path)), "no list POST: only GET paths");
+});
+
+test("a build that passed without its tests is red, and a pipeline that built has no failed-run signal", async () => {
+  const fixture = zygstinctAirflow({ newSharedReceipt: { tested: false }, aloneState: "success" });
+  const h = engine({ airflow: ({ path: p }) => fixture.respond(p) });
+  const result = await h.invoke("databot.signals.snapshot", {});
+  const signals = JSON.parse(result.untrusted.text);
+  const bad = signals.filter((signal: any) => signal.kind === "brand_build");
+  assert.equal(bad.length, 1);
+  assert.deepEqual([bad[0].tested, bad[0].state, bad[0].brandIds], [false, "success", [BRAND_A]]);
+  assert.equal(signals.some((signal: any) => signal.kind === "dag_run" || signal.kind === "task_failed"), false);
+  assert.deepEqual(kinds(signals), ["brand_build", "brand_stale"]);
+});
+
+test("a not-granted Airflow reader says so and still reads BigQuery freshness", async () => {
+  const staleMart = STORAGE_ROWS.map((row) => (row.table_schema === "zyg_layer" ? { ...row, last_modified_epoch: String(Math.floor(NOW.getTime() / 1000) - 20 * 3600) } : row));
   for (const denial of [{ status: 403, body: { message: "forbidden" } }, new lib.NotGrantedError()]) {
-    const h = engine({ airflow: () => denial as any, bigquery: (_sql, dryRun) => dbtRows(dryRun) });
+    const storage = zygstinctBigQuery(staleMart);
+    const h = engine({ airflow: () => denial as AirflowAnswer, bigquery: (sql, dryRun) => storage.bigquery(sql, { dryRun }) });
     const result = await h.invoke("databot.signals.snapshot", { hours: 24 });
     assert.equal(result.ok, true);
     assert.deepEqual(result.airflow, { refused: "not-granted" });
     const signals = JSON.parse(result.untrusted.text);
-    assert.deepEqual(signals.map((signal: any) => signal.kind), ["dbt_test"], "the dbt part still ran");
-    assert.equal(result.redCount, 1);
-    assert.equal(result.fingerprint, lib.fingerprintOf(signals.map((signal: any) => signal.id)));
+    assert.deepEqual(signals.map((signal: any) => signal.id), ["mart_stale/zyg_layer"], "the BigQuery part still ran, with no brand datasets to read");
+    assert.equal(result.fingerprint, lib.fingerprintOf(["mart_stale/zyg_layer"]));
   }
-  const granted = engine({ bigquery: (_sql, dryRun) => dbtRows(dryRun) });
+  const granted = engine();
   assert.equal("airflow" in (await granted.invoke("databot.signals.snapshot", {})), false, "a granted login has no refusal note");
   const other = engine({ airflow: () => ({ status: 500, body: "boom" }) });
   const failed = await other.invoke("databot.signals.snapshot", {});
   assert.equal(failed.ok, false, "any other Airflow failure is still an error");
   assert.match(failed.error, /500/);
-  const kpi = await engine({ airflow: () => ({ status: 403, body: "" }) }).invoke("databot.kpi.e2eSuccess", { window: "7d" });
+  const kpi = await engine({ airflow: () => ({ status: 403, body: "" }) }).invoke("databot.kpi.dagSuccessRate", { window: "24h" });
   assert.equal(kpi.value, null);
   assert.match(kpi.error, /Airflow grant/);
 });
 
+test("a freshness read that BigQuery refuses is a note, not a failed snapshot", async () => {
+  const h = engine({ bigquery: () => Promise.reject(new Error("BigQuery HTTP 403")) });
+  const result = await h.invoke("databot.signals.snapshot", {});
+  assert.equal(result.ok, true);
+  const signals = JSON.parse(result.untrusted.text);
+  assert.deepEqual(kinds(signals), ["brand_build", "dag_run", "note"]);
+  assert.match(signals.find((signal: any) => signal.kind === "note").note, /freshness was not read/);
+});
+
+// ---- the KPIs ----------------------------------------------------------------------------------------------------
+
+test("the KPI measures read the pipeline's receipts, freshness and dispatch coverage from the fixture runs", async () => {
+  const h = engine();
+  const asOf = NOW.toISOString();
+  const dag = await h.invoke("databot.kpi.dagSuccessRate", { window: "24h", asOf });
+  assert.deepEqual([dag.value, dag.sampleSize], [2 / 3, 3], "the pipeline's latest run failed; the daily tests and the dispatch passed");
+  const tested = await h.invoke("databot.kpi.dbtTestedShare", { window: "24h", asOf });
+  assert.deepEqual([tested.value, tested.sampleSize], [0.75, 4], "two shared builds tested, the brand's own build failed, the daily tests passed");
+  const fresh = await h.invoke("databot.kpi.brandFreshnessOkShare", { window: "24h", asOf });
+  assert.deepEqual([fresh.value, fresh.sampleSize], [0.5, 2]);
+  assert.deepEqual(fresh.detail.stale, [BRAND_B]);
+  const coverage = await h.invoke("databot.kpi.brandPipelineCoverage", { window: "24h", asOf });
+  assert.deepEqual([coverage.value, coverage.sampleSize], [1, 2], "both dispatched brands built in at least one run");
+  const none = await h.invoke("databot.kpi.brandPipelineCoverage", { window: "1h", asOf: "2026-12-03T00:00:00Z" });
+  assert.equal(none.value, null);
+  assert.ok(h.airflow.every((call) => call.method === "GET"));
+});
+
+test("time to detect is the median of incident creation minus the failure's end, over the window", async () => {
+  const h = engine();
+  const incident = (id: string, since: string, createdAt: string) => h.state.store.set(`ext/incidents/${id}`, { value: { id, state: "closed", dagIds: [], runIds: [], tests: [], since, createdAt }, generation: 1 });
+  incident("a", "2026-12-01T10:00:00Z", "2026-12-01T10:10:00Z");
+  incident("b", "2026-12-01T09:00:00Z", "2026-12-01T09:40:00Z");
+  incident("c", "2026-12-01T08:00:00Z", "2026-12-01T08:20:00Z");
+  incident("d", "2026-10-01T08:00:00Z", "2026-10-01T09:00:00Z");
+  h.state.store.set("ext/incidents/e", { value: { id: "e", state: "open", dagIds: [], runIds: [], tests: [], createdAt: "2026-12-01T08:00:00Z" }, generation: 1 });
+  const result = await h.invoke("databot.kpi.timeToDetectP50", { window: "7d", asOf: NOW.toISOString() });
+  assert.deepEqual([result.value, result.sampleSize], [20, 3], "10, 20 and 40 minutes; the old incident and the one with no failure time are out");
+  const empty = await engine().invoke("databot.kpi.timeToDetectP50", { window: "7d", asOf: NOW.toISOString() });
+  assert.equal(empty.value, null);
+});
+
+test("findings go to the sink and feed databot.kpi.diagnosisCoverage; the first-seen stamp is the sweep's", async () => {
+  const h = engine();
+  const asOf = "2026-12-01T13:00:00Z";
+  const measure = () => h.invoke("databot.kpi.diagnosisCoverage", { bot: "databot", kpi: "diagnosis_coverage", window: "7d", asOf });
+  assert.equal((await measure()).value, null, "no sweep yet");
+  h.clock.now = new Date("2026-11-25T00:00:00Z");
+  assert.deepEqual((await h.invoke("databot.incidents.sweep", {})).expired, []);
+  assert.equal(h.state.store.get("meta/first-seen")!.value, "2026-11-25T00:00:00.000Z");
+  h.clock.now = new Date("2026-12-01T12:30:00Z");
+  await h.invoke("databot.incidents.sweep", {});
+  assert.equal(h.state.store.get("meta/first-seen")!.value, "2026-11-25T00:00:00.000Z", "the stamp is written once");
+  await h.invoke("databot.incidents.open", { incidentId: "i-1", dagIds: [PIPELINE], since: "2026-12-01T11:48:00Z" });
+  assert.equal((await h.invoke("databot.incidents.close", { incidentId: "i-1", diagnosis: diagnosis([RUN_NEW]) })).ok, true);
+  assert.equal(h.findings.length, 1);
+  assert.deepEqual([h.findings[0].incidentId, h.findings[0].runIds, h.findings[0].at], ["i-1", [RUN_NEW], "2026-12-01T12:30:00.000Z"]);
+  const after = await measure();
+  assert.deepEqual([after.value, after.sampleSize, after.asOf], [1, 1, asOf], "the failed run of a watched DAG is covered by the finding");
+});
+
+// ---- the incident book and the state port ------------------------------------------------------------------------
+
 test("the incident book lives behind the state port: write-through, with the event after the state", async () => {
   const h = engine();
-  const opened = await h.invoke("databot.incidents.open", { incidentId: "20261201-orders", dagIds: ["orders_scheduled_prod"] });
+  const opened = await h.invoke("databot.incidents.open", { incidentId: "20261201-pipeline", dagIds: [PIPELINE] });
   assert.deepEqual([opened.ok, opened.state], [true, "open"]);
   assert.equal(h.emitted.length, 1);
-  assert.deepEqual([h.emitted[0]!.event, h.emitted[0]!.payload], ["bot.databot.incident", { incidentId: "20261201-orders" }]);
+  assert.deepEqual([h.emitted[0]!.event, h.emitted[0]!.payload], ["bot.databot.incident", { incidentId: "20261201-pipeline" }]);
   assert.equal(h.emitted[0]!.stateAtEmit, "pending", "the incident was in the bucket, pending, when the event went out");
-  assert.deepEqual((h.state.store.get("ext/incidents/20261201-orders")!.value as any).state, "open");
-  assert.deepEqual(h.state.log, ["ext/incidents/20261201-orders", "ext/incidents/20261201-orders"], "each put went through at once");
-  assert.deepEqual((await h.invoke("databot.incidents.list", { state: "open" })).incidents.map((incident: any) => incident.id), ["20261201-orders"]);
-  assert.equal((await h.invoke("databot.incidents.open", { incidentId: "20261201-orders" })).ok, false);
+  assert.deepEqual((h.state.store.get("ext/incidents/20261201-pipeline")!.value as any).state, "open");
+  assert.deepEqual(h.state.log, ["ext/incidents/20261201-pipeline", "ext/incidents/20261201-pipeline"], "each put went through at once");
+  assert.deepEqual((await h.invoke("databot.incidents.list", { state: "open" })).incidents.map((incident: any) => incident.id), ["20261201-pipeline"]);
+  assert.equal((await h.invoke("databot.incidents.open", { incidentId: "20261201-pipeline" })).ok, false);
   for (const id of ["b", "c"]) await h.invoke("databot.incidents.open", { incidentId: id });
   assert.equal((h.state.store.get("ext/incidents/c")!.value as any).state, "queued");
   assert.equal(h.emitted.length, 2, "two investigations at once");
-  const closed = await h.invoke("databot.incidents.close", { incidentId: "20261201-orders", diagnosis: diagnosis(["r1"]) });
+  const closed = await h.invoke("databot.incidents.close", { incidentId: "20261201-pipeline", diagnosis: diagnosis(["r1"]) });
   assert.deepEqual([closed.ok, closed.started], [true, "c"]);
   assert.equal(h.emitted.length, 3);
 });
@@ -248,50 +391,68 @@ test("portStore reads then writes conditionally on the generation it saw, and cr
   await store.put("never-read", 2);
 });
 
-test("findings go to the sink and feed databot.kpi.diagnosisCoverage; the first-seen stamp is the sweep's", async () => {
-  const h = engine({
-    airflow: () => ({ body: { dag_runs: [{ dag_id: "a_scheduled_prod", dag_run_id: "a1", state: "failed", end_date: "2026-11-30T01:00:00Z" }, { dag_id: "other_dag", dag_run_id: "o1", state: "failed", end_date: "2026-11-30T01:00:00Z" }], total_entries: 2 } }),
-  });
-  const asOf = "2026-12-01T00:00:00Z";
-  const measure = () => h.invoke("databot.kpi.diagnosisCoverage", { bot: "databot", kpi: "diagnosis_coverage_7d", window: "7d", asOf });
-  assert.equal((await measure()).value, null, "no sweep yet");
-  h.clock.now = new Date("2026-11-25T00:00:00Z");
-  assert.deepEqual((await h.invoke("databot.incidents.sweep", {})).expired, []);
-  assert.equal(h.state.store.get("meta/first-seen")!.value, "2026-11-25T00:00:00.000Z");
-  h.clock.now = new Date("2026-11-30T02:00:00Z");
-  await h.invoke("databot.incidents.sweep", {});
-  assert.equal(h.state.store.get("meta/first-seen")!.value, "2026-11-25T00:00:00.000Z", "the stamp is written once");
-  await h.invoke("databot.incidents.open", { incidentId: "i-1", dagIds: ["a_scheduled_prod"] });
-  assert.equal((await h.invoke("databot.incidents.close", { incidentId: "i-1", diagnosis: diagnosis(["a1"]) })).ok, true);
-  assert.equal(h.findings.length, 1);
-  assert.deepEqual([h.findings[0].incidentId, h.findings[0].runIds, h.findings[0].at], ["i-1", ["a1"], "2026-11-30T02:00:00.000Z"]);
-  const after = await measure();
-  assert.deepEqual([after.value, after.sampleSize, after.asOf], [1, 1, asOf]);
+test("an unknown capability name is an error from call() and from the provider", async () => {
+  const h = engine();
+  assert.throws(() => h.instance.call("databot.nothing", {}), /Unknown capability "databot\.nothing"/);
+  await assert.rejects(async () => h.instance.capabilityProviders[0].invoke("databot.nothing", {}), /Unknown capability/);
 });
 
-test("with engine deps the Coder build's http and gcloud are never called, and no folder is needed", async () => {
+// ---- no outside reach --------------------------------------------------------------------------------------------
+
+test("with engine deps the Coder build's http, gcloud and filesystem writes are never reached, and no folder is needed", async () => {
   const calls: string[] = [];
-  const h = engine({ airflow: () => ({ body: { dag_runs: [], total_entries: 0, import_errors: [], dags: [] } }) });
-  // The same capabilities through the low-level constructor, with fakes that record any use of http or gcloud.
+  const h = engine();
   const deps = {
     http: async () => (calls.push("http"), { status: 200, body: "{}" }),
     gcloud: async () => (calls.push("gcloud"), "token"),
     now: () => NOW,
   };
-  const engineDeps = { bigquery: async (_sql: string, o: { dryRun: boolean }) => ({ rows: [], bytes: 1, referencedTables: o.dryRun ? [DBT] : undefined }), airflow: async () => ({ status: 200, body: JSON.stringify({ dag_runs: [], total_entries: 0, import_errors: [], dags: [] }) }), state: h.state.port, findings: { append: () => undefined, read: () => [] }, emit: async () => undefined };
-  const instance = createDatabot({}, deps, engineDeps);
-  for (const name of engineBundle.CAPABILITY_NAMES) {
-    const input = name === "databot.incidents.open" ? { incidentId: "x" } : name === "databot.incidents.close" ? { incidentId: "x", diagnosis: diagnosis(["r"]) } : name === "databot.bq.query" ? { sql: "SELECT 1 FROM t" } : name.includes("dagRuns") ? { dagId: "d" } : name.includes("taskLog") ? { dagId: "d", runId: "r", taskId: "t" } : {};
-    await instance.call(name, input).catch(() => undefined);
+  const fixture = zygstinctAirflow();
+  const storage = zygstinctBigQuery();
+  const engineDeps = {
+    bigquery: storage.bigquery,
+    airflow: async (_method: "GET", p: string) => fixture.respond(p),
+    state: h.state.port,
+    findings: { append: () => undefined, read: () => [] },
+    emit: async () => undefined,
+  };
+  const written: string[] = [];
+  const fsModule = createRequire(import.meta.url)("node:fs") as typeof fs;
+  const spied = ["writeFileSync", "appendFileSync", "mkdirSync", "renameSync", "rmSync", "unlinkSync", "createWriteStream", "cpSync"] as const;
+  const originals = new Map<string, unknown>();
+  for (const name of spied) {
+    originals.set(name, (fsModule as any)[name]);
+    (fsModule as any)[name] = (...args: unknown[]) => {
+      written.push(`${name}:${String(args[0])}`);
+      throw new Error(`databot (engine build) wrote ${name}`);
+    };
   }
-  assert.deepEqual(calls, []);
-  const out = fs.readdirSync(path.join(root, "extensions", "databot", "out", "package", "dist"));
-  assert.ok(out.includes("engine.cjs"));
+  try {
+    const instance = createDatabot({}, deps, engineDeps);
+    for (const name of engineBundle.CAPABILITY_NAMES) {
+      const input =
+        name === "databot.incidents.open" ? { incidentId: "x" }
+        : name === "databot.incidents.close" ? { incidentId: "x", diagnosis: diagnosis(["r"]) }
+        : name === "databot.bq.query" ? { sql: "SELECT 1 FROM t" }
+        : name.includes("dagRuns") ? { dagId: PIPELINE }
+        : name.includes("taskLog") ? { dagId: PIPELINE, runId: RUN_NEW, taskId: "t" }
+        : name.includes("taskInstances") ? { dagId: PIPELINE, runId: RUN_NEW }
+        : name.includes("xcom") ? { dagId: PIPELINE, runId: RUN_NEW, taskId: "dbt_build" }
+        : {};
+      await instance.call(name, input);
+    }
+  } finally {
+    for (const name of spied) (fsModule as any)[name] = originals.get(name);
+  }
+  assert.deepEqual(calls, [], "no http or gcloud");
+  assert.deepEqual(written, [], "no filesystem write");
   assert.throws(() => createDatabot({}, deps), /stateDir and outDir/, "without engine deps the Coder build still needs its folders");
 });
 
+// ---- the exports -------------------------------------------------------------------------------------------------
+
 test("dist/engine.cjs loads with require, exports its parts and imports nothing but Node built-ins", () => {
-  for (const name of ["createDatabot", "createEngineDatabot", "CAPABILITY_NAMES", "CAPABILITY_DESCRIPTORS", "STATE_WRITERS", "BOT_MANIFEST", "PROMPTS", "TASKS", "ENGINE_NAMES", "lib"]) {
+  for (const name of ["createDatabot", "createEngineDatabot", "CAPABILITY_NAMES", "CAPABILITY_DESCRIPTORS", "STATE_WRITERS", "HOST_SURFACE", "CONSOLIDATOR", "ZYGSTINCT", "watchConfig", "BOT_MANIFEST", "PROMPTS", "TASKS", "ENGINE_NAMES", "lib"]) {
     assert.ok(name in engineBundle, `${name} is exported`);
   }
   assert.equal(typeof createEngineDatabot, "function");
@@ -299,6 +460,9 @@ test("dist/engine.cjs loads with require, exports its parts and imports nothing 
   const required = [...text.matchAll(/\brequire\(\s*["']([^"']+)["']\s*\)/g)].map((match) => match[1]!.replace(/^node:/, ""));
   assert.deepEqual(required.filter((name) => !builtinModules.includes(name)), []);
   assert.ok(!required.includes("https") && !required.includes("child_process"), "the engine build never reaches the network or gcloud");
+  for (const measure of ["dagSuccessRate", "dbtTestedShare", "brandFreshnessOkShare", "brandPipelineCoverage", "diagnosisCoverage", "timeToDetectP50"]) {
+    assert.equal(typeof engineBundle.lib[measure], "function", `lib.${measure} is a measure function`);
+  }
   assert.ok(engineBundle.lib.NotGrantedError && engineBundle.lib.StateConflictError && engineBundle.lib.portStore);
 });
 
@@ -313,10 +477,11 @@ test("the descriptors list every capability with its risk, and the state writers
     assert.equal(descriptor.inputSchema.type, "object", descriptor.name);
   }
   const bq = descriptors.find((descriptor: any) => descriptor.name === "databot.bq.query");
-  assert.doesNotMatch(bq.description, /region/i);
+  assert.match(bq.description, /zyg-ecom-zygstinct/);
+  assert.match(bq.description, /TABLE_STORAGE/);
 });
 
-test("the manifest export carries the bot, its agents and its routines", () => {
+test("the manifest export carries the bot, its agents, its routines and the six KPIs, each measured by a capability", () => {
   const manifest = engineBundle.BOT_MANIFEST;
   assert.deepEqual(manifest.bots.map((bot: any) => bot.id), ["databot"]);
   assert.deepEqual(manifest.agents.map((agent: any) => agent.id).sort(), ["chat", "investigator", "watcher"]);
@@ -324,6 +489,20 @@ test("the manifest export carries the bot, its agents and its routines", () => {
   assert.match(manifest.routines["routines/investigate.yaml"], /bot\.databot\.incident/);
   assert.deepEqual(Object.keys(engineBundle.PROMPTS).sort(), ["prompts/chat.md", "prompts/investigator.md", "prompts/watcher.md"]);
   assert.deepEqual(Object.keys(engineBundle.TASKS).sort(), ["tasks/chat.md", "tasks/investigator.md", "tasks/watcher.md"]);
+  const kpis = manifest.bots[0].kpis;
+  assert.deepEqual(kpis.map((kpi: any) => kpi.id), ["diagnosis_coverage", "dag_success_rate_24h", "dbt_tested_share", "brand_freshness_ok_share", "brand_pipeline_coverage_24h", "time_to_detect_p50"]);
+  for (const kpi of kpis) assert.ok(engineBundle.CAPABILITY_NAMES.includes(kpi.measure.capability), kpi.id);
+  assert.equal(kpis.filter((kpi: any) => kpi.primary).length, 1);
+});
+
+test("the consolidator's prompt and task ship as strings and call only the memory names the engine serves", () => {
+  const { prompt, task } = engineBundle.CONSOLIDATOR;
+  assert.equal(prompt, fs.readFileSync(path.join(extension, "..", "bot-kit", "prompts", "consolidator.md"), "utf8"));
+  assert.equal(task, fs.readFileSync(path.join(extension, "..", "bot-kit", "tasks", "consolidator.md"), "utf8"));
+  const names = new Set<string>(engineBundle.ENGINE_NAMES.bridge);
+  for (const name of `${prompt}\n${task}`.match(NAME) ?? []) assert.ok(names.has(name), `the consolidator calls ${name}, which nothing serves`);
+  assert.match(prompt, /marshal\.bots\.memory\.list/);
+  assert.match(prompt, /marshal\.bots\.memory\.apply/);
 });
 
 const NAME = /(?<![A-Za-z0-9_.])(?:databot|marshal|knowledge|agents|runtime)\.[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)*/g;
@@ -340,12 +519,10 @@ test("the engine prompts and tasks call only names the engine serves or typed Br
     for (const tool of text.match(/`([a-z]+)`(?= tool| and `[a-z]+` tools)/g) ?? []) assert.ok(brain.has(tool.replaceAll("`", "")), `${file}: ${tool} is not a Brain tool`);
   }
   assert.ok(Object.values(texts).join("\n").includes("`search`"), "the Brain's search tool is named");
-  // Each served memory name the rewrite introduces is on the served list.
-  for (const name of ["marshal.bots.memory.write", "marshal.bots.memory.list", "marshal.bots.state.get", "marshal.bots.state.put", "marshal.bots.channel.post", "marshal.bots.slack.reply"]) {
-    assert.ok(served.has(name), name);
-  }
-  assert.doesNotMatch(engineBundle.PROMPTS["prompts/investigator.md"], /TABLE_STORAGE|SCHEMATA|region/i, "the region INFORMATION_SCHEMA views are dropped");
-  assert.doesNotMatch(engineBundle.PROMPTS["prompts/chat.md"], /INFORMATION_SCHEMA/);
+  for (const name of ["marshal.bots.memory.write", "marshal.bots.state.get", "marshal.bots.state.put", "marshal.bots.channel.post", "marshal.bots.slack.reply"]) assert.ok(served.has(name), name);
+  assert.doesNotMatch(engineBundle.PROMPTS["prompts/chat.md"], /marshal\.bots\.memory/, "chat has no memory name: its memory is the opening block and the Brain's search");
+  assert.doesNotMatch(engineBundle.PROMPTS["prompts/chat.md"], /marshal\.bots\.memory\.list/);
+  assert.match(engineBundle.PROMPTS["prompts/chat.md"], /Brain's `search` tool for what you learned before/);
 });
 
 test("the source prompt files stay as the Coder host runs them, and the rewrite table fails on a file that drifted", async () => {
@@ -360,6 +537,143 @@ test("the source prompt files stay as the Coder host runs them, and the rewrite 
   assert.equal(table.engineText("prompts/chat.md", source("prompts/chat.md")), engineBundle.PROMPTS["prompts/chat.md"]);
   assert.throws(() => table.engineText("prompts/chat.md", "a chat prompt that was edited and no longer matches"), /0 matches/);
   assert.throws(() => table.engineText("prompts/other.md", ""), /no rewrite table/);
-  assert.match(engineBundle.PROMPTS["prompts/investigator.md"], /marshal\.bots\.memory\.write \{fact, category: "gotcha", links\}/);
+  assert.match(engineBundle.PROMPTS["prompts/investigator.md"], /marshal\.bots\.memory\.write \{fact, category: "context", links\}/);
   assert.match(engineBundle.PROMPTS["prompts/watcher.md"], /`decision` field/);
+});
+
+// ---- the host surface --------------------------------------------------------------------------------------------
+
+/** The `{...}` of every example call of `name` in the prompts: an inline code span like `marshal.bots.state.put {key: "watch/last", value: {...}}`. */
+function examplesOf(text: string, name: string): { key: string; value?: string }[][] {
+  const out: { key: string; value?: string }[][] = [];
+  for (let from = text.indexOf(`${name} {`); from >= 0; from = text.indexOf(`${name} {`, from + 1)) {
+    const close = text.indexOf("`", from);
+    const span = text.slice(from + name.length + 1, close < 0 ? undefined : close);
+    const inner = span.slice(1, span.lastIndexOf("}"));
+    const entries: string[] = [];
+    let depth = 0;
+    let quoted = false;
+    let current = "";
+    for (const char of inner) {
+      if (char === '"') quoted = !quoted;
+      if (!quoted && (char === "{" || char === "[")) depth += 1;
+      if (!quoted && (char === "}" || char === "]")) depth -= 1;
+      if (!quoted && depth === 0 && char === ",") {
+        entries.push(current);
+        current = "";
+      } else current += char;
+    }
+    if (current.trim()) entries.push(current);
+    out.push(
+      entries.map((entry) => {
+        const at = entry.indexOf(":");
+        return at < 0 ? { key: entry.trim() } : { key: entry.slice(0, at).trim(), value: entry.slice(at + 1).trim() };
+      }),
+    );
+  }
+  return out;
+}
+
+/** What an example call can be checked against: its keys, and the literal string values that carry no placeholder. */
+function problemsOf(example: { key: string; value?: string }[], schema: any): string[] {
+  const problems: string[] = [];
+  const properties = schema.properties ?? {};
+  for (const { key, value } of example) {
+    if (!(key in properties)) {
+      problems.push(`${key} is not an input`);
+      continue;
+    }
+    const literal = value && /^"[^"<>]*"$/.test(value) ? JSON.parse(value) : undefined;
+    if (literal === undefined) continue;
+    const property = properties[key];
+    if (property.enum && !property.enum.includes(literal)) problems.push(`${key}: ${literal} is not one of ${property.enum.join(", ")}`);
+    if (property.pattern && !new RegExp(property.pattern).test(literal)) problems.push(`${key}: ${literal} does not match ${property.pattern}`);
+    if (property.maxLength && literal.length > property.maxLength) problems.push(`${key} is too long`);
+  }
+  for (const required of schema.required ?? []) if (!example.some((entry) => entry.key === required)) problems.push(`${required} is missing`);
+  return problems;
+}
+
+test("HOST_SURFACE describes every host name the prompts call, and every example call in the prompts validates against it", () => {
+  const surface: any[] = engineBundle.HOST_SURFACE;
+  const byName = new Map(surface.map((descriptor) => [descriptor.name, descriptor]));
+  const texts = { ...engineBundle.PROMPTS, ...engineBundle.TASKS } as Record<string, string>;
+  const all = Object.values(texts).join("\n");
+  const called = [...new Set(all.match(NAME) ?? [])].filter((name) => name.startsWith("marshal.bots."));
+  assert.deepEqual(called.sort(), [...byName.keys()].sort(), "a descriptor for each host name the prompts call, and no other");
+  for (const name of byName.keys()) assert.ok(engineBundle.ENGINE_NAMES.bridge.includes(name), `${name} is on the served list`);
+  for (const descriptor of surface) {
+    assert.ok(descriptor.title && descriptor.description, descriptor.name);
+    assert.ok(["low", "medium"].includes(descriptor.risk), descriptor.name);
+    assert.ok(descriptor.roles.length >= 1 && descriptor.roles.every((role: string) => ["work", "chat", "consolidator"].includes(role)), descriptor.name);
+    assert.equal(descriptor.inputSchema.type, "object");
+    assert.equal(descriptor.inputSchema.additionalProperties, false, descriptor.name);
+    assert.equal(descriptor.outputSchema.additionalProperties, false, descriptor.name);
+  }
+  const seen: Record<string, number> = {};
+  for (const [file, text] of Object.entries(texts)) {
+    for (const name of byName.keys()) {
+      for (const example of examplesOf(text, name)) {
+        seen[name] = (seen[name] ?? 0) + 1;
+        assert.deepEqual(problemsOf(example, byName.get(name).inputSchema), [], `${file}: ${name} ${JSON.stringify(example)}`);
+      }
+    }
+  }
+  assert.deepEqual(Object.fromEntries(Object.entries(seen).sort()), { "marshal.bots.channel.post": 2, "marshal.bots.memory.write": 2, "marshal.bots.slack.reply": 1, "marshal.bots.state.get": 2, "marshal.bots.state.put": 1 }, "the extractor found every example");
+  // The checker rejects what it should: the old category, an unknown key, a missing required key.
+  const write = byName.get("marshal.bots.memory.write").inputSchema;
+  assert.deepEqual(problemsOf([{ key: "fact" }, { key: "category", value: '"gotcha"' }, { key: "links" }], write), ["category: gotcha is not one of context, fact"]);
+  assert.deepEqual(problemsOf([{ key: "fact" }, { key: "home", value: '"workspace"' }, { key: "links" }], write), ["home is not an input"]);
+  assert.deepEqual(problemsOf([{ key: "fact" }], write), ["links is missing"]);
+});
+
+test("marshal.bots.memory.write is {fact, category, links 1..MAX_LINKS}, medium, work only; chat has no memory name", () => {
+  const surface: any[] = engineBundle.HOST_SURFACE;
+  const write = surface.find((descriptor) => descriptor.name === "marshal.bots.memory.write");
+  assert.equal(write.risk, "medium");
+  assert.deepEqual(write.roles, ["work"]);
+  assert.equal(write.inputSchema.properties.fact.maxLength, MAX_FACT_CHARS, "the fact limit is the kit's");
+  assert.equal(write.inputSchema.properties.links.maxItems, MAX_LINKS);
+  assert.equal(write.inputSchema.properties.links.minItems, 1);
+  assert.deepEqual(write.inputSchema.required, ["fact", "links"]);
+  assert.deepEqual(write.inputSchema.properties.category.enum, ["context", "fact"], "categories the slice route accepts from a bot (src/memory.ts MEMORY_CATEGORIES minus preference and decision)");
+  assert.deepEqual(write.outputSchema.properties.tier.enum, ["episode"]);
+  for (const descriptor of surface) if (descriptor.roles.includes("chat")) assert.ok(!descriptor.name.startsWith("marshal.bots.memory"), descriptor.name);
+  const reply = surface.find((descriptor) => descriptor.name === "marshal.bots.slack.reply");
+  assert.deepEqual(reply.roles, ["chat"]);
+  assert.deepEqual(surface.find((descriptor) => descriptor.name === "marshal.bots.channel.post").roles, ["work"]);
+  assert.equal(surface.find((descriptor) => descriptor.name === "marshal.bots.state.put").description.includes("ext/"), true, "state.put says it refuses ext/ and kit/ keys");
+});
+
+// ---- zygstinct, as configuration ---------------------------------------------------------------------------------
+
+test("the defaults are zygstinct's, checked against the DAG fixture; nothing in the build names zyg's project, dataset or DAGs", () => {
+  const zs = engineBundle.ZYGSTINCT;
+  assert.equal(zs.project, "zyg-ecom-zygstinct");
+  assert.deepEqual(zs.composer, { environment: "zyg-ecom-zygstinct-airflow", location: "us-central1" });
+  assert.deepEqual([...zs.dags].sort(), DAG_FIXTURE.dags.map((dag) => dag.dagId).sort(), `the DAG list is the fixture's (zygstinct main ${DAG_FIXTURE.commit})`);
+  assert.equal(zs.dags.length, 14);
+  assert.ok(zs.datasets.includes("zyg_layer") && zs.datasets.includes("dbt_staging"));
+  assert.ok(zs.datasets.every((dataset: string) => !/^(dbt_marley|dbt_w1|dbt_cse|dbt_bioamz|leads_|zsim_|scratch_)/.test(dataset) && dataset !== "infra_pipeline_tables"), "no dev dataset, no zyg dataset");
+  assert.ok(zs.dags.includes(zs.pipeline.dagId) && zs.dags.includes(zs.pipeline.testsDagId));
+  const wrong = /zyg-ecom-prod|infra_pipeline_tables|dbt_hourly_test_results|_scheduled_prod|pipeline_e2e|zyg-ecom-prod-airflow/;
+  const sources = fs.readdirSync(path.join(extension, "src")).map((file) => fs.readFileSync(path.join(extension, "src", file), "utf8"));
+  for (const text of [...sources, fs.readFileSync(enginePath, "utf8"), JSON.stringify(engineBundle.BOT_MANIFEST), JSON.stringify(engineBundle.PROMPTS), JSON.stringify(engineBundle.TASKS)]) assert.doesNotMatch(text, wrong);
+  assert.deepEqual(engineBundle.watchConfig(undefined), zs);
+});
+
+test("a bot's configuration replaces any part of the defaults, and a malformed part is refused", async () => {
+  const other = engine({
+    watch: { project: "acme-data", dags: ["orders_daily"], datasets: ["marts"], composer: { environment: "acme-airflow", location: "europe-west1" } },
+    bigquery: (_sql, dryRun) => ({ rows: [{ n: 1 }], bytes: 5, referencedTables: [table("marts", "orders", "acme-data")], statementType: "SELECT" }),
+  });
+  assert.equal((await other.invoke("databot.bq.query", { sql: "SELECT 1 FROM t" })).ok, true, "the configured project and dataset are the allow-list");
+  const refused = engine({ watch: { project: "acme-data", datasets: ["marts"] }, bigquery: () => ({ rows: [], bytes: 5, referencedTables: [table("zyg_layer", "orders")], statementType: "SELECT" }) });
+  assert.match((await refused.invoke("databot.bq.query", { sql: "SELECT 1 FROM t" })).refused, /outside project acme-data/);
+  const dags = engine({ watch: { dags: ["orders_daily"] } });
+  const snapshot = await dags.invoke("databot.signals.snapshot", {});
+  assert.equal(snapshot.watching.dags, 0, "none of the configured DAGs is unpaused in this Airflow");
+  assert.throws(() => engineBundle.watchConfig({ dags: "all" }), /dags must be a list/);
+  assert.throws(() => engineBundle.watchConfig({ cadence: { raw: 0 } }), /cadence\.raw/);
+  assert.throws(() => engineBundle.watchConfig({ project: "bad project" }), /project must be a name/);
 });

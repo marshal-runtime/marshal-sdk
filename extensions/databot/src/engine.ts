@@ -2,6 +2,8 @@
 // serves databot's capabilities on its bridge itself, with the engine's own readers and the records bucket behind
 // `EngineDeps`. Nothing here opens a socket, runs gcloud or holds a token (docs/bots.md, "Engine build").
 import { CAPABILITY_NAMES, STATE_WRITERS, createDatabot as createCore, type Deps, type EngineDeps } from "./core.js";
+import { HOST_SURFACE } from "./host-surface.js";
+import { ZYGSTINCT, watchConfig, type WatchConfig } from "./watch.js";
 
 /** What build.mjs injects: the manifest's bot and agent entries, and the prompt and task files in their engine wording. */
 interface EngineAssets {
@@ -9,12 +11,15 @@ interface EngineAssets {
   prompts: Record<string, string>;
   tasks: Record<string, string>;
   names: { bridge: string[]; brainTools: string[] };
+  consolidator: { prompt: string; task: string };
 }
 declare const __ENGINE_ASSETS__: EngineAssets;
 
-export { CAPABILITY_NAMES, STATE_WRITERS };
+export { CAPABILITY_NAMES, STATE_WRITERS, HOST_SURFACE, ZYGSTINCT, watchConfig };
 export { createCore as createDatabot };
-export type { Context, Deps, EngineDeps } from "./core.js";
+export type { Config, Context, Deps, EngineDeps } from "./core.js";
+export type { HostDescriptor } from "./host-surface.js";
+export type { WatchConfig };
 export * as lib from "./lib.js";
 
 const never = (what: string) => (): never => {
@@ -23,8 +28,8 @@ const never = (what: string) => (): never => {
 const noOutside: Pick<Deps, "http" | "gcloud"> = { http: never("direct HTTP"), gcloud: never("gcloud") };
 
 /** Databot over the engine: `deps.http` and `deps.gcloud` throw if anything ever reaches them. */
-export function createEngineDatabot(engine: EngineDeps, options: { bot?: string } = {}) {
-  return createCore({ configuration: { bot: options.bot ?? "databot" } }, { ...noOutside, now: () => (engine.now ? engine.now() : new Date()) }, engine);
+export function createEngineDatabot(engine: EngineDeps, options: { bot?: string; watch?: Partial<WatchConfig> } = {}) {
+  return createCore({ configuration: { ...options.watch, bot: options.bot ?? "databot" } }, { ...noOutside, now: () => (engine.now ? engine.now() : new Date()) }, engine);
 }
 
 const unused: EngineDeps = {
@@ -54,3 +59,5 @@ export const PROMPTS = __ENGINE_ASSETS__.prompts;
 export const TASKS = __ENGINE_ASSETS__.tasks;
 /** The names the prompts call besides `databot.*`: bridge capabilities the workflow must serve, and the Brain's typed tools. */
 export const ENGINE_NAMES = __ENGINE_ASSETS__.names;
+/** The bot kit's consolidator prompt and task, as strings: `bot-consolidator` runs them over `marshal.bots.memory.list/apply`. */
+export const CONSOLIDATOR = __ENGINE_ASSETS__.consolidator;

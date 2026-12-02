@@ -1,4 +1,4 @@
-// @zyg/databot: read-only capabilities over the Zyg data pipelines (Airflow on Composer, BigQuery pipeline metadata),
+// @zyg/databot: read-only capabilities over the zygstinct data pipelines (Airflow on Composer, brand freshness in BigQuery),
 // plus the bot's own incident bookkeeping. Node built-ins only. The bot host gives it a configuration:
 //   {bot, stateDir, outDir, workspaceRoot, cloudsdkConfig, fixtures?: {snapshot?}}
 // This file is the Coder host's build (real HTTPS and gcloud). The zyg-agents build is engine.ts.

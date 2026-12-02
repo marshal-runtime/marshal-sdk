@@ -4,9 +4,6 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-export const BQ_PROJECT = "zyg-ecom-prod";
-export const PIPELINE_DATASET = "infra_pipeline_tables";
-export const DBT_RESULTS_TABLE = "dbt_hourly_test_results";
 /** The dry run may report at most this many bytes processed, and the real job is billed at most this many. A host constant, never an input. */
 export const MAX_BYTES = 2 * 1024 * 1024 * 1024;
 export const MAX_ROWS = 200;
@@ -20,9 +17,6 @@ export const MAX_OPEN_INVESTIGATIONS = 2;
 export const INCIDENT_LEASE_MS = 60 * 60_000;
 /** BigQuery documents that a dry run's referencedTables is incomplete past 50 tables, so the allow-list can't be checked. */
 export const MAX_REFERENCED_TABLES = 50;
-export const PROD_SUFFIX = "_scheduled_prod";
-export const E2E_DAG = "pipeline_e2e";
-export const ALLOWED_INFORMATION_SCHEMA = ["TABLES", "COLUMNS", "PARTITIONS", "TABLE_STORAGE", "SCHEMATA"] as const;
 const COVERAGE_GRACE_MS = 2 * 3_600_000;
 
 export const UNTRUSTED_PREAMBLE =
@@ -43,7 +37,7 @@ export function wrapUntrusted(source: string, text: string): Untrusted {
 
 export interface Signal {
   id: string;
-  kind: "dag_run" | "retry" | "import_error" | "e2e_run" | "dbt_test";
+  kind: "dag_run" | "task_failed" | "retry" | "import_error" | "brand_build" | "dbt_tests" | "brand_stale" | "mart_stale" | "note";
   [field: string]: unknown;
 }
 
@@ -70,32 +64,28 @@ interface TableRef {
   tableId?: string;
 }
 
-export interface GateOptions {
-  /**
-   * Whether `region-*` INFORMATION_SCHEMA views are allowed (default true: the Coder host reads them with a login that may).
-   * The engine build turns them off: its Google login is granted the pipeline dataset only, so a region view could never run.
-   */
-  regionViews?: boolean;
+/** What a SELECT may read: one project, its prod datasets by exact name, and the region's TABLE_STORAGE view (a metadata view: sizes and last-modified times, never rows). */
+export interface GatePolicy {
+  project: string;
+  region: string;
+  datasets: readonly string[];
 }
 
-function tableAllowed(ref: TableRef, options: GateOptions): string | undefined {
+function tableAllowed(ref: TableRef, policy: GatePolicy): string | undefined {
   const label = `${ref.projectId ?? "?"}.${ref.datasetId ?? "?"}.${ref.tableId ?? "?"}`;
-  if (ref.projectId !== BQ_PROJECT) return `table ${label} is outside project ${BQ_PROJECT}`;
+  if (ref.projectId !== policy.project) return `table ${label} is outside project ${policy.project}`;
   const dataset = ref.datasetId ?? "";
   const table = ref.tableId ?? "";
-  const view = /^INFORMATION_SCHEMA\.([A-Z_]+)$/.exec(table)?.[1];
-  if (table.startsWith("INFORMATION_SCHEMA.") || table === "INFORMATION_SCHEMA") {
-    if (!view || !(ALLOWED_INFORMATION_SCHEMA as readonly string[]).includes(view)) return `INFORMATION_SCHEMA view ${table} is not allowed (${ALLOWED_INFORMATION_SCHEMA.join(", ")} are)`;
-    // Region views come as {datasetId: "region-us"}; a dataset's own views as {datasetId: "infra_pipeline_tables"}.
-    if (dataset === PIPELINE_DATASET || (options.regionViews !== false && /^region-[a-z0-9-]+$/.test(dataset))) return undefined;
-    return `INFORMATION_SCHEMA view ${table} of dataset ${dataset} is not allowed`;
-  }
-  if (dataset === PIPELINE_DATASET && table) return undefined;
-  return `table ${label} is not on the allow-list (${PIPELINE_DATASET}.* and INFORMATION_SCHEMA views)`;
+  // The region view comes as {datasetId: "region-us", tableId: "INFORMATION_SCHEMA.TABLE_STORAGE"}.
+  if (dataset === `region-${policy.region}` && table === "INFORMATION_SCHEMA.TABLE_STORAGE") return undefined;
+  if (table === "INFORMATION_SCHEMA" || table.startsWith("INFORMATION_SCHEMA.")) return `INFORMATION_SCHEMA view ${table} of dataset ${dataset} is not allowed (only region-${policy.region}.INFORMATION_SCHEMA.TABLE_STORAGE is)`;
+  if (table.startsWith("__")) return `meta table ${table} is not allowed`;
+  if (table && policy.datasets.includes(dataset)) return undefined;
+  return `table ${label} is not on the allow-list (${policy.datasets.length} prod datasets and region-${policy.region}.INFORMATION_SCHEMA.TABLE_STORAGE)`;
 }
 
 /** The dry run's answer (a BigQuery job resource), judged. The only place the gate's rules live. */
-export function gateDryRun(job: unknown, options: GateOptions = {}): GateResult {
+export function gateDryRun(job: unknown, policy: GatePolicy): GateResult {
   const resource = (job && typeof job === "object" ? job : {}) as Record<string, any>;
   const query = resource.statistics?.query as Record<string, any> | undefined;
   if (!query) return { ok: false, refused: "the dry run returned no query statistics" };
@@ -111,7 +101,7 @@ export function gateDryRun(job: unknown, options: GateOptions = {}): GateResult 
     return { ok: false, refused: `the statement references ${query.referencedTables.length} tables; at ${MAX_REFERENCED_TABLES} or more BigQuery's list is incomplete` };
   }
   for (const ref of query.referencedTables as TableRef[]) {
-    const problem = tableAllowed(ref, options);
+    const problem = tableAllowed(ref, policy);
     if (problem) return { ok: false, refused: problem };
   }
   const bytes = Number(query.totalBytesProcessed ?? resource.statistics?.totalBytesProcessed ?? Number.NaN);
@@ -602,32 +592,69 @@ export function diagnosisCoverage(input: {
   };
 }
 
-/** Per production DAG (unpaused, with a run that ended in the window): is its latest ended run a success. */
-export function prodDagSuccess(input: { dags: readonly { dagId: string; paused: boolean }[]; runs: readonly RunLite[]; asOf: string }): KpiMeasurement {
+/** Per watched DAG that is unpaused and ended a run in the window: is its latest ended run a success. */
+export function dagSuccessRate(input: { dags: readonly { dagId: string; paused: boolean }[]; watched: readonly string[]; runs: readonly RunLite[]; asOf: string }): KpiMeasurement {
   const latest = new Map<string, RunLite>();
   for (const run of input.runs) {
     if (!run.endDate || (run.state !== "success" && run.state !== "failed")) continue;
     const current = latest.get(run.dagId);
     if (!current || Date.parse(run.endDate) > Date.parse(current.endDate!)) latest.set(run.dagId, run);
   }
-  const live = input.dags.filter((dag) => !dag.paused && dag.dagId.endsWith(PROD_SUFFIX) && latest.has(dag.dagId));
+  const live = input.dags.filter((dag) => !dag.paused && input.watched.includes(dag.dagId) && latest.has(dag.dagId));
   const ok = live.filter((dag) => latest.get(dag.dagId)!.state === "success").length;
   return {
     value: live.length ? ok / live.length : null,
     sampleSize: live.length,
     asOf: input.asOf,
-    detail: { dagsPassing: ok, dagsWithEndedRun: live.length, ...(live.length ? {} : { reason: "no unpaused production DAG ended a run in the window" }) },
+    detail: { dagsPassing: ok, dagsWithEndedRun: live.length, ...(live.length ? {} : { reason: "no unpaused watched DAG ended a run in the window" }) },
   };
 }
 
-export function e2eSuccess(input: { runs: readonly RunLite[]; asOf: string }): KpiMeasurement {
-  const ended = input.runs.filter((run) => run.dagId === E2E_DAG && (run.state === "success" || run.state === "failed"));
-  const ok = ended.filter((run) => run.state === "success").length;
-  return { value: ended.length ? ok / ended.length : null, sampleSize: ended.length, asOf: input.asOf, ...(ended.length ? {} : { detail: { reason: "no pipeline_e2e run ended in the window" } }) };
+/** Share of dbt builds whose receipt says `tested`: each brand build and shared build in the window, plus the last daily test run as one more. */
+export function dbtTestedShare(input: { builds: readonly { tested: boolean }[]; dailyTests?: string; asOf: string }): KpiMeasurement {
+  const units = [...input.builds.map((build) => build.tested), ...(input.dailyTests ? [input.dailyTests === "success"] : [])];
+  const tested = units.filter(Boolean).length;
+  return {
+    value: units.length ? tested / units.length : null,
+    sampleSize: units.length,
+    asOf: input.asOf,
+    detail: { tested, builds: input.builds.length, ...(input.dailyTests ? { dailyTests: input.dailyTests } : {}), ...(units.length ? {} : { reason: "no dbt build or test run in the window" }) },
+  };
 }
 
-export function dbtTestPass(input: { counts: Record<string, number>; asOf: string }): KpiMeasurement {
-  const pass = input.counts.pass ?? 0;
-  const total = ["pass", "warn", "fail", "error"].reduce((sum, status) => sum + (input.counts[status] ?? 0), 0);
-  return { value: total ? pass / total : null, sampleSize: total, asOf: input.asOf, detail: { counts: input.counts, ...(total ? {} : { reason: "no dbt test result in the window" }) } };
+/** Share of brands whose live raw dataset changed within `maxAgeHours` of `now`. A brand with no storage row at all is not fresh. */
+export function brandFreshnessOkShare(input: { brands: readonly { brandId: string; dataset: string; lastModified?: string }[]; now: string; maxAgeHours: number; asOf: string }): KpiMeasurement {
+  const limit = Date.parse(input.now) - input.maxAgeHours * 3_600_000;
+  const stale = input.brands.filter((brand) => !brand.lastModified || !(Date.parse(brand.lastModified) >= limit));
+  return {
+    value: input.brands.length ? (input.brands.length - stale.length) / input.brands.length : null,
+    sampleSize: input.brands.length,
+    asOf: input.asOf,
+    detail: { stale: stale.map((brand) => brand.brandId).slice(0, 20), maxAgeHours: input.maxAgeHours, ...(input.brands.length ? {} : { reason: "no brand has a live raw dataset in the pipeline's recent runs" }) },
+  };
+}
+
+/** Brands with a successful build / brands the pipeline was dispatched for, in the window. */
+export function brandPipelineCoverage(input: { dispatched: readonly string[]; built: readonly string[]; asOf: string }): KpiMeasurement {
+  const dispatched = new Set(input.dispatched);
+  const built = [...dispatched].filter((brand) => input.built.includes(brand));
+  return {
+    value: dispatched.size ? built.length / dispatched.size : null,
+    sampleSize: dispatched.size,
+    asOf: input.asOf,
+    detail: { built: built.length, notBuilt: [...dispatched].filter((brand) => !built.includes(brand)).slice(0, 20), ...(dispatched.size ? {} : { reason: "the pipeline was dispatched for no brand in the window" }) },
+  };
+}
+
+/** Median minutes from a failure (`since`: when the first red run ended) to the incident that names it, over incidents created in the window. */
+export function timeToDetectP50(input: { incidents: readonly Incident[]; asOf: string; windowMs: number }): KpiMeasurement {
+  const from = Date.parse(input.asOf) - input.windowMs;
+  const minutes = input.incidents
+    .filter((incident) => incident.since && Date.parse(incident.createdAt) >= from && Date.parse(incident.createdAt) <= Date.parse(input.asOf) && Date.parse(incident.since) <= Date.parse(incident.createdAt))
+    .map((incident) => (Date.parse(incident.createdAt) - Date.parse(incident.since!)) / 60_000)
+    .sort((a, b) => a - b);
+  if (!minutes.length) return { value: null, sampleSize: 0, asOf: input.asOf, detail: { reason: "no incident with a failure time was created in the window" } };
+  const middle = Math.floor(minutes.length / 2);
+  const value = minutes.length % 2 ? minutes[middle]! : (minutes[middle - 1]! + minutes[middle]!) / 2;
+  return { value: Math.round(value * 10) / 10, sampleSize: minutes.length, asOf: input.asOf, detail: { unit: "minutes" } };
 }
