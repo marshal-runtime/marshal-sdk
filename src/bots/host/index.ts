@@ -9,3 +9,7 @@ export { acquireHostLock } from "./host-lock.js";
 export { botPromptLayer, BOT_LAYER_MAX_CHARS } from "./prompt-layer.js";
 export { BOT_JOBS, botLabels, declaredUnits, reconcileBots, setBotEnabled, type LoadedBot, type ReconcileResult } from "./reconcile.js";
 export { botsCommand } from "./cli.js";
+export { FileBotStore, type FileBotStoreOptions } from "./file-bot-store.js";
+export { importSeed, readCharterSeed, type CharterSeed, type SeedResult } from "./charter-seed.js";
+export { importV3Bot, type ImportResult } from "./import-v3.js";
+export { exportBot, type ExportResult } from "./bot-export.js";
