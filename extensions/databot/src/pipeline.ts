@@ -1,7 +1,7 @@
 // How databot reads the brand pipeline from Airflow's REST API, GET only: a run's dispatched brands, the live raw dataset
 // each brand's check chose, the shared dbt build and the mapped per-brand builds with their dbt receipts. Pure over an
 // injected `get`, so tests feed it zygstinct-shaped answers.
-import type { PipelineNames } from "./watch.js";
+import { rawDatasetFor, type PipelineNames, type WatchConfig } from "./watch.js";
 
 type Row = Record<string, any>;
 
@@ -33,8 +33,10 @@ export interface PipelineRun {
   state: string;
   startDate?: string;
   endDate?: string;
-  /** `conf.brand_ids` of the run: the brands the dispatch asked it for. */
+  /** `conf.brand_ids` of the run: the brands the hourly dispatch asked it for (every brand with a raw dataset). */
   dispatched: string[];
+  /** `conf.brand_id` of a one-brand run (manual or webhook). */
+  single?: string;
   /** The brands the run's check chose to build, with the raw dataset each uses. */
   checked: { brandId: string; rawDataset?: string; buildsAlone: boolean }[];
   /** Brands whose check raised. */
@@ -45,7 +47,13 @@ export interface PipelineRun {
 const enc = encodeURIComponent;
 const stringsOf = (value: unknown): string[] => (Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : []);
 
-/** The value of one XCom entry, or undefined when it is absent or not JSON (a Python repr is not read). */
+/**
+ * The query of one XCom read. Airflow 2.10 answers `value` as `str(obj)` (a Python repr) unless `stringify=false`, so every
+ * read asks for the native value; `mapIndex` picks one mapped instance.
+ */
+export const xcomQuery = (mapIndex?: number): string => `?stringify=false${mapIndex === undefined ? "" : `&map_index=${mapIndex}`}`;
+
+/** The value of one XCom entry (read with `stringify=false`), or undefined when it is absent or a Python repr, which is not read. */
 export function xcomValue(body: string): unknown {
   let entry: Row;
   try {
@@ -70,7 +78,7 @@ export function receiptOf(value: unknown): Receipt | undefined {
 
 const xcom = async (get: AirflowGet, dagId: string, runId: string, taskId: string, mapIndex?: number): Promise<unknown> => {
   try {
-    const response = await get(`/api/v1/dags/${enc(dagId)}/dagRuns/${enc(runId)}/taskInstances/${enc(taskId)}/xcomEntries/return_value${mapIndex === undefined ? "" : `?map_index=${mapIndex}`}`);
+    const response = await get(`/api/v1/dags/${enc(dagId)}/dagRuns/${enc(runId)}/taskInstances/${enc(taskId)}/xcomEntries/return_value${xcomQuery(mapIndex)}`);
     return xcomValue(response.body);
   } catch (error) {
     if (isNotGranted(error)) throw error;
@@ -110,6 +118,7 @@ export async function readPipelineRun(get: AirflowGet, names: PipelineNames, run
     ...(run.start_date ? { startDate: String(run.start_date) } : {}),
     ...(run.end_date ? { endDate: String(run.end_date) } : {}),
     dispatched: stringsOf(conf.brand_ids),
+    ...(typeof conf.brand_id === "string" && conf.brand_id ? { single: conf.brand_id } : {}),
     checked: [],
     checkFailed: [],
     builds: [],
@@ -155,6 +164,24 @@ export async function readPipelineRun(get: AirflowGet, names: PipelineNames, run
 /** A build counts as tested when it succeeded and its receipt says so. */
 export const buildTested = (build: BuildUnit): boolean => build.state === "success" && build.receipt?.tested === true;
 
+const ENDED = new Set(["success", "failed"]);
+
+/**
+ * Each brand's outcome in its latest ended run that took it up: the brands the check chose to build, and those whose check
+ * raised, with whether the build that covers them succeeded (the shared build for a brand that builds with the others, its own
+ * mapped build for one that builds alone). A run still running is skipped: its build has not answered. `runs` newest first.
+ */
+export function brandOutcomes(runs: readonly PipelineRun[]): Map<string, boolean> {
+  const outcomes = new Map<string, boolean>();
+  for (const run of runs) {
+    if (!ENDED.has(run.state)) continue;
+    const built = new Set(builtBrands(run));
+    for (const brand of run.checked) if (!outcomes.has(brand.brandId)) outcomes.set(brand.brandId, built.has(brand.brandId));
+    for (const brandId of run.checkFailed) if (!outcomes.has(brandId)) outcomes.set(brandId, false);
+  }
+  return outcomes;
+}
+
 /** The brands a run built successfully: the shared build's brands when it passed, each mapped brand whose build passed. */
 export function builtBrands(run: PipelineRun): string[] {
   const built: string[] = [];
@@ -166,9 +193,23 @@ export function builtBrands(run: PipelineRun): string[] {
   return built;
 }
 
-/** Each brand's live raw dataset: the one the newest run that checked it used. `runs` newest first. */
-export function liveDatasets(runs: readonly PipelineRun[]): Map<string, string> {
-  const live = new Map<string, string>();
-  for (const run of runs) for (const brand of run.checked) if (brand.rawDataset && !live.has(brand.brandId)) live.set(brand.brandId, brand.rawDataset);
-  return live;
+/**
+ * The brands to watch for fresh data and the raw dataset each one's is: the brands the newest hourly dispatch asked for (all
+ * of them, whether or not they had new data), plus the brand of any one-brand run, each in the configured raw dataset, with
+ * the dataset a check chose (a versioned copy) overriding it for that brand. `runs` newest first.
+ */
+export function watchedBrands(config: WatchConfig, runs: readonly PipelineRun[]): Map<string, string> {
+  const brands = new Map<string, string>();
+  const batch = runs.find((run) => run.dispatched.length);
+  for (const brandId of batch?.dispatched ?? []) brands.set(brandId, rawDatasetFor(config, brandId));
+  for (const run of runs) if (run.single && !brands.has(run.single)) brands.set(run.single, rawDatasetFor(config, run.single));
+  const overridden = new Set<string>();
+  for (const run of runs) {
+    for (const brand of run.checked) {
+      if (!brands.has(brand.brandId) || overridden.has(brand.brandId) || !brand.rawDataset) continue;
+      brands.set(brand.brandId, brand.rawDataset);
+      overridden.add(brand.brandId);
+    }
+  }
+  return brands;
 }

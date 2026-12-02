@@ -6,7 +6,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { BRAND_A, BRAND_B, PIPELINE, PROJECT, RUN_NEW, STORAGE_ROWS, UNPAUSED, bundlePath, ensureDatabotBuilt, table, zygstinctAirflow } from "./databot-fixtures.js";
+import { BRAND_A, BRAND_B, BRAND_C, PIPELINE, PROJECT, RUN_NEW, UNPAUSED, bigqueryTablesRest, rawDataset, bundlePath, ensureDatabotBuilt, table, zygstinctAirflow } from "./databot-fixtures.js";
 
 // The extension is a bundle with no npm dependency: its pure functions and its capabilities (with stubbed https and
 // gcloud) are tested through the built file, the way the host loads it.
@@ -303,9 +303,11 @@ test("the other KPI measures", () => {
   });
   assert.deepEqual([fresh.value, fresh.sampleSize, fresh.detail.stale], [1 / 3, 3, ["b", "c"]], "a brand with no storage row is not fresh");
   assert.equal(lib.brandFreshnessOkShare({ brands: [], now: "2026-12-01T12:00:00Z", maxAgeHours: 6, asOf: "x" }).value, null);
-  const coverage = lib.brandPipelineCoverage({ dispatched: ["a", "b", "a", "c"], built: ["a", "c", "z"], asOf: "x" });
+  const coverage = lib.brandPipelineCoverage({ outcomes: new Map([["a", true], ["b", false], ["c", true]]), asOf: "x" });
   assert.deepEqual([coverage.value, coverage.sampleSize, coverage.detail.notBuilt], [2 / 3, 3, ["b"]]);
-  assert.equal(lib.brandPipelineCoverage({ dispatched: [], built: ["a"], asOf: "x" }).value, null);
+  assert.equal(lib.brandPipelineCoverage({ outcomes: new Map(), asOf: "x" }).value, null);
+  const missing = lib.dagSuccessRate({ dags: [{ dagId: "a", paused: false }], watched: ["a", "gone"], runs: [run("a", "a1", "2026-11-30T11:00:00Z", "success")], asOf: "x" });
+  assert.deepEqual([missing.value, missing.detail.missing], [1, ["gone"]]);
   const incident = (since: string | undefined, createdAt: string) => ({ id: createdAt, state: "closed", dagIds: [], runIds: [], tests: [], createdAt, ...(since ? { since } : {}) });
   const ttd = lib.timeToDetectP50({ incidents: [incident("2026-12-01T10:00:00Z", "2026-12-01T10:30:00Z"), incident("2026-12-01T09:00:00Z", "2026-12-01T09:10:00Z"), incident(undefined, "2026-12-01T09:00:00Z"), incident("2026-12-01T11:00:00Z", "2026-12-01T10:00:00Z")], asOf: "2026-12-02T00:00:00Z", windowMs: 86_400_000 });
   assert.deepEqual([ttd.value, ttd.sampleSize], [20, 2], "10 and 30 minutes; no failure time and a failure after the incident are out");
@@ -320,7 +322,7 @@ interface Call {
   body?: any;
 }
 
-function databot(options: { respond?: (call: Call) => { status?: number; body: unknown }; fixtures?: { snapshot?: string }; execute?: (request: any) => Promise<any> } = {}) {
+function databot(options: { config?: Record<string, unknown>; respond?: (call: Call) => { status?: number; body: unknown }; fixtures?: { snapshot?: string }; execute?: (request: any) => Promise<any> } = {}) {
   const dir = scratch();
   const calls: Call[] = [];
   const gcloudCalls: string[][] = [];
@@ -340,7 +342,7 @@ function databot(options: { respond?: (call: Call) => { status?: number; body: u
       return { status: answer.status ?? 200, body: typeof answer.body === "string" ? answer.body : JSON.stringify(answer.body) };
     },
   };
-  const configuration = { bot: "databot", stateDir: path.join(dir, "state"), outDir: path.join(dir, "out"), workspaceRoot: dir, cloudsdkConfig: "/gcloud/config", ...(options.fixtures ? { fixtures: options.fixtures } : {}) };
+  const configuration = { ...options.config, bot: "databot", stateDir: path.join(dir, "state"), outDir: path.join(dir, "out"), workspaceRoot: dir, cloudsdkConfig: "/gcloud/config", ...(options.fixtures ? { fixtures: options.fixtures } : {}) };
   const instance = createDatabot({ configuration, ...(options.execute ? { execute: options.execute } : {}) }, deps);
   const provider = instance.capabilityProviders[0];
   const invoke = async (name: string, input: any = {}) => (await provider.invoke(name, input)).output;
@@ -442,6 +444,7 @@ test("databot.bq.query refuses an INSERT and a non-allow-listed table after the 
     "SELECT * FROM orders": dryRun([table("analytics", "orders")]),
   };
   const { invoke, calls } = databot({
+    config: { datasets: ["zyg_layer"] },
     respond: (call) => {
       if (call.path.endsWith("/jobs")) return { body: responses[call.body.configuration.query.query] };
       return { body: { jobComplete: true, schema: { fields: [{ name: "n" }] }, rows: [{ f: [{ v: "7" }] }] } };
@@ -516,7 +519,8 @@ test("databot.signals.snapshot from Airflow pages to total_entries, asks only th
     respond: (call) => {
       assert.equal(call.method === "GET" || call.path.endsWith("/jobs") || call.path.endsWith("/queries"), true, "Airflow is only read");
       if (call.path.endsWith("/jobs")) return { body: dryRun([table("region-us", "INFORMATION_SCHEMA.TABLE_STORAGE")]) };
-      if (call.path.endsWith("/queries")) return { body: { jobComplete: true, schema: { fields: [{ name: "table_schema" }, { name: "last_modified_epoch" }] }, rows: [] } };
+      const metadata = bigqueryTablesRest(call.path);
+      if (metadata) return metadata;
       if (call.path.startsWith(`/api/v1/dags/${PIPELINE}/dagRuns?state=failed`)) {
         const offset = Number(new URL(call.path, "https://x").searchParams.get("offset"));
         return { body: failedPage(offset) };
@@ -573,18 +577,26 @@ test("the KPI measures on the host build read the same fixture runs", async () =
   const fixture = zygstinctAirflow();
   const { invoke } = databot({
     respond: (call) => {
-      if (call.path.endsWith("/jobs")) return { body: dryRun([table("region-us", "INFORMATION_SCHEMA.TABLE_STORAGE")]) };
-      if (call.path.endsWith("/queries")) {
-        const named = [...call.body.query.matchAll(/'([^']+)'/g)].map((match: any) => match[1]);
-        return { body: { jobComplete: true, schema: { fields: [{ name: "table_schema" }, { name: "last_modified_epoch" }] }, rows: STORAGE_ROWS.filter((row) => named.includes(row.table_schema)).map((row) => ({ f: [{ v: row.table_schema }, { v: row.last_modified_epoch }] })) } };
-      }
-      return fixture.respond(call.path);
+      return bigqueryTablesRest(call.path) ?? fixture.respond(call.path);
     },
   });
   const asOf = "2026-12-01T12:00:00.000Z";
   const dag = await invoke("databot.kpi.dagSuccessRate", { window: "24h", asOf });
   assert.deepEqual([dag.value, dag.sampleSize], [2 / 3, 3]);
-  assert.deepEqual([(await invoke("databot.kpi.dbtTestedShare", { window: "24h", asOf })).value, (await invoke("databot.kpi.brandFreshnessOkShare", { window: "24h", asOf })).value, (await invoke("databot.kpi.brandPipelineCoverage", { window: "24h", asOf })).value], [0.75, 0.5, 1]);
+  assert.deepEqual([(await invoke("databot.kpi.dbtTestedShare", { window: "24h", asOf })).value, (await invoke("databot.kpi.brandFreshnessOkShare", { window: "24h", asOf })).value, (await invoke("databot.kpi.brandPipelineCoverage", { window: "24h", asOf })).value], [0.75, 0.5, 0.5]);
+});
+
+test("the host build reads table metadata over BigQuery's REST tables API, GET only, and no query", async () => {
+  const { invoke, calls } = databot({ respond: (call) => bigqueryTablesRest(call.path) ?? { body: {} } });
+  const listed = await invoke("databot.bq.tables", { dataset: rawDataset(BRAND_A) });
+  assert.equal(listed.ok, true, JSON.stringify(listed));
+  assert.equal(listed.tables, 1, "the host build lists real tables, not views");
+  assert.ok(calls.every((call) => call.method === "GET" && call.host === "bigquery.googleapis.com"), "table metadata is a read, never a job");
+  assert.ok(calls.every((call) => !call.path.endsWith("/jobs") && !call.path.endsWith("/queries")));
+  const gone = await invoke("databot.bq.tables", { dataset: rawDataset(BRAND_C) });
+  assert.equal(gone.ok, false);
+  assert.match(gone.error, /404/);
+  assert.match((await invoke("databot.bq.tables", { dataset: "dbt_int_customers" })).refused, /not a dataset databot reads/);
 });
 
 test("a KPI whose source fails answers null with the error and no token", async () => {

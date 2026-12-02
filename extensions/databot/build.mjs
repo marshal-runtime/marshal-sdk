@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import { build } from "esbuild";
 
-import { BRAIN_TOOLS, SERVED_BRIDGE_NAMES, engineText } from "./engine-prompts.mjs";
+import { BRAIN_TOOLS, ENGINE_DEPS, SESSION_NAMES, engineText } from "./engine-prompts.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 
@@ -62,7 +62,7 @@ async function buildEngine(source, out) {
     manifest: { bots: manifest.contributes.bots, agents: manifest.contributes.agents, routines: Object.fromEntries(routines.map((file) => [file, read(file)])) },
     prompts: Object.fromEntries(files("prompt").map((file) => [file, engineText(file, read(file))])),
     tasks: Object.fromEntries(files("task").map((file) => [file, engineText(file, read(file))])),
-    names: { bridge: SERVED_BRIDGE_NAMES, brainTools: BRAIN_TOOLS },
+    names: { sessions: SESSION_NAMES, engineDeps: ENGINE_DEPS, brainTools: BRAIN_TOOLS },
     // The kit's consolidator is the same for every bot; it ships in this bundle so the engine vendors one file.
     consolidator: { prompt: readFileSync(path.join(root, "..", "bot-kit", "prompts", "consolidator.md"), "utf8"), task: readFileSync(path.join(root, "..", "bot-kit", "tasks", "consolidator.md"), "utf8") },
   };

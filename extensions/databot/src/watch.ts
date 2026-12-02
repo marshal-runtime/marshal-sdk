@@ -23,10 +23,17 @@ export interface WatchConfig {
   composer: { environment: string; location: string };
   /** The DAGs databot watches; a paused one is skipped. */
   dags: string[];
-  /** The datasets (prod) a `databot.bq.query` SELECT may read, by exact name. */
+  /**
+   * Datasets a `databot.bq.query` SELECT may read rows of, by exact name. Empty by default: the service account has
+   * `jobUser` and `metadataViewer` and no `dataViewer`, so databot reads metadata only (table lists, `TABLE_STORAGE`).
+   * A deployment that is later granted `dataViewer` names the datasets here.
+   */
   datasets: string[];
-  /** The dataset families `cadence` keys name: a brand's raw dataset, and the shared marts every brand's build writes. */
-  families: { raw: RegExp | string; marts: string[] };
+  /**
+   * The dataset families `cadence` keys name: a brand's raw dataset (`raw` matches any name of the family, `rawFor` is the
+   * name of one brand's live one, `{compact}` being its UUID without dashes), and the shared marts every brand's build writes.
+   */
+  families: { raw: string; rawFor: string; marts: string[] };
   /** Hours a family may go without a change before it is red. */
   cadence: { raw: number; marts: number };
   pipeline: PipelineNames;
@@ -50,40 +57,14 @@ export const ZYGSTINCT_DAGS = [
   "triple_whale_pull",
 ];
 
-/** The prod datasets dbt writes (`+schema:` in data/dbt/dbt_project.yml), the seeds and entities datasets, and the pixel and ops landing datasets. No dev dataset. */
-export const ZYGSTINCT_DATASETS = [
-  "dbt_staging",
-  "dbt_seeds",
-  "dbt_int_orders",
-  "dbt_int_customers",
-  "dbt_int_support",
-  "dbt_int_work",
-  "dbt_int_ad_metrics",
-  "dbt_int_email_sms",
-  "unified_shopify",
-  "zyg_layer",
-  "zyg_analytics",
-  "sales_shopify",
-  "sales_amazon",
-  "marketing_facebook",
-  "marketing_google",
-  "marketing_tiktok",
-  "marketing_applovin",
-  "marketing_taboola",
-  "marketing_amazon",
-  "entities",
-  "marley_pixel",
-  "marley_ops",
-];
-
 export const ZYGSTINCT: WatchConfig = {
   project: "zyg-ecom-zygstinct",
   region: "us",
   composer: { environment: "zyg-ecom-zygstinct-airflow", location: "us-central1" },
   dags: ZYGSTINCT_DAGS,
-  datasets: ZYGSTINCT_DATASETS,
+  datasets: [],
   // `brand_<32 hex>_<source>` with an optional `_v_<14 digits>_<8 hex>` copy suffix (data/airflow/dags/common/config.py RAW_DATASET_RE).
-  families: { raw: "^brand_[0-9a-f]{32}_[a-z0-9_]+$", marts: ["zyg_layer", "zyg_analytics"] },
+  families: { raw: "^brand_[0-9a-f]{32}_[a-z0-9_]+$", rawFor: "brand_{compact}_shopify", marts: ["zyg_layer", "zyg_analytics"] },
   cadence: { raw: 6, marts: 6 },
   pipeline: {
     dagId: "shopify_brand_pipeline",
@@ -130,14 +111,19 @@ export function watchConfig(given: Record<string, any> | undefined): WatchConfig
     datasets: list(g.datasets, base.datasets, "datasets"),
     families: {
       raw: typeof families.raw === "string" ? families.raw : base.families.raw,
+      rawFor: typeof families.rawFor === "string" ? families.rawFor : base.families.rawFor,
       marts: list(families.marts, base.families.marts, "families.marts"),
     },
     cadence: { raw: hours(cadence.raw, base.cadence.raw, "cadence.raw"), marts: hours(cadence.marts, base.cadence.marts, "cadence.marts") },
     pipeline: Object.fromEntries(Object.entries(base.pipeline).map(([key, value]) => [key, text(pipeline[key], value, `pipeline.${key}`)])) as unknown as PipelineNames,
   };
-  new RegExp(merged.families.raw as string);
+  new RegExp(merged.families.raw);
+  if (!merged.families.rawFor.includes("{compact}") || !isRawDataset(merged, rawDatasetFor(merged, "0".repeat(32)))) throw new Error("databot configuration: families.rawFor must contain {compact} and name a dataset of the raw family.");
   return merged;
 }
 
-/** A dataset name the reads put in SQL: a name from outside (an Airflow result) is checked against the raw family before it is used. */
-export const isRawDataset = (config: WatchConfig, name: unknown): name is string => typeof name === "string" && new RegExp(config.families.raw as string).test(name);
+/** A dataset name from outside (an Airflow result) is a plain name of the raw family before it is read. */
+export const isRawDataset = (config: WatchConfig, name: unknown): name is string => typeof name === "string" && NAME.test(name) && new RegExp(config.families.raw).test(name);
+
+/** A brand's live raw dataset by its name: the dashed UUID of Airflow's `brand_ids` without dashes, in the family's template. */
+export const rawDatasetFor = (config: WatchConfig, brandId: string): string => config.families.rawFor.replace("{compact}", brandId.replaceAll("-", "").toLowerCase());

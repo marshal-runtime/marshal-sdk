@@ -38,7 +38,7 @@ import {
   type StatePort,
   type StateStore,
 } from "./lib.js";
-import { buildTested, builtBrands, liveDatasets, mappedInstances, readPipelineRun, type AirflowGet, type PipelineRun } from "./pipeline.js";
+import { brandOutcomes, buildTested, mappedInstances, readPipelineRun, watchedBrands, xcomQuery, type AirflowGet, type PipelineRun } from "./pipeline.js";
 import { isRawDataset, watchConfig, type WatchConfig } from "./watch.js";
 
 type Row = Record<string, any>;
@@ -91,12 +91,28 @@ export interface Deps {
  * databot opens no socket, runs no `gcloud`, holds no token and writes no file: every outside read and every write goes
  * through them, and the engine's own guards (read-only BigQuery, GET-only Airflow) apply on its side.
  */
+/** One table of a dataset, from BigQuery's table metadata (`tables.list` / `tables.get`: no query, no billed bytes, covered by `metadataViewer`). */
+export interface TableMeta {
+  tableId: string;
+  /** When the table's data or schema last changed: an ISO 8601 time, or BigQuery's epoch milliseconds (a number or a numeric string). */
+  lastModifiedTime: string | number;
+  numRows?: string | number;
+  /** `TABLE`, `VIEW`, `MATERIALIZED_VIEW`, `EXTERNAL`, `SNAPSHOT`: views carry no data of their own and are not counted for freshness. */
+  type?: string;
+}
+
 export interface EngineDeps {
   /**
    * One guarded BigQuery read: rows are column-keyed objects. `dryRun: true` answers what the dry run found (`bytes`,
    * `referencedTables`, `statementType`) and no rows; the engine must return `statementType`, or databot refuses the query.
    */
   bigquery(sql: string, options: { dryRun: boolean }): Promise<{ rows: Row[]; bytes: number; referencedTables?: { projectId?: string; datasetId?: string; tableId?: string }[]; statementType?: string }>;
+  /**
+   * The tables of one dataset of the watched project with their last-modified times: BigQuery's table metadata, not a query.
+   * Freshness is read from it. A dataset that does not exist answers `[]` or throws; databot reads names from its own
+   * configuration and from Airflow's checks only (a raw-family name, a mart, or a configured dataset).
+   */
+  tableMetadata(dataset: string): Promise<TableMeta[]>;
   /** One read of Composer's Airflow REST API (GET only; databot sends nothing else). A 403, or a thrown `NotGrantedError`, means the engine's login has no Airflow grant. */
   airflow(method: "GET", path: string, body?: unknown, options?: { accept?: string }): Promise<HttpResponse>;
   /** The bot's state (the incident book and the watcher's marks), write-through, generation-conditional. */
@@ -316,16 +332,48 @@ export function createDatabot(context: Context, deps: Deps, engine?: EngineDeps)
     for (const run of (page.dag_runs ?? []) as Row[]) runs.push(await readPipelineRun(get, watch.pipeline, run));
     return runs;
   };
-  /** Each dataset's last storage change, from the region's TABLE_STORAGE view, through the gate. Names are checked by the caller. */
-  const storageTimes = async (datasets: string[]): Promise<{ ok: true; times: Map<string, string> } | { ok: false; refused: string }> => {
-    if (!datasets.length) return { ok: true, times: new Map() };
-    const result = await bqQuery(
-      `SELECT table_schema, UNIX_SECONDS(MAX(storage_last_modified_time)) AS last_modified_epoch FROM \`${watch.project}\`.\`region-${watch.region}\`.INFORMATION_SCHEMA.TABLE_STORAGE WHERE table_schema IN (${datasets.map((name) => `'${name}'`).join(", ")}) GROUP BY table_schema`,
-    );
-    if (!result.ok) return result;
-    return { ok: true, times: new Map(result.rows.filter((row) => row.last_modified_epoch !== null && row.last_modified_epoch !== undefined).map((row) => [String(row.table_schema), new Date(Number(row.last_modified_epoch) * 1000).toISOString()])) };
+  /** A dataset databot may read metadata of: a raw-family name, a configured mart or a configured dataset. Anything else is never sent to BigQuery. */
+  const readableDataset = (name: unknown): boolean => typeof name === "string" && (isRawDataset(watch, name) || watch.families.marts.includes(name) || watch.datasets.includes(name));
+  const mapLimit = async <T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> => {
+    const results: R[] = new Array(items.length);
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (next < items.length) {
+        const at = next++;
+        results[at] = await fn(items[at]!);
+      }
+    }));
+    return results;
   };
-  const rawDatasetsOf = (live: Map<string, string>): string[] => [...new Set(live.values())].filter((name) => isRawDataset(watch, name));
+  /** The Coder host's table metadata: `tables.list`, then `tables.get` of each table (at most 200), over the login. */
+  const hostTableMetadata = async (dataset: string): Promise<TableMeta[]> => {
+    const base = `/bigquery/v2/projects/${enc(watch.project)}/datasets/${enc(dataset)}/tables`;
+    const listed = JSON.parse((await request("bigquery.googleapis.com", "GET", `${base}?maxResults=500`)).body) as Row;
+    const tables = ((listed.tables ?? []) as Row[]).filter((table) => table.type === "TABLE" || table.type === "EXTERNAL" || table.type === "MATERIALIZED_VIEW").slice(0, 200);
+    return mapLimit(tables, 8, async (table) => {
+      const id = String(table.tableReference?.tableId ?? table.id);
+      const one = JSON.parse((await request("bigquery.googleapis.com", "GET", `${base}/${enc(id)}?selectedFields=lastModifiedTime,numRows,type`)).body) as Row;
+      return { tableId: id, lastModifiedTime: one.lastModifiedTime, numRows: one.numRows, type: String(one.type ?? table.type) };
+    });
+  };
+  const tableMetadata = (dataset: string): Promise<TableMeta[]> => (engine ? engine.tableMetadata(dataset) : hostTableMetadata(dataset));
+  const timeOf = (value: unknown): number => (typeof value === "number" || (typeof value === "string" && /^\d+$/.test(value)) ? Number(value) : Date.parse(String(value)));
+  /** Each dataset's newest table change, from the tables' metadata, with the datasets whose metadata could not be read and why. A not-granted answer is thrown. */
+  const datasetTimes = async (datasets: string[]): Promise<{ times: Map<string, string>; problems: Map<string, string> }> => {
+    const times = new Map<string, string>();
+    const problems = new Map<string, string>();
+    await mapLimit([...new Set(datasets)], 8, async (dataset) => {
+      if (!readableDataset(dataset)) return void problems.set(dataset, "not a dataset databot reads");
+      try {
+        const newest = Math.max(...(await tableMetadata(dataset)).filter((table) => table.type !== "VIEW").map((table) => timeOf(table.lastModifiedTime)).filter(Number.isFinite), -Infinity);
+        if (Number.isFinite(newest)) times.set(dataset, new Date(newest).toISOString());
+      } catch (error) {
+        if (isNotGranted(error)) throw error;
+        problems.set(dataset, describeFailure(error, secrets));
+      }
+    });
+    return { times, problems };
+  };
   const summaryOf = (run: PipelineRun) => ({
     runId: run.runId,
     state: run.state,
@@ -354,7 +402,7 @@ export function createDatabot(context: Context, deps: Deps, engine?: EngineDeps)
       const sinceDate = new Date(now().getTime() - hours * 3_600_000);
       const since = sinceDate.toISOString();
       signals = [];
-      let live = new Map<string, string>();
+      let watched = new Map<string, string>();
       try {
         const dags = await listDags();
         const active = watch.dags.filter((id) => dags.get(id) === false);
@@ -367,6 +415,7 @@ export function createDatabot(context: Context, deps: Deps, engine?: EngineDeps)
         // Failed tasks and retries of every watched DAG at once; a mapped task carries its map_index.
         const tasks = await pageGet(`/api/v1/dags/~/dagRuns/~/taskInstances?state=failed&state=up_for_retry&end_date_gte=${enc(since)}`, "task_instances").catch((error) => {
           if (isNotGranted(error)) throw error;
+          signals.push({ id: "snapshot_note/tasks_unavailable", kind: "note", note: `failed tasks were not read: ${describeFailure(error, secrets)}` });
           return [] as Row[];
         });
         const runInfo = new Map<string, PipelineRun | undefined>();
@@ -417,7 +466,7 @@ export function createDatabot(context: Context, deps: Deps, engine?: EngineDeps)
         for (const error of importErrors) signals.push({ id: `import_error/${error.import_error_id}`, kind: "import_error", file: error.filename, stackTrace: String(error.stack_trace ?? "").slice(0, 600) });
         // The latest brand pipeline runs: a build that passed but whose receipt says untested is red too; the live dataset of each brand is the newest check's.
         const recent = active.includes(watch.pipeline.dagId) ? await pipelineRuns("", SNAPSHOT_RUNS) : [];
-        live = liveDatasets(recent);
+        watched = watchedBrands(watch, recent);
         if (recent[0]) {
           for (const build of recent[0].builds) {
             if (build.state === "success" && build.receipt && !build.receipt.tested) {
@@ -435,22 +484,23 @@ export function createDatabot(context: Context, deps: Deps, engine?: EngineDeps)
         if (!isNotGranted(error)) throw error;
         airflowRefused = "not-granted";
       }
-      // Freshness: each brand's live raw dataset (the one its newest check used, not every versioned copy) and the shared marts.
-      const raw = rawDatasetsOf(live);
-      const storage = await storageTimes([...raw, ...watch.families.marts]);
-      if (storage.ok) {
+      // Freshness: every brand the newest dispatch asked for (its live raw dataset, a versioned copy when a check chose one) and the shared marts.
+      try {
+        const { times, problems } = await datasetTimes([...watched.values(), ...watch.families.marts]);
         const limit = now().getTime() - watch.cadence.raw * 3_600_000;
-        for (const [brandId, dataset] of live) {
-          if (!isRawDataset(watch, dataset)) continue;
-          const lastModified = storage.times.get(dataset);
-          if (!lastModified || Date.parse(lastModified) < limit) signals.push({ id: `brand_stale/${brandId}`, kind: "brand_stale", brandId, dataset, ...(lastModified ? { lastModified } : { note: "no storage row" }), maxAgeHours: watch.cadence.raw });
+        for (const [brandId, dataset] of watched) {
+          const lastModified = times.get(dataset);
+          if (!lastModified || Date.parse(lastModified) < limit) signals.push({ id: `brand_stale/${brandId}`, kind: "brand_stale", brandId, dataset, ...(lastModified ? { lastModified } : { note: problems.get(dataset) ?? "the dataset has no tables" }), maxAgeHours: watch.cadence.raw });
         }
         const martLimit = now().getTime() - watch.cadence.marts * 3_600_000;
         for (const dataset of watch.families.marts) {
-          const lastModified = storage.times.get(dataset);
-          if (!lastModified || Date.parse(lastModified) < martLimit) signals.push({ id: `mart_stale/${dataset}`, kind: "mart_stale", dataset, ...(lastModified ? { lastModified } : { note: "no storage row" }), maxAgeHours: watch.cadence.marts });
+          const lastModified = times.get(dataset);
+          if (!lastModified || Date.parse(lastModified) < martLimit) signals.push({ id: `mart_stale/${dataset}`, kind: "mart_stale", dataset, ...(lastModified ? { lastModified } : { note: problems.get(dataset) ?? "the dataset has no tables" }), maxAgeHours: watch.cadence.marts });
         }
-      } else signals.push({ id: "snapshot_note/freshness_unavailable", kind: "note", note: `freshness was not read: ${storage.refused}` });
+      } catch (error) {
+        if (!isNotGranted(error)) throw error;
+        signals.push({ id: "snapshot_note/freshness_unavailable", kind: "note", note: "freshness was not read: the engine's login has no BigQuery metadata grant" });
+      }
     }
     const ids = signals.map((signal) => signal.id);
     const counts: Record<string, number> = {};
@@ -537,7 +587,7 @@ export function createDatabot(context: Context, deps: Deps, engine?: EngineDeps)
     {
       name: "databot.airflow.xcom",
       title: "One XCom value of a task",
-      description: "The return value of one task instance (a dbt build's receipt: tested, tested_models, informational, skipped; the check's brands and datasets). Wrapped as untrusted.",
+      description: "The value of one task instance's XCom, as the native JSON the task returned (a dbt build's receipt: tested, tested_models, informational, skipped; the check's brands and datasets). Wrapped as untrusted.",
       input: obj({ dagId: str(250), runId: str(250), taskId: str(250), mapIndex: { type: "number", minimum: 0, maximum: 100000 }, key: str(250) }, ["dagId", "runId", "taskId"]),
       output: out({ untrusted: UNTRUSTED }),
       handler: async (input) => {
@@ -548,20 +598,34 @@ export function createDatabot(context: Context, deps: Deps, engine?: EngineDeps)
         if (!DAG_ID.test(dagId) || !DAG_ID.test(taskId) || !DAG_ID.test(key) || !runId || runId.length > 250) return { ok: false, error: "dagId, runId, taskId or key is not valid" };
         const mapIndex = input.mapIndex === undefined ? undefined : Math.trunc(Number(input.mapIndex));
         if (mapIndex !== undefined && !(mapIndex >= 0)) return { ok: false, error: "mapIndex is not valid" };
-        const response = await airflowResponse(`/api/v1/dags/${enc(dagId)}/dagRuns/${enc(runId)}/taskInstances/${enc(taskId)}/xcomEntries/${enc(key)}${mapIndex === undefined ? "" : `?map_index=${mapIndex}`}`);
+        const response = await airflowResponse(`/api/v1/dags/${enc(dagId)}/dagRuns/${enc(runId)}/taskInstances/${enc(taskId)}/xcomEntries/${enc(key)}${xcomQuery(mapIndex)}`);
         return { ok: true, untrusted: wrapUntrusted(`airflow-xcom:${dagId}/${taskId}`, response.body.slice(0, 20_000)) };
       },
     },
     {
       name: "databot.bq.query",
       title: "Read pipeline metadata in BigQuery",
-      description: `A SELECT over the prod datasets of ${watch.project} (${watch.datasets.length} named datasets), or region-${watch.region}.INFORMATION_SCHEMA.TABLE_STORAGE (sizes and last-modified times). A dry run gates it first: SELECT only, allow-listed tables only, at most 2 GB. At most 200 rows, wrapped as untrusted.`,
+      description: `Metadata only, no rows: a SELECT over region-${watch.region}.INFORMATION_SCHEMA.TABLE_STORAGE of ${watch.project} (sizes and last-modified times)${watch.datasets.length ? `, or the ${watch.datasets.length} datasets this deployment names` : ""}. A dry run gates it first: SELECT only, allow-listed tables only, at most 2 GB. At most 200 rows, wrapped as untrusted. For one dataset's tables use databot.bq.tables.`,
       input: obj({ sql: str(20_000) }, ["sql"]),
       output: out({ bytesProcessed: { type: "number" }, rowCount: { type: "number" }, untrusted: UNTRUSTED }),
       handler: async (input) => {
         const result = await bqQuery(String(input.sql ?? ""));
         if (!result.ok) return { ok: false, refused: result.refused };
         return { ok: true, bytesProcessed: result.bytes, rowCount: result.rows.length, untrusted: wrapUntrusted("bigquery", JSON.stringify(result.rows)) };
+      },
+    },
+    {
+      name: "databot.bq.tables",
+      title: "Tables of one dataset and when they changed",
+      description: `The tables of one dataset of ${watch.project} (a brand's raw dataset, a shared mart) with type, last-modified time and row count, from BigQuery's table metadata: no rows, no query. Wrapped as untrusted.`,
+      input: obj({ dataset: str(250) }, ["dataset"]),
+      output: out({ tables: { type: "number" }, newest: { type: "string" }, untrusted: UNTRUSTED }),
+      handler: async (input) => {
+        const dataset = String(input.dataset ?? "");
+        if (!readableDataset(dataset)) return { ok: false, refused: `${dataset.slice(0, 80)} is not a dataset databot reads: a brand's raw dataset, a shared mart or a configured dataset.` };
+        const tables = (await tableMetadata(dataset)).slice(0, 200).map((table) => ({ tableId: table.tableId, type: table.type, lastModifiedTime: Number.isFinite(timeOf(table.lastModifiedTime)) ? new Date(timeOf(table.lastModifiedTime)).toISOString() : undefined, numRows: table.numRows }));
+        const newest = tables.map((table) => table.lastModifiedTime).filter((time): time is string => !!time).sort().at(-1);
+        return { ok: true, tables: tables.length, ...(newest ? { newest } : {}), untrusted: wrapUntrusted("bigquery-metadata", JSON.stringify(tables)) };
       },
     },
     {
@@ -645,7 +709,12 @@ export function createDatabot(context: Context, deps: Deps, engine?: EngineDeps)
     },
   });
 
-  /** The ended runs of the watched DAGs since `sinceMs` (one GET list per DAG, filtered to ended states). */
+  /** The watched DAGs Airflow has and that are not paused (a configured id Airflow lacks is reported missing, a paused one is skipped). */
+  const activeWatched = async (): Promise<{ dags: { dagId: string; paused: boolean }[]; active: string[] }> => {
+    const listed = await listDags();
+    return { dags: [...listed].map(([dagId, paused]) => ({ dagId, paused })), active: watch.dags.filter((id) => listed.get(id) === false) };
+  };
+  /** The ended runs of the given DAGs since `sinceMs` (one GET list per DAG, filtered to ended states). */
   const endedRuns = async (dagIds: readonly string[], sinceMs: number): Promise<RunLite[]> => {
     const runs: RunLite[] = [];
     for (const dagId of dagIds) for (const run of await dagRuns(dagId, `end_date_gte=${enc(new Date(sinceMs).toISOString())}&order_by=-end_date`)) runs.push(toRun(run));
@@ -653,21 +722,38 @@ export function createDatabot(context: Context, deps: Deps, engine?: EngineDeps)
   };
   const failedWatched = async (sinceMs: number): Promise<RunLite[]> => {
     const runs: RunLite[] = [];
-    for (const dagId of watch.dags) for (const run of await dagRuns(dagId, `state=failed&end_date_gte=${enc(new Date(sinceMs).toISOString())}&order_by=-end_date`)) runs.push(toRun(run));
+    for (const dagId of (await activeWatched()).active) for (const run of await dagRuns(dagId, `state=failed&end_date_gte=${enc(new Date(sinceMs).toISOString())}&order_by=-end_date`)) runs.push(toRun(run));
     return runs;
   };
-  const pipelineRunsSince = (sinceMs: number) => pipelineRuns(`start_date_gte=${enc(new Date(sinceMs).toISOString())}`, KPI_RUNS);
+  /**
+   * The pipeline runs since `sinceMs`, read through to their builds and receipts. The KPI units of one tick ask for the same
+   * window, so a read is kept for two minutes (the window's start rounded to the minute) and shared: one set of Airflow calls per tick, not one per KPI.
+   */
+  const runCache = new Map<string, { at: number; runs: Promise<PipelineRun[]> }>();
+  const pipelineRunsSince = (sinceMs: number): Promise<PipelineRun[]> => {
+    const minute = Math.floor(sinceMs / 60_000) * 60_000;
+    const key = String(minute);
+    const hit = runCache.get(key);
+    if (hit && now().getTime() - hit.at < 120_000) return hit.runs;
+    const runs = pipelineRuns(`start_date_gte=${enc(new Date(minute).toISOString())}`, KPI_RUNS);
+    runs.catch(() => runCache.delete(key));
+    runCache.set(key, { at: now().getTime(), runs });
+    return runs;
+  };
 
   capabilities.push(
-    kpi("databot.kpi.dagSuccessRate", "Watched DAGs green", "Share of unpaused watched DAGs whose latest ended run in the window is a success.", async (input, asOf) => {
+    kpi("databot.kpi.dagSuccessRate", "Watched DAGs green", "Share of unpaused watched DAGs whose latest ended run in the window is a success; a configured DAG Airflow does not have is listed as missing.", async (input, asOf) => {
       const since = Date.parse(asOf) - parseWindow(input.window, 24);
-      const dags = [...(await listDags())].map(([dagId, paused]) => ({ dagId, paused }));
-      return dagSuccessRate({ dags, watched: watch.dags, runs: await endedRuns(watch.dags, since), asOf });
+      const { dags, active } = await activeWatched();
+      return dagSuccessRate({ dags, watched: watch.dags, runs: await endedRuns(active, since), asOf });
     }),
     kpi("databot.kpi.dbtTestedShare", "dbt builds that tested", "Share of dbt builds in the window (the shared build and each brand's own) whose receipt says tested, with the last daily test run as one more.", async (input, asOf) => {
       const since = Date.parse(asOf) - parseWindow(input.window, 24);
       const builds = (await pipelineRunsSince(since)).flatMap((run) => run.builds).filter((build) => build.state === "success" || build.state === "failed");
-      const daily = (await dagRuns(watch.pipeline.testsDagId, "order_by=-start_date&limit=1"))[0];
+      const daily = (await dagRuns(watch.pipeline.testsDagId, "order_by=-start_date&limit=1").catch((error) => {
+        if (isNotGranted(error)) throw error;
+        return [] as Row[];
+      }))[0];
       let dailyState: string | undefined;
       if (daily) {
         const task = await airflow(`/api/v1/dags/${enc(watch.pipeline.testsDagId)}/dagRuns/${enc(String(daily.dag_run_id))}/taskInstances/${enc(watch.pipeline.testsTask)}`).catch((error) => {
@@ -678,19 +764,17 @@ export function createDatabot(context: Context, deps: Deps, engine?: EngineDeps)
       }
       return dbtTestedShare({ builds: builds.map((build) => ({ tested: buildTested(build) })), ...(dailyState ? { dailyTests: dailyState } : {}), asOf });
     }),
-    kpi("databot.kpi.brandFreshnessOkShare", "Brands with fresh raw data", "Share of brands whose live raw dataset (the one the newest pipeline check used) changed within the raw cadence.", async (input, asOf) => {
-      const live = liveDatasets(await pipelineRuns("", KPI_RUNS / 2));
-      const brands = [...live].filter(([, dataset]) => isRawDataset(watch, dataset));
-      const storage = await storageTimes([...new Set(brands.map(([, dataset]) => dataset))]);
-      if (!storage.ok) return { value: null, sampleSize: 0, asOf, error: storage.refused };
-      return brandFreshnessOkShare({ brands: brands.map(([brandId, dataset]) => ({ brandId, dataset, ...(storage.times.get(dataset) ? { lastModified: storage.times.get(dataset)! } : {}) })), now: asOf, maxAgeHours: watch.cadence.raw, asOf });
+    kpi("databot.kpi.brandFreshnessOkShare", "Brands with fresh raw data", "Share of the brands the newest hourly dispatch asked for (all of them, with or without new data) whose live raw dataset changed within the raw cadence, from the tables' metadata.", async (input, asOf) => {
+      const watched = watchedBrands(watch, await pipelineRunsSince(Date.parse(asOf) - parseWindow(input.window, 24)));
+      const { times, problems } = await datasetTimes([...watched.values()]);
+      if (watched.size && problems.size === new Set(watched.values()).size) return { value: null, sampleSize: 0, asOf, error: `table metadata was not read: ${[...problems.values()][0]}` };
+      return brandFreshnessOkShare({ brands: [...watched].map(([brandId, dataset]) => ({ brandId, dataset, ...(times.get(dataset) ? { lastModified: times.get(dataset)! } : {}) })), now: asOf, maxAgeHours: watch.cadence.raw, asOf });
     }),
-    kpi("databot.kpi.brandPipelineCoverage", "Dispatched brands that built", "Share of the brands the pipeline was dispatched for in the window that had a successful build.", async (input, asOf) => {
+    kpi("databot.kpi.brandPipelineCoverage", "Brands taken up that built", "Share of the brands the pipeline took up in the window (its check chose them to build, or its check of them failed, one-brand runs included) whose latest build succeeded. A brand with no new data is not taken up.", async (input, asOf) => {
       const since = Date.parse(asOf) - parseWindow(input.window, 24);
-      const runs = await pipelineRunsSince(since);
-      return brandPipelineCoverage({ dispatched: runs.flatMap((run) => run.dispatched), built: runs.flatMap(builtBrands), asOf });
+      return brandPipelineCoverage({ outcomes: brandOutcomes(await pipelineRunsSince(since)), asOf });
     }),
-    kpi("databot.kpi.diagnosisCoverage", "Failed runs with a diagnosis", "Share of failed runs of the watched DAGs, per DAG and UTC day, that a finding cites within 2 hours of the run's end. The window starts at the later of its length ago and the watcher's first sweep.", async (input, asOf) => {
+        kpi("databot.kpi.diagnosisCoverage", "Failed runs with a diagnosis", "Share of failed runs of the watched DAGs, per DAG and UTC day, that a finding cites within 2 hours of the run's end. The window starts at the later of its length ago and the watcher's first sweep.", async (input, asOf) => {
       const windowMs = parseWindow(input.window, 168);
       return diagnosisCoverage({
         failedRuns: await failedWatched(Date.parse(asOf) - windowMs),
@@ -751,6 +835,7 @@ export const CAPABILITY_NAMES = [
   "databot.airflow.taskInstances",
   "databot.airflow.xcom",
   "databot.bq.query",
+  "databot.bq.tables",
   "databot.incidents.open",
   "databot.incidents.close",
   "databot.incidents.sweep",

@@ -10,14 +10,14 @@ interface EngineAssets {
   manifest: { bots: unknown[]; agents: unknown[]; routines: Record<string, string> };
   prompts: Record<string, string>;
   tasks: Record<string, string>;
-  names: { bridge: string[]; brainTools: string[] };
+  names: { sessions: string[]; engineDeps: string[]; brainTools: string[] };
   consolidator: { prompt: string; task: string };
 }
 declare const __ENGINE_ASSETS__: EngineAssets;
 
 export { CAPABILITY_NAMES, STATE_WRITERS, HOST_SURFACE, ZYGSTINCT, watchConfig };
 export { createCore as createDatabot };
-export type { Config, Context, Deps, EngineDeps } from "./core.js";
+export type { Config, Context, Deps, EngineDeps, TableMeta } from "./core.js";
 export type { HostDescriptor } from "./host-surface.js";
 export type { WatchConfig };
 export * as lib from "./lib.js";
@@ -34,6 +34,7 @@ export function createEngineDatabot(engine: EngineDeps, options: { bot?: string;
 
 const unused: EngineDeps = {
   bigquery: never("BigQuery"),
+  tableMetadata: never("BigQuery table metadata"),
   airflow: never("Airflow"),
   state: { get: never("state"), put: never("state"), list: never("state") },
   findings: { append: never("findings"), read: never("findings") },
@@ -57,7 +58,11 @@ export const BOT_MANIFEST = __ENGINE_ASSETS__.manifest;
 export const PROMPTS = __ENGINE_ASSETS__.prompts;
 /** The agents' task files by path (`tasks/watcher.md`). */
 export const TASKS = __ENGINE_ASSETS__.tasks;
-/** The names the prompts call besides `databot.*`: bridge capabilities the workflow must serve, and the Brain's typed tools. */
+/**
+ * `sessions`: the `marshal.bots.*` names the prompts call, which the workflow serves to a session (each has a `HOST_SURFACE` descriptor).
+ * `engineDeps`: the engine's own readers behind `EngineDeps` (BigQuery and Airflow): the workflow wires databot's `EngineDeps` to them and never serves them to a session.
+ * `brainTools`: the Brain's typed tools a session calls directly.
+ */
 export const ENGINE_NAMES = __ENGINE_ASSETS__.names;
 /** The bot kit's consolidator prompt and task, as strings: `bot-consolidator` runs them over `marshal.bots.memory.list/apply`. */
 export const CONSOLIDATOR = __ENGINE_ASSETS__.consolidator;

@@ -606,7 +606,12 @@ export function dagSuccessRate(input: { dags: readonly { dagId: string; paused: 
     value: live.length ? ok / live.length : null,
     sampleSize: live.length,
     asOf: input.asOf,
-    detail: { dagsPassing: ok, dagsWithEndedRun: live.length, ...(live.length ? {} : { reason: "no unpaused watched DAG ended a run in the window" }) },
+    detail: {
+      dagsPassing: ok,
+      dagsWithEndedRun: live.length,
+      ...(input.dags.length ? { missing: input.watched.filter((dagId) => !input.dags.some((dag) => dag.dagId === dagId)) } : {}),
+      ...(live.length ? {} : { reason: "no unpaused watched DAG ended a run in the window" }),
+    },
   };
 }
 
@@ -630,19 +635,22 @@ export function brandFreshnessOkShare(input: { brands: readonly { brandId: strin
     value: input.brands.length ? (input.brands.length - stale.length) / input.brands.length : null,
     sampleSize: input.brands.length,
     asOf: input.asOf,
-    detail: { stale: stale.map((brand) => brand.brandId).slice(0, 20), maxAgeHours: input.maxAgeHours, ...(input.brands.length ? {} : { reason: "no brand has a live raw dataset in the pipeline's recent runs" }) },
+    detail: { stale: stale.map((brand) => brand.brandId).slice(0, 20), maxAgeHours: input.maxAgeHours, ...(input.brands.length ? {} : { reason: "the pipeline's recent runs name no dispatched brand" }) },
   };
 }
 
-/** Brands with a successful build / brands the pipeline was dispatched for, in the window. */
-export function brandPipelineCoverage(input: { dispatched: readonly string[]; built: readonly string[]; asOf: string }): KpiMeasurement {
-  const dispatched = new Set(input.dispatched);
-  const built = [...dispatched].filter((brand) => input.built.includes(brand));
+/**
+ * Brands whose latest build in the window succeeded / brands the pipeline took up in the window (the check chose them or its
+ * check of them failed). A brand with no new data is not taken up, so it is neither built nor missed.
+ */
+export function brandPipelineCoverage(input: { outcomes: ReadonlyMap<string, boolean> | readonly { brandId: string; built: boolean }[]; asOf: string }): KpiMeasurement {
+  const entries = input.outcomes instanceof Map ? [...input.outcomes].map(([brandId, built]) => ({ brandId, built })) : [...(input.outcomes as readonly { brandId: string; built: boolean }[])];
+  const built = entries.filter((entry) => entry.built).length;
   return {
-    value: dispatched.size ? built.length / dispatched.size : null,
-    sampleSize: dispatched.size,
+    value: entries.length ? built / entries.length : null,
+    sampleSize: entries.length,
     asOf: input.asOf,
-    detail: { built: built.length, notBuilt: [...dispatched].filter((brand) => !built.includes(brand)).slice(0, 20), ...(dispatched.size ? {} : { reason: "the pipeline was dispatched for no brand in the window" }) },
+    detail: { built, notBuilt: entries.filter((entry) => !entry.built).map((entry) => entry.brandId).slice(0, 20), ...(entries.length ? {} : { reason: "the pipeline took up no brand in the window" }) },
   };
 }
 

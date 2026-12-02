@@ -3,8 +3,8 @@
 // is reached through its typed tools, and the bot's memory is written with `marshal.bots.memory.write`. Each entry must match its source
 // exactly once, so a prompt edit that drifts from the table fails the build instead of shipping a name nothing serves.
 
-/** The bridge names the engine's `bot` workflow serves besides databot's own (`databot.*`). */
-export const SERVED_BRIDGE_NAMES = [
+/** The `marshal.bots.*` names a session calls (the prompts and the consolidator's task): the workflow serves exactly these to sessions. */
+export const SESSION_NAMES = [
   "marshal.bots.state.get",
   "marshal.bots.state.put",
   "marshal.bots.channel.post",
@@ -12,10 +12,10 @@ export const SERVED_BRIDGE_NAMES = [
   "marshal.bots.memory.list",
   "marshal.bots.memory.write",
   "marshal.bots.memory.apply",
-  "marshal.bots.playbook.get",
-  "agents.airflow.read",
-  "agents.bigquery.query",
 ];
+
+/** The engine's own readers behind databot's `EngineDeps`. A session never gets them: `agents.bigquery.query` reads any SELECT in the project outside databot's gate, and Airflow stays behind databot's capabilities. */
+export const ENGINE_DEPS = ["agents.bigquery.query", "agents.airflow.read"];
 
 /** The Brain's typed tools a session calls directly (not through runtime_exec). */
 export const BRAIN_TOOLS = ["schema", "search", "refine", "feedback", "traverse", "impact", "path"];
