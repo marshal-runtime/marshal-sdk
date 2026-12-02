@@ -173,6 +173,7 @@ test("autonomy sections: ids parse, every boundary appears, and only their own w
   for (const section of built) for (const word of ["Marley", "Shopify", "brand", "storefront"]) assert.ok(!section.text.includes(word), `${section.id} has ${word}`);
   assert.ok(built[0]!.text.includes("Plain assistant text is never delivered"));
   assert.ok(built[1]!.text.includes("never speak"));
+  assert.ok(built[1]!.text.includes("<result>") && built[0]!.text.includes("`<result>` block"));
   assert.ok(built[2]!.text.includes("Silence is success"));
   assert.ok(workerAutonomySection({ ...params, blockerTool: "recordDecision" }).text.includes("`recordDecision`"));
 });
@@ -211,4 +212,13 @@ test("botPromptOverride: lean roles drop the core, full roles keep it, both take
   assert.ok(worker.content.includes("Operating contract") && worker.content.includes(full.sections[0]!.text));
   const composer = assembleHostPrompt({ ...layer, override: botPromptOverride("composer", { omit: ["extra.soul"] }) });
   assert.ok(!composer.content.includes("Soul overlay.") && composer.content.includes("## You are a bot"));
+});
+
+test("without a soul, autonomy goes after the role section; an extra\'s text is trimmed like the assembler\'s", () => {
+  const assembled = assembleHostPrompt({ role: "worker", sections: [{ id: "bot", text: "Charter." }] });
+  const out = composePromptSections(assembled, { extra: [{ id: "autonomy.x", text: "\nA\n\n" }] });
+  const ids = out.sections.map((section) => section.id);
+  assert.equal(ids[ids.indexOf("autonomy.x") - 1], "role.worker");
+  assert.equal(out.sections.find((section) => section.id === "autonomy.x")?.text, "A");
+  assert.ok(!out.content.includes("\n\n\n"));
 });

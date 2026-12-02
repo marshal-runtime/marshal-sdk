@@ -102,10 +102,10 @@ export function composePromptSections(
   for (const extra of extras) {
     const at = sections.findIndex((section) => section.id === extra.id);
     if (at >= 0) {
-      sections[at] = { id: extra.id, text: extra.text };
+      sections[at] = { id: extra.id, text: extra.text.trim() };
       continue;
     }
-    const entry = { id: extra.id, text: extra.text };
+    const entry = { id: extra.id, text: extra.text.trim() };
     const anchor = extra.after ?? extra.before;
     let index: number;
     if (anchor !== undefined) {
