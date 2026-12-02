@@ -1410,6 +1410,7 @@ test("a bot session waits for a slow Brain's playbook page instead of running wi
       await new Promise((resolve) => setImmediate(resolve));
       t.mock.timers.tick(100);
     }
+    assert.ok(done, "warm finished within 120 simulated seconds");
     await warming;
     return { facts: (memory.promptContext(SESSION)?.entries ?? []).map((entry) => entry.fact), lines };
   };
@@ -1417,6 +1418,8 @@ test("a bot session waits for a slow Brain's playbook page instead of running wi
 
   const store = botMemoryStore(slow, { workspace: "zyg", bot: "databot", owner: OWNER, role: "work" });
   assert.equal(store.openingTimeoutMs, BOT_OPENING_TIMEOUT_MS);
+  assert.equal(botMemoryStore(slow, { workspace: "zyg", bot: "databot", owner: OWNER, role: "chat" }).openingTimeoutMs, undefined, "a chat session keeps the 6 s default: a person waits");
+  assert.equal(botMemoryStore(slow, { workspace: "zyg", bot: "databot", owner: OWNER, role: "consolidator" }).openingTimeoutMs, undefined);
   const waited = await warmWith(store);
   assert.match(waited.facts[0] ?? "", /^Your playbook/);
   assert.equal(timedOut(waited.lines), false);
