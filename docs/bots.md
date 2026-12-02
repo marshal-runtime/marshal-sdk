@@ -90,6 +90,15 @@ On every start the host makes the runtime's automations match what the packages 
 
 Automations are matched by their labels (`bot`, `botSource`, `botTrigger`). An unchanged declaration keeps its automation. A changed one (a routine file's bytes, a KPI's schedule or the package version) is deleted and created again; history lives in the ledger, not on the automation. Duplicates and automations of bots no longer declared are deleted. Reconcile is idempotent: a restart with the same packages creates and deletes nothing.
 
+## Prompt composer (v4 V1, library only)
+
+`src/bots/core/prompt-compose.ts` and `autonomy-sections.ts` (exported from `@marshal/sdk/bots`) compose a bot's prompt **over the sections `assembleHostPrompt` already returns**; there is no second assembler. Nothing in the host or front calls them yet (v4 V3 wires them), and the desktop prompt (`packages/prompt`, `test/fixtures/desktop-v2-prompt.json`) is unchanged.
+
+- `composePromptSections(base, {order, replace, omit, extra})` returns the same `{content, sections}` shape. With no overrides it returns the input byte for byte. `order` is a flat list of ids moved to the front. An `extra` section sits next to its `after` / `before` id, or goes by its canonical slot (the first part of its id: identity, role, soul, preferences, autonomy, output_contract, capabilities, skills, context, memories, live_state): after the last assembled section whose slot is at or before its own. A missing anchor, a bad id or a duplicate id throws.
+- Autonomy sections: `autonomy.composer`, `autonomy.worker`, `autonomy.routine-unattended`, `autonomy.pipeline`, parameterized by principal, output and boundaries.
+- Lean base per role (`BOT_PROMPT_BASE`, `botPromptOverride(role, overrides)` as a `PromptLayer.override`): `worker` and `routine-tier1` keep the full Marshal v2 base; `composer`, `routine-tier2` and `routine-tier3` drop the `core.*` sections and keep the role text, soul, every `host.*` section (the bot's charter), the memory block and the surface text.
+- Cache tiers (`turn1_static`, `live_tail`) are not in V1: they wait for a named carrier in both hosts.
+
 ## What a bot session may do
 
 A bot session is any session labelled `bot`. The host enforces read-only behaviour; these are not prompt instructions.

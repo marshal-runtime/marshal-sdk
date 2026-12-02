@@ -55,3 +55,6 @@ export { checkPlan, consumption, MAX_FACT_CHARS, MAX_LINKS, MAX_OPS, pageOf, Pla
 export { classify, hashOfRows, skipReason, type SliceRow } from "../kit/compile.js";
 // Who may start a bot session in Slack: the verified-email allow-list.
 export { refusalText, SenderAccess, type AccessOptions, type SenderVerdict } from "../host/slack/access.js";
+// The prompt composer over assembleHostPrompt's sections, the autonomy sections and the lean base per role (v4 V1).
+export * from "./prompt-compose.js";
+export * from "./autonomy-sections.js";
