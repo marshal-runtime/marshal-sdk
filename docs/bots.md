@@ -186,6 +186,27 @@ The sender rule is v3's: the owner plus `senders`, matched by verified email.
 
 `slack.reply`'s length cap is 700 characters for a charter bot; only the owner raises it, with `slack.<bot>.replyMaxChars` in `bots.json` (at most 3000).
 
+## Charter bots: tools, clicks and the loop breaker (v4 V4)
+
+A charter bot's composer session holds the bot tools; every other role holds only what its table says (no session has a shell).
+
+| Tool | Who | What it does |
+| --- | --- | --- |
+| `marshal.bots.routines.propose` | composer | Validates a routine and runs one dry test fire (no delivery); stores nothing. |
+| `marshal.bots.routines.create` / `update` | composer | Live at once only in the owner's own live turn (the event record says owner and the conversation's sticky owner flag is still true, and the newest turn came from a Slack message). Otherwise it writes a V2 proposal and posts an Apply card. |
+| `marshal.bots.routines.pause` / `delete` / `list` | composer | Always allowed. |
+| `marshal.bots.workers.start` | composer | Starts a worker session with the worker table and a `<conversation>` excerpt. At most 3 at a time; `model` Opus needs a `why`. The result returns to the composer session that asked, as a non-live turn. |
+| `marshal.bots.kpis.propose` | composer | A KPI definition (or retire, or a target change) with one test value, as an Apply card. A measure is a `low`-risk capability, or routine-reported (`source: reported`, with `sampleSize` and evidence ids; a `primary` KPI keeps a capability measure where one exists). |
+| `marshal.bots.kpis.report` | tier1/tier2 routines | Writes a reported KPI row. |
+| `marshal.bots.soul.get` / `propose` / `revert` | get: every role; propose, revert: composer | The card shows the complete new text; 2,000 characters at most. |
+| `marshal.bots.replycap.propose` | composer | Raises the `slack.reply` cap (default 700, `replyMaxChars` in the charter) after the owner's click. |
+
+Routines live in `<stateRoot>/bots/<bot>/host/routines/<id>.json`, are reconciled into the scheduler with the bot's labels (never through `createAutomation`), and reach their session as the bot's note inside a `<routine_note>` data block. Limits, in the store and the host: 16 routines, 24 fires a day each, at least an hour between slots; an `event` is the bot's own (`bot.<id>.…`) or one its profile lists (`events`). A routine ends with `<result flagged="true|false">…</result>`: a quiet result is a ledger and notebook row only; a flagged one wakes the `channel` composer.
+
+**Clicks.** Apply / Not yet / Revert buttons carry `prop:<proposalId>:apply|decline:<digest16>`. The Slack front handles them, never a session: the clicker's verified email must be the owner's, the digest must match the stored proposal, then V2's `apply(proposalId, digest, clicker)` (or `decline`) runs. Each applied change posts one line, such as `Soul updated (v4 → v5): why`.
+
+**Loop breaker.** Per bot at most 200 session starts a day and 40 an hour, counted once per session id across all kinds. After a trip, non-owner Slack starts and `workers.start` are held and the owner is told once an hour; the owner's own turns still run. Routine fires are counted but not held (the scheduler cannot be gated at prompt time); the limits above bound them.
+
 ## What a bot session may do
 
 A bot session is any session labelled `bot`. The host enforces read-only behaviour; these are not prompt instructions.

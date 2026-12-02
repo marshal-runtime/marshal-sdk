@@ -15,6 +15,8 @@ export interface ConversationRow {
   owner: boolean;
   /** The Slack user of the latest sender (the DM's person for `dm:` keys). */
   user?: string;
+  /** True while the session's newest turn was started by a Slack message; false once a result (a worker's or a routine's) woke it (n5: a result-woken turn is never a live owner turn). */
+  live?: boolean;
 }
 
 const SAFE_FILE = "conversations.json";
@@ -28,7 +30,7 @@ export class ConversationSessions {
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         for (const [key, row] of Object.entries(parsed as Record<string, unknown>)) {
           const value = row as Partial<ConversationRow> | null;
-          if (value && typeof value.sessionId === "string" && typeof value.owner === "boolean") this.rows[key] = { sessionId: value.sessionId, owner: value.owner, ...(typeof value.user === "string" ? { user: value.user } : {}) };
+          if (value && typeof value.sessionId === "string" && typeof value.owner === "boolean") this.rows[key] = { sessionId: value.sessionId, owner: value.owner, ...(typeof value.user === "string" ? { user: value.user } : {}), live: value.live === true };
         }
       }
     } catch {

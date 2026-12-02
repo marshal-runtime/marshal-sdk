@@ -30,6 +30,8 @@ import { charterPromptLayer, preferencesVisible } from "../core/charter-prompt.j
 import { notebookViewFor, renderNotebook } from "../core/notebook.js";
 import { sdkBotRoot } from "../core/bot-store.js";
 import { resolveProfiles } from "./charter-host.js";
+import { botToolsPlugin } from "./bot-tools.js";
+import { breakerState, noteStart, type SessionStart } from "../core/loop-breaker.js";
 import { NotebookStore, readPerson } from "./notebook-store.js";
 import { configPathProblems, type BotsConfig } from "./config.js";
 import { importSeed, readCharterSeed } from "./charter-seed.js";
@@ -216,7 +218,9 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
   // N6: a bot session's native Read reaches the workspace and its own output folder; nothing the host keeps secret may sit there.
   const pathProblems = configPathProblems(config, [config.workspace.root, ...[...bots.values()].map((bot) => bot.outDir)]);
   if (pathProblems.length) throw new Error(`bots.json: ${pathProblems.join(" ")}`);
-  const plugins = options.plugins ?? DEFAULT_BOT_HOST_PLUGINS.map((make) => make(options)).filter((plugin): plugin is BotHostPlugin => plugin !== undefined);
+  const plugins: BotHostPlugin[] = [...(options.plugins ?? DEFAULT_BOT_HOST_PLUGINS.map((make) => make(options)).filter((plugin): plugin is BotHostPlugin => plugin !== undefined))];
+  // v4: the charter bots' own tools (routines, workers, KPIs, the soul) and the owner's clicks; they need the Slack front for cards.
+  if (!options.plugins && config.charters?.length) plugins.push(botToolsPlugin({ config, slack: () => plugins.find((plugin): plugin is SlackFrontPlugin => plugin.id === "slack-front") }));
   const toolRules = pluginToolRules(plugins, BASE_BOT_TOOLS, new Set([...bots.values()].flatMap((bot) => [...bot.capabilities])));
   const reserved = plugins.flatMap((plugin) => plugin.reservedStatePrefixes ?? []);
   /** Plugins whose start failed: their units are removed and their operations answer that they are off. */
@@ -298,6 +302,43 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       readRoots: role === "chat" ? [config.workspace.root] : [config.workspace.root, bot.outDir] };
   };
   const botOfSessionId = (id: string | undefined) => infoOf(sessionOf(id));
+
+  /** M5.1: the starts of the last day per bot, kept in `host/session-starts.json`; all kinds of session count together. */
+  const startsFile = (name: string) => path.join(sdkBotRoot(config.stateRoot, name), "host", "session-starts.json");
+  const readStarts = (name: string): SessionStart[] => {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(startsFile(name), "utf8")) as unknown; // SF-4: rows are checked below
+      return Array.isArray(parsed) ? parsed.filter((row): row is SessionStart => typeof row?.id === "string" && typeof row?.at === "string") : [];
+    } catch {
+      return [];
+    }
+  };
+  const lastTripNotice = new Map<string, number>();
+  const noteSessionStart = (name: string, id: string) => {
+    const starts = readStarts(name);
+    if (starts.some((start) => start.id === id)) return;
+    fs.mkdirSync(path.dirname(startsFile(name)), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(startsFile(name), JSON.stringify(noteStart(starts, id, now())), { mode: 0o600 });
+  };
+  const startsAllowed = (name: string, isOwner: boolean): { ok: true } | { ok: false; reason: string } => {
+    if (isOwner) return { ok: true };
+    const state = breakerState(readStarts(name), now());
+    if (!state.tripped) return { ok: true };
+    const reason = `${name} started ${state.count} sessions in the last ${state.window} (the limit is ${state.limit}); it holds new conversations from others until that passes. The owner is never held.`;
+    // The owner is asked once an hour, in the style of the Slack front's caps.
+    if (now().getTime() - (lastTripNotice.get(name) ?? 0) >= HOUR_MS) {
+      lastTripNotice.set(name, now().getTime());
+      void gap(name, `${reason} Write to the bot yourself to carry on, or wait.`);
+    }
+    return { ok: false, reason };
+  };
+  const reloadCharter = async (name: string) => {
+    const stored = charterStore.read(name);
+    const bot = bots.get(name);
+    if (!stored || !bot) return;
+    bots.set(name, { ...bot, entry: charterEntry(stored.charter), version: String(stored.version), charterProfile: stored.charter.profile });
+    await reconcileRef?.();
+  };
   const charterOfSessionId = (id: string | undefined) => charterInfoOf(sessionOf(id));
   const charterStore = new FileBotStore(config.stateRoot, { creators: config.creators });
   /** A charter session's prompt layer: role text, soul from the store, the bot section, and for a composer the notebook (its person's asks only) and, in that person's DM, their preferences. */
@@ -717,6 +758,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
         const name = botNameOf(session);
         if (!name) return undefined;
         const bot = bots.get(name)!;
+        noteSessionStart(name, session.id);
         const charterRole = charterRoleOf(session);
         if (charterRole && charterRole !== "consolidator") return charterLayerOf(session, charterRole);
         const budgetUsd = budgetOf(bot);
@@ -836,6 +878,10 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       isPaused: (name) => paused.get(name) === true,
       setPlaybook,
       memoryWritesBlocked: (name) => ownerMismatch.has(name),
+      reconcile: async () => void (await reconcile()),
+      reloadCharter,
+      startsAllowed,
+      profileOf: (name) => profiles.get(bots.get(name)?.charterProfile ?? ""),
     };
     reconcileRef = reconcile;
     // The profiles' surfaces and the composer's `low`-risk floor (n1): a bad profile fails the start, before any session runs.

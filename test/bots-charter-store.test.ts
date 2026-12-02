@@ -214,8 +214,9 @@ test("proposals: a stale base version conflicts; a KPI proposal writes the exact
   assert.throws(() => store.apply("syncbot", older.id, older.digest, { clicker: OWNER }), (error: unknown) => error instanceof BotStoreError && error.code === "conflict");
   const owner = store.propose("syncbot", { kind: "charter", after: { ...store.read("syncbot")!.charter, owner: "x@example.com" }, why: "x", by: "bot" });
   assert.throws(() => store.apply("syncbot", owner.id, owner.digest, { clicker: OWNER }), /factory/, "a click cannot change the owner");
-  const routine = store.propose("syncbot", { kind: "routine", after: { id: "r" }, why: "x", by: "bot" });
-  assert.throws(() => store.apply("syncbot", routine.id, routine.digest, { clicker: OWNER }), /later step/);
+  assert.throws(() => store.propose("syncbot", { kind: "routine", after: { id: "r" }, why: "x", by: "bot" }), /routine: title/, "a routine that could never apply is refused when proposed");
+  const routine = store.propose("syncbot", { kind: "routine", after: { title: "Daily look", task: "Look.", tier: "tier2", schedules: ["0 9 * * *"] }, why: "x", by: "bot" });
+  assert.throws(() => store.apply("syncbot", routine.id, routine.digest, { clicker: OWNER }), /applyRoutine/);
 });
 
 test("M4.1: no session can address host/: run-state keys and the state capabilities refuse every way in", async () => {

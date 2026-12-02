@@ -53,7 +53,7 @@ test("a charter composer's DMs resume one session per person; a thread is its ow
   await deliver(dm("UOWN", "first", "5.5"));
   assert.equal(context.emitted.length, 1);
   assert.equal(front.conversations!.get("dm:UOWN")!.sessionId, "sess-1");
-  assert.deepEqual(plugin.conversationOf("sess-1"), { key: "dm:UOWN", owner: true, user: "UOWN" });
+  assert.deepEqual(plugin.conversationOf("sess-1"), { key: "dm:UOWN", owner: true, live: true, user: "UOWN" });
 
   await deliver(dm("UOWN", "second", "5.6"));
   assert.equal(context.emitted.length, 1, "no new session: the DM resumed sess-1");

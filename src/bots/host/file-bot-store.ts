@@ -20,6 +20,7 @@ import {
   type WriteOptions,
 } from "../core/bot-store.js";
 import { cleanSoulText, parseCharter, type Charter } from "../core/charter.js";
+import { validateRoutine, type BotRoutine } from "../core/bot-routines.js";
 
 const FILE_MODE = 0o600;
 const DIR_MODE = 0o700;
@@ -41,6 +42,8 @@ export interface FileBotStoreOptions {
   /** Emails that may change a bot's `owner` or `senders`, and only through a `factory` change (M4.5). */
   creators?: readonly string[];
   now?: () => Date;
+  /** Event names a bot's profile lists (n11); a routine's event must be the bot's own or one of these. */
+  profileEvents?: (bot: string) => ReadonlySet<string>;
 }
 
 /**
@@ -55,6 +58,7 @@ export interface FileBotStoreOptions {
 export class FileBotStore implements BotStore {
   private readonly creators: ReadonlySet<string>;
   private readonly now: () => Date;
+  private readonly profileEvents: (bot: string) => ReadonlySet<string>;
 
   constructor(
     readonly stateRoot: string,
@@ -62,6 +66,7 @@ export class FileBotStore implements BotStore {
   ) {
     this.creators = new Set(lower(options.creators ?? []));
     this.now = options.now ?? (() => new Date());
+    this.profileEvents = options.profileEvents ?? (() => new Set());
   }
 
   private root(bot: string): string {
@@ -260,6 +265,10 @@ export class FileBotStore implements BotStore {
           return this.checked(bot, { ...current.charter, kpis: after as Charter["kpis"] }).kpis;
         case "charter":
           return this.checked(bot, after as Charter);
+        case "routine": {
+          const checked = this.checkedRoutine(bot, after);
+          return checked;
+        }
         default:
           return after;
       }
@@ -286,11 +295,58 @@ export class FileBotStore implements BotStore {
     if (proposal.status !== "open") throw new BotStoreError("refused", `Proposal ${proposalId} is already ${proposal.status}.`);
     if (digest !== proposal.digest || proposalDigest(proposal.after) !== proposal.digest) throw new BotStoreError("refused", `Proposal ${proposalId}: the digest does not match the stored text, so it is not applied.`);
     if (!sameEmail(options.clicker, current.charter.owner)) throw new BotStoreError("refused", `Only the bot's owner applies a proposal (not "${options.clicker}").`);
+    if (proposal.kind === "routine") throw new BotStoreError("refused", "A routine proposal is applied with applyRoutine.");
     if (proposal.baseVersion !== current.version) throw new BotStoreError("conflict", `Proposal ${proposalId} was made on version ${proposal.baseVersion}; ${bot} is at ${current.version}.`);
     const change = this.changeOf(current, proposal);
     const row = this.write(bot, change, { expectedVersion: proposal.baseVersion, by: options.clicker, source: { kind: "click", proposalId } });
     this.replace(this.file(bot, botStoreKeys(bot).proposal(proposalId)), `${JSON.stringify({ ...proposal, status: "applied", appliedVersion: row.version }, null, 1)}\n`);
     return row;
+  }
+
+  /** The owner's click on a routine card: writes `host/routines/<rid>.json` exactly as pinned. A routine is not a charter version, so the base version is not compared. */
+  applyRoutine(bot: string, proposalId: string, digest: string, options: { clicker: string }): BotRoutine {
+    const current = this.read(bot);
+    if (!current) throw new BotStoreError("not-found", `${bot} has no charter.`);
+    const proposal = this.readProposal(bot, proposalId);
+    if (!proposal || proposal.kind !== "routine") throw new BotStoreError("not-found", `${bot} has no routine proposal ${proposalId}.`);
+    if (proposal.status !== "open") throw new BotStoreError("refused", `Proposal ${proposalId} is already ${proposal.status}.`);
+    if (digest !== proposal.digest || proposalDigest(proposal.after) !== proposal.digest) throw new BotStoreError("refused", `Proposal ${proposalId}: the digest does not match the stored text, so it is not applied.`);
+    if (!sameEmail(options.clicker, current.charter.owner)) throw new BotStoreError("refused", `Only the bot's owner applies a proposal (not "${options.clicker}").`);
+    const routine = this.checkedRoutine(bot, proposal.after);
+    this.writeRoutine(bot, routine);
+    this.replace(this.file(bot, botStoreKeys(bot).proposal(proposalId)), `${JSON.stringify({ ...proposal, status: "applied", appliedVersion: current.version }, null, 1)}\n`);
+    return routine;
+  }
+
+  /** A routine record as the store accepts it: the draft rules and limits (count, fires a day, an hour between slots, own events) hold again here. */
+  private checkedRoutine(bot: string, value: unknown): BotRoutine {
+    const draft = (value && typeof value === "object" ? value : {}) as Partial<BotRoutine>;
+    const checked = validateRoutine(draft as never, { bot, profileEvents: this.profileEvents(bot), existingIds: this.readRoutines(bot).map((routine) => routine.id) });
+    if (!checked.ok) throw new BotStoreError("invalid", `routine: ${checked.reason}`);
+    return { ...checked.routine, ...(draft.paused ? { paused: true } : {}), by: typeof draft.by === "string" ? draft.by : "bot", at: typeof draft.at === "string" ? draft.at : this.now().toISOString(), version: 1 };
+  }
+
+  /** Writes (or replaces) one routine file; the record is checked first. */
+  writeRoutine(bot: string, routine: BotRoutine): BotRoutine {
+    const checked = this.checkedRoutine(bot, routine);
+    this.replace(this.file(bot, botStoreKeys(bot).routine(checked.id)), `${JSON.stringify(checked, null, 1)}\n`);
+    return checked;
+  }
+
+  deleteRoutine(bot: string, id: string): boolean {
+    if (!ENTRY_ID.test(id)) return false;
+    try {
+      fs.unlinkSync(this.file(bot, botStoreKeys(bot).routine(id)));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
+    }
+  }
+
+  /** Every routine of the bot, imported ones included (an imported record gets `by: "import"`). */
+  readRoutines(bot: string): BotRoutine[] {
+    return this.routines(bot).map((record) => ({ ...(record as unknown as BotRoutine), by: (record as { by?: string }).by ?? "import", at: (record as { at?: string }).at ?? "" }));
   }
 
   /** The owner's "Not yet": closes an open proposal without writing the bot. Same owner check and digest pin as apply. */
