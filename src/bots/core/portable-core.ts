@@ -58,3 +58,6 @@ export { refusalText, SenderAccess, type AccessOptions, type SenderVerdict } fro
 // The prompt composer over assembleHostPrompt's sections, the autonomy sections and the lean base per role (v4 V1).
 export * from "./prompt-compose.js";
 export * from "./autonomy-sections.js";
+// The v4 charter schema, the soul overlay and the store contract (DESIGN-v4 §2, §5); the file store is host code.
+export * from "./charter.js";
+export * from "./bot-store.js";

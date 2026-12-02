@@ -24,7 +24,10 @@ import {
   readExtensionBots,
 } from "../core/index.js";
 import { BOT_LABEL, BOT_ROLE_LABEL, BOT_ROLES, type BotEntry, type BotRole, type BudgetRow, type ControlRow, type CostRow, type KpiRow, type LedgerRow, type LedgerStore, type MonthToDate, type ReportCard, type RunStateStore } from "../types.js";
+import { charterEntry } from "../core/charter.js";
 import { configPathProblems, type BotsConfig } from "./config.js";
+import { importSeed, readCharterSeed } from "./charter-seed.js";
+import { FileBotStore } from "./file-bot-store.js";
 import { createBotsProvider, type BotsApi } from "./capabilities.js";
 import { claudeLaunchOptions } from "./claude-launch.js";
 import { BASE_BOT_TOOLS, botBroker, botCanUseTool, prepareBotEnvironment, type BotSessionInfo } from "./guards.js";
@@ -129,7 +132,39 @@ function loadBots(config: BotsConfig, log: (line: string) => void): Map<string, 
       log(`bot ${entry.id} (${declared.identity}@${declared.version}): ${entry.agents.length} agents, ${entry.routines.length} routines, ${entry.kpis?.length ?? 0} KPIs`);
     }
   }
+  loadCharterBots(config, log, bots);
   return bots;
+}
+
+/**
+ * v4 charter-only bots (DESIGN-v4 §2, §5): each seed folder in `bots.json` `charters` is copied into the store on first start,
+ * and the store's charter (the seed is ignored afterwards) becomes a bot with no agents and no routines. Its KPI measures
+ * are capabilities of the listed packages.
+ */
+function loadCharterBots(config: BotsConfig, log: (line: string) => void, bots: Map<string, HostedBot>): void {
+  if (!config.charters?.length) return;
+  const capabilities = new Set([...bots.values()].flatMap((bot) => [...bot.capabilities]));
+  for (const packageRoot of config.packages) for (const name of readPackageManifest(packageRoot).capabilities) capabilities.add(name);
+  const store = new FileBotStore(config.stateRoot, { creators: config.creators });
+  for (const dir of config.charters) {
+    const seed = readCharterSeed(dir);
+    const { stored } = importSeed(store, seed, log);
+    const entry = charterEntry(stored.charter);
+    if (bots.has(entry.id)) throw new Error(`Bot id "${entry.id}" is declared by ${bots.get(entry.id)!.identity} and by the charter in ${dir}; bot ids are unique per host.`);
+    for (const kpi of entry.kpis ?? []) if (!capabilities.has(kpi.measure.capability)) throw new Error(`charter "${entry.id}": KPI "${kpi.id}" measures ${kpi.measure.capability}, which no listed package provides.`);
+    bots.set(entry.id, {
+      entry: config.overrides?.owner?.[entry.id] ? { ...entry, owner: config.overrides.owner[entry.id]! } : entry,
+      identity: "charter",
+      version: String(stored.version),
+      packageRoot: dir,
+      capabilities,
+      timeouts: new Map(),
+      configRoot: dir,
+      outDir: path.join(config.outRoot, entry.id),
+      stateDir: path.join(config.stateRoot, "bots", entry.id, "state"),
+    });
+    log(`bot ${entry.id} (charter v${stored.version}): no agents, no routines, ${entry.kpis?.length ?? 0} measured KPIs`);
+  }
 }
 
 /**

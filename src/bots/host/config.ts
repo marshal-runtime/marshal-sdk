@@ -11,6 +11,10 @@ const absolute = z.string().min(1).refine((value) => path.isAbsolute(value), "mu
 export const BotsConfigSchema = z
   .object({
     packages: z.array(absolute).min(1).max(16),
+    /** v4: seed folders of charter-only bots (`<dir>/bot.json`, `soul.md`). A seed is the first version of a bot; the store wins after that. Their KPI measures are capabilities of the listed packages. */
+    charters: z.array(absolute).max(32).optional(),
+    /** v4 M4.5: who may change a bot's `owner` or `senders`, and only through the factory. */
+    creators: z.array(z.string().email().max(256)).max(16).optional(),
     workspace: z.object({ name: z.string().min(1).max(128), root: absolute }).strict(),
     stateRoot: absolute,
     outRoot: absolute,

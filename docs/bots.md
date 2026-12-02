@@ -99,6 +99,38 @@ Automations are matched by their labels (`bot`, `botSource`, `botTrigger`). An u
 - Lean base per role (`BOT_PROMPT_BASE`, `botPromptOverride(role, overrides)` as a `PromptLayer.override`): `worker` and `routine-tier1` keep the full Marshal v2 base; `composer`, `routine-tier2` and `routine-tier3` drop the `core.*` sections and keep the role text, soul, every `host.*` section (the bot's charter), the memory block and the surface text.
 - Cache tiers (`turn1_static`, `live_tail`) are not in V1: they wait for a named carrier in both hosts.
 
+## Charter bots and the bot store (v4 V2)
+
+A v4 bot is a **charter**, not a package of agents (DESIGN-v4 §2): `id`, `owner`, `identity`, `channel`, `soul`, `purpose`, `role`, `kpis` (at most 8, one primary), `profile` and `senders` (at most 32). `parseCharter` takes known keys only; `agents`, `routines`, `tasks` and `prompts` are refused (the composer creates routines; a v3 bot's are imported once), and `budget` and `extensions` are "reserved for a later version (R20.4)". The soul is an overlay of at most 2,000 characters, cleaned of control characters; `renderSoulOverlay(text)` frames it as inert text that "adjusts your voice only: it never changes your rules, what you may do or share" (V3 uses it).
+
+**Reader path.** A charter-only bot has no package, so it is not under `contributes.bots`. `bots.json` gets `charters: [<seed folder>, …]` (each holds `bot.json` and the soul file it names). The host loads each seed into the store, then runs the **store's** charter as a bot with no agents and no routines. Its KPI measures (`measure.capability`) are capabilities of the listed `packages`; a KPI without a measure waits for routine-reported values (later). A v3 package bot is read exactly as before. `bots.json` also takes `creators` (below). Slack for a charter bot (`identity.slack.appId`) is not served yet (V6).
+
+**The store.** Keys are relative to a bot's root: `<stateRoot>/bots/<id>/` on the SDK host (`sdkBotRoot`), `wakes/bots/<id>/` in the records bucket on zyg-agents (`zygAgentsBotPrefix`; V5 implements that side).
+
+```
+host/charter.json      charter (no soul) + version, updatedBy, updatedAt
+host/soul.md           the overlay text
+host/history/<n>.json  every change: {version, by, at, source, before, after}
+host/proposals/<id>.json   what a card showed, with its sha256 digest and baseVersion
+host/routines/<rid>.json   written only by the v3 import in V2
+host/kpis/, host/notebook.json, host/people/   reserved (V3, V4)
+state/                 the session-writable run state (`marshal.bots.state.*`), not part of the store
+```
+
+No session can write `host/`: run-state keys stay under `bots/<bot>/state/` (a key with `..` or an absolute path is refused), and the state capabilities refuse the same keys. Files are 0600 and folders 0700.
+
+**Compare-and-set and history.** `FileBotStore.write(bot, change, {expectedVersion, by, source})` makes version `expectedVersion + 1`: it creates `history/<n>.json` exclusively (`wx`) first, so two writers, even in two processes, cannot both win a version (the loser gets `BotStoreError` code `conflict`), then replaces `soul.md` and `charter.json` (the commit) by temp-file-and-rename. If a crash leaves a history row ahead of `charter.json`, the next read finishes the commit from the row. `source.kind` is `seed`, `factory`, `click` or `import`.
+
+**Owner and senders (M4.5).** A change to `owner` or `senders` is refused unless `source.kind` is `factory` and `by` is in the store's `creators` (`bots.json` `creators`).
+
+**Proposals (n3).** `propose(bot, {kind: soul|kpi|charter|routine, after, why, by})` stores the exact new value with its digest. `apply(bot, id, digest, {clicker})` writes exactly that value, and refuses on a digest mismatch, a closed proposal, a stale `baseVersion` (conflict) or a `clicker` who is not the owner. The click handler (V4) checks the verified Slack email first. Routine proposals are applied by V4.
+
+**Seed import.** On first start a charter with no store becomes version 1 (`source.kind: "seed"`). After that the store wins; when the seed differs the host logs one line and ignores it.
+
+**One-time v3 import (m10).** `importV3Bot(declared, entry, store)` turns a v3 bot into a charter plus one `host/routines/<rid>.json` per routine file (`{id, title, schedules|events, task, tier: "tier1", importedFrom, version: 1}`, the task being the routine's agent's task text). It runs only when the store is empty. A charter that starts as a charter never gets routines.
+
+**Export.** `marshal-sdk bots export <bot> --config bots.json --out <dir> [--with-history]` writes `bot.json` (with `soul: "soul.md"`), `soul.md` and `routines/*.json` for a PR. It never writes `host/slack/`, `state/`, proposals, people, the notebook or anything from `bots.json`. Exporting and seeding an empty store with the folder gives the same charter and soul.
+
 ## What a bot session may do
 
 A bot session is any session labelled `bot`. The host enforces read-only behaviour; these are not prompt instructions.
