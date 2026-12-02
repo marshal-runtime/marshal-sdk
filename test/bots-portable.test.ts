@@ -35,9 +35,11 @@ function closure(start: string): { files: Set<string>; packages: Set<string> } {
 const CORE_FILES = [
   /^src\/bots\/(portable|types)\.js$/,
   /^src\/bots\/core\/(?!memory-slice\.js$)[^/]+\.js$/,
+  /^src\/bots\/core\/playbook\/[^/]+\.js$/,
+  /^src\/bots\/kit\/(plan|compile)\.js$/,
   /^src\/bots\/host\/prompt-layer\.js$/,
-  /^src\/bots\/host\/slack\/(envelope|sender|commands|scan)\.js$/,
-  /^src\/(agent-entries|prompt-layers|native-tools|routine-file|tenant-zone)\.js$/,
+  /^src\/bots\/host\/slack\/(access|envelope|sender|commands|scan)\.js$/,
+  /^src\/(agent-entries|memory-shapes|prompt-layers|native-tools|routine-file|tenant-zone)\.js$/,
 ];
 const CORE_PACKAGES = (specifier: string) => specifier.startsWith("node:") || builtinModules.includes(specifier) || specifier === "yaml" || specifier === "zod" || specifier.startsWith("zod/");
 

@@ -1,95 +1,77 @@
 import {
   brainCapabilityRoute,
   companyBrainStores,
+  errorCodeOf,
+  listAll,
+  NOT_FOUND_CODES,
   scopeString,
   type BrainCall,
   type BrainDescribe,
   type BrainMemory,
   type BrainMemoryLink,
   type BrainMemoryRoute,
-  errorCodeOf,
-  listAll,
-  NOT_FOUND_CODES,
   type MemoryOptions,
-  type MemoryScope,
   type MemoryStore,
 } from "../../memory.js";
 import type { SessionRecord } from "../../session-store.js";
-import { isServerSetLink } from "./server-links.js";
-import { MAX_RULE_CHARS, parsePlaybook, PLAYBOOK_SHOWN_MAX_BYTES, shownBytes, type PlaybookPage } from "./playbook/index.js";
 import { BOT_LABEL, BOT_MEMORY_TIERS, BOT_ROLE_LABEL, BOT_ROLES, type BotMemoryTier, type BotRole } from "../types.js";
+import { MAX_RULE_CHARS, parsePlaybook, PLAYBOOK_SHOWN_MAX_BYTES, shownBytes, type PlaybookPage } from "./playbook/index.js";
+import {
+  BOT_FENCE_REFUSAL,
+  BOT_LINK_REFUSAL,
+  BOT_OPENING_TIMEOUT_MS,
+  BOT_ROLE_REFUSAL,
+  BOT_SLICE_REFUSAL,
+  BOT_WRITE_REFUSAL,
+  BOT_WRITE_REFUSED,
+  DEFAULT_WRITE_TIER,
+  inBotSlice,
+  isBotScope,
+  normalizeNodeId,
+  ownerOnlyAccess,
+  PATTERN_CHANGED,
+  PROMOTION_UNLINKED,
+  promotionToken,
+  renderPlaybook,
+  rowVisibility,
+  sliceScopes,
+  storedLinks,
+  sliceTierOf,
+  WRITABLE_TIERS,
+  workspaceScope,
+  botPageScope,
+  botSliceScope,
+  botTierScope,
+  type BotAuthorStep,
+} from "./slice-rules.js";
 
-/** The refusal a bot session gets for a preference, a decision, an always-on memory or a write outside its tiers. */
-export const BOT_SLICE_REFUSAL = "Bots keep facts in their slice; preferences and decisions belong to people.";
-/** The refusal for a change to a memory outside the bot's own slice (or one its role may not change). */
-export const BOT_FENCE_REFUSAL = "A bot changes only its own slice.";
-/** The refusal for an episode or pattern that names no graph node that resolves. */
-export const BOT_LINK_REFUSAL = "Link it to what it is about: knowledge.search with kinds [airflow_dag, dbt_model, table], then pass the hit's id.";
-/** The refusal for a write by a session whose role keeps nothing (a Slack chat turn). */
-export const BOT_ROLE_REFUSAL = "This session may read memory but not change it.";
-/** The error code of a promotion whose pattern changed after the owner was asked. */
-export const PATTERN_CHANGED = "pattern_changed";
-/** The code of a promotion refused because none of the pattern's links can be opened by the Brain. */
-export const PROMOTION_UNLINKED = "promotion_unlinked";
-/** What a promotion is bound to: the pattern's version, or its last change when the Brain returns no version. */
-export const promotionToken = (record: Pick<BrainMemory, "version" | "updatedAt" | "createdAt">): string => (record.version !== undefined ? `v${record.version}` : `t${record.updatedAt ?? record.createdAt}`);
-/** The error code of a write the Brain's own screen refused. */
-export const BOT_WRITE_REFUSED = "bot_write_refused";
-/** The words a session sees for that refusal: the tool error keeps the message, not the code, so the prompts quote this. */
-export const BOT_WRITE_REFUSAL = "The Brain refused this text";
+// The runtime-free rules live in slice-rules.ts (also the portable bot entry's); every name that was exported here still is.
+export {
+  BOT_FENCE_REFUSAL,
+  BOT_LINK_REFUSAL,
+  BOT_OPENING_TIMEOUT_MS,
+  BOT_ROLE_REFUSAL,
+  BOT_SLICE_REFUSAL,
+  BOT_WRITE_REFUSAL,
+  BOT_WRITE_REFUSED,
+  botPageScope,
+  botSliceScope,
+  botTierScope,
+  isBotScope,
+  normalizeNodeId,
+  ownerOnlyAccess,
+  PATTERN_CHANGED,
+  PROMOTION_UNLINKED,
+  promotionToken,
+  renderPlaybook,
+  workspaceScope,
+  type BotAuthorStep,
+};
 
 const refuse = (message = BOT_SLICE_REFUSAL) => Object.assign(new Error(message), { code: "invalid-request" });
 
-export const workspaceScope = (workspace: string): MemoryScope => ({ id: "workspace", key: {}, name: workspace });
-
-/** `workspace:<workspace>/bot=<bot>`, nested under the workspace home's scope. */
-export function botSliceScope(workspace: string, bot: string): MemoryScope {
-  return { id: "bot", key: { bot }, under: workspaceScope(workspace) };
-}
-
-/** `…/bot=<bot>/tier=episode` or `…/tier=pattern`. */
-export function botTierScope(workspace: string, bot: string, tier: "episode" | "pattern"): MemoryScope {
-  return { id: tier, key: { tier }, under: botSliceScope(workspace, bot) };
-}
-
-/** `…/bot=<bot>/page`: the playbook page's scope (kept out of the store's search scopes). */
-export function botPageScope(workspace: string, bot: string): MemoryScope {
-  return { id: "page", key: {}, name: "page", under: botSliceScope(workspace, bot) };
-}
-
-/**
- * Whether a scope string sits in some bot's slice (it has a `bot=` segment). zyg-agents' version looks only at segments
- * after the first; the two differ only for a scope that starts with `bot=`, which no workspace home produces.
- */
-export function isBotScope(scope: string): boolean {
-  return /(^|\/)bot=/.test(scope);
-}
-
-/** The step of the authorship ladder a route reaches (v3 §1.4): scope only, plus the memory card, or acting as the bot. */
-export type BotAuthorStep = "A0" | "A" | "B";
-
-/** The access a slice row must carry to be the bot's own: its owner's address alone (v3 r4 N1). */
-export function ownerOnlyAccess(access: readonly string[] | undefined, owner: string): boolean {
-  return Array.isArray(access) && access.length === 1 && access[0]!.toLowerCase() === `user:${owner.toLowerCase()}`;
-}
-
-/** The id a `knowledge.context` takes for an id a search returned: the extension's `cloud:` hit prefix and a `[route]` tag go, in any order and repeatedly (as the extension's own reader does). */
-export function normalizeNodeId(id: string): string {
-  let current = id.trim();
-  for (;;) {
-    const next = current.replace(/^cloud:/, "").replace(/^\[[^\]]*\]/, "").trim();
-    if (next === current) return current;
-    current = next;
-  }
-}
-
 /** What the page scope holds: nothing, exactly one owner-only row that is a valid `bot-playbook/v1`, or something to distrust. */
 export type PageRead = { state: "none" } | { state: "ok"; row: BrainMemory; page: PlaybookPage } | { state: "bad"; problem: string };
-
-/** The playbook as the lines of a session's opening memory entry (the page's rules, each with its id so a correction can cite it). */
-export function renderPlaybook(page: PlaybookPage): string {
-  return [`Your playbook (rules your past runs distilled; to correct one, save an episode that cites its id):`, ...page.rules.map((rule) => `- [${rule.id}] ${rule.text}`)].join("\n");
-}
 
 interface SliceContext {
   call: BrainCall;
@@ -141,18 +123,15 @@ function listsBotKind(answer: unknown): boolean {
  * only the bot's own owner-private rows. `get` is the fence: without it nothing is changed.
  */
 function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
-  const slice = scopeString(botSliceScope(context.workspace, context.bot));
-  const tierScopes: Record<BotMemoryTier, string> = {
-    episode: scopeString(botTierScope(context.workspace, context.bot, "episode")),
-    pattern: scopeString(botTierScope(context.workspace, context.bot, "pattern")),
-    page: scopeString(botPageScope(context.workspace, context.bot)),
-  };
-  const writable: Record<BotRole, readonly BotMemoryTier[]> = { work: ["episode"], consolidator: ["episode", "pattern", "page"], chat: [] };
-  const defaultTier: Partial<Record<BotRole, "episode" | "pattern">> = { work: "episode", consolidator: "pattern" };
+  const scopes = sliceScopes(context.workspace, context.bot);
+  const slice = scopes.slice;
+  const tierScopes = scopes.tiers;
+  const writable = WRITABLE_TIERS;
+  const defaultTier = DEFAULT_WRITE_TIER;
   const stats = { foreign: 0 };
 
-  const inSlice = (scope: string) => scope === slice || scope.startsWith(`${slice}/`);
-  const tierOf = (scope: string): BotMemoryTier | undefined => (Object.keys(tierScopes) as BotMemoryTier[]).find((tier) => scope === tierScopes[tier] || scope.startsWith(`${tierScopes[tier]}/`));
+  const inSlice = (scope: string) => inBotSlice(scopes, scope);
+  const tierOf = (scope: string): BotMemoryTier | undefined => sliceTierOf(scopes, scope);
 
   /**
    * A row is the bot's to see: outside any slice only team rows (access includes `staff`; the owner's own `audience: "me"`
@@ -160,14 +139,9 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
    * non-page rows. A row the Brain sent without access is a team row (the extension always sends it).
    */
   const visible = (record: BrainMemory, allowPage = false): boolean => {
-    if (!isBotScope(record.scope)) return record.access === undefined || record.access.includes("staff");
-    if (!inSlice(record.scope)) return false;
-    if (tierOf(record.scope) === "page" && !allowPage) return false;
-    if (!ownerOnlyAccess(record.access, context.owner)) {
-      stats.foreign += 1;
-      return false;
-    }
-    return true;
+    const verdict = rowVisibility(record, scopes, context.owner, allowPage);
+    if (verdict === "foreign") stats.foreign += 1;
+    return verdict === "visible";
   };
   const only = (records: BrainMemory[], allowPage = false) => records.filter((record) => visible(record, allowPage));
 
@@ -203,15 +177,6 @@ function sliceRoute(inner: BrainMemoryRoute, context: SliceContext) {
     if (found) linkCache.add(node);
     return found;
   };
-  /**
-   * The Brain stores a link's id as given and checks nothing, so a search hit's `cloud:`/`[route]` form would make a dangling edge: links are stored by the id the check resolved.
-   * Edges the Brain sets itself are left out.
-   */
-  const storedLinks = (links: readonly BrainMemoryLink[] | undefined) =>
-    links
-      ?.filter((link) => !isServerSetLink(link))
-      .map((link) => (typeof link.nodeId === "string" ? { ...link, nodeId: normalizeNodeId(link.nodeId) } : link))
-      .filter((link) => link.nodeId !== "");
   const pathCache = new Set<string>();
   /** Whether the Brain opens a path link as indexed code: a traverse starts from a link's path the way it does from a node id. */
   const pathResolves = async (path: string): Promise<boolean> => {
@@ -426,14 +391,6 @@ export interface BotMemoryStore extends MemoryStore {
   /** The consolidator's one write outside the slice: a team memory from an approved pattern, bound to the pattern's {@link promotionToken}. */
   promote(input: { patternId: string; expect: string; content: string; links: readonly BrainMemoryLink[]; sessionId?: string }): Promise<BrainMemory>;
 }
-
-/**
- * How long a bot work session waits for its playbook page. A scheduled run has one turn, so a missed page means a run
- * without its playbook. The default 6 s was missed by one 5.5 s Brain list (E2E r10, 23:00Z) and by a catch-up fired
- * while the Brain was still starting (its first list took 9.9 s; Brain starts took up to 16 s). A chat session keeps the
- * 6 s default: a person waits, and its next turn asks again.
- */
-export const BOT_OPENING_TIMEOUT_MS = 30_000;
 
 /**
  * A bot session's only memory store: the workspace home with scopes [workspace, bot slice, tier=episode, tier=pattern],

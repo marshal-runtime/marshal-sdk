@@ -1,6 +1,6 @@
 // The bot core a host engine can load without the SDK host: everything in `./index.ts` but the memory slice store
-// (it reaches `@marshal/runtime`), plus the role tables and the pure Slack rules. `@marshal/sdk/bots` (`../portable.ts`)
-// exports this list.
+// (it reaches `@marshal/runtime`; its runtime-free rules are in `./slice-rules.ts`), plus the role tables, the pure Slack
+// rules, the playbook and the pure half of the kit's nightly compile. `@marshal/sdk/bots` (`../portable.ts`) exports this list.
 export { readExtensionBots } from "./bot-entries.js";
 export { FileLedgerStore, ledgerMonth } from "./ledger.js";
 export { FileRunStateStore } from "./run-state.js";
@@ -15,3 +15,43 @@ export { buildSlackPayload, MAX_MESSAGE_CHARS, MAX_PAYLOAD_JSON_CHARS, MAX_THREA
 export { escapeForSlack, MAX_POST_CHARS } from "../host/slack/sender.js";
 export { tokenProblem } from "../host/slack/scan.js";
 export { helpText, parseCommand, runCommand, type CommandResult, type ParsedCommand, type SlackCommandPorts } from "../host/slack/commands.js";
+// The memory slice's rules without the Brain route: scopes, tiers, the fence (who may see and change which row), the link
+// shapes a write stores, the refusals and the opening block's text.
+export {
+  BOT_FENCE_REFUSAL,
+  BOT_LINK_REFUSAL,
+  BOT_OPENING_TIMEOUT_MS,
+  BOT_ROLE_REFUSAL,
+  BOT_SLICE_REFUSAL,
+  BOT_WRITE_REFUSAL,
+  BOT_WRITE_REFUSED,
+  botPageScope,
+  botSliceScope,
+  botTierScope,
+  DEFAULT_WRITE_TIER,
+  inBotSlice,
+  isBotScope,
+  normalizeNodeId,
+  ownerOnlyAccess,
+  PATTERN_CHANGED,
+  PROMOTION_UNLINKED,
+  promotionToken,
+  renderPlaybook,
+  rowVisibility,
+  sliceScopes,
+  sliceTierOf,
+  storedLinks,
+  WRITABLE_TIERS,
+  workspaceScope,
+  type BotAuthorStep,
+  type RowVisibility,
+  type SliceScopes,
+} from "./slice-rules.js";
+export { isServerSetLink } from "./server-links.js";
+export { scopeString, type BrainMemoryLink, type MemoryScope } from "../../memory-shapes.js";
+export * from "./playbook/index.js";
+// The kit's compile step: the plan the consolidator answers with and its checks, the rows it is shown, and when a night is skipped.
+export { checkPlan, consumption, MAX_FACT_CHARS, MAX_LINKS, MAX_OPS, pageOf, PlanSchema, runIdsIn, schemaProblems, unionLinks, type ListedRow, type Op, type Plan, type PlanContext } from "../kit/plan.js";
+export { classify, hashOfRows, skipReason, type SliceRow } from "../kit/compile.js";
+// Who may start a bot session in Slack: the verified-email allow-list.
+export { refusalText, SenderAccess, type AccessOptions, type SenderVerdict } from "../host/slack/access.js";
