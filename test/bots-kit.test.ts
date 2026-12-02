@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import type { JobRequest } from "../src/automations.js";
-import { botMemoryStore, botMemoryStores, type BotMemoryStore } from "../src/bots/core/memory-slice.js";
+import { BOT_OPENING_TIMEOUT_MS, botMemoryStore, botMemoryStores, type BotMemoryStore } from "../src/bots/core/memory-slice.js";
 import { BASE_BOT_TOOLS, decideBotCall } from "../src/bots/core/roles.js";
 import { PLAYBOOK_CONTRACT, serializePlaybook, sourceHashOf, type PlaybookPage } from "../src/bots/core/playbook/index.js";
 import type { DecisionEntry } from "../src/decisions.js";
@@ -12,7 +12,7 @@ import { pollPromotions, SETTLE_GIVE_UP_MS } from "../src/bots/kit/promotion.js"
 import { pluginToolRules, type BotHostContext } from "../src/bots/host/plugins.js";
 import { declaredUnits, type LoadedBot } from "../src/bots/host/reconcile.js";
 import type { BotRole, LedgerRow } from "../src/bots/types.js";
-import { HostMemory, type BrainCall, type BrainMemory } from "../src/memory.js";
+import { HostMemory, type BrainCall, type BrainMemory, type MemoryStore } from "../src/memory.js";
 import type { SessionRecord, SessionStore } from "../src/session-store.js";
 
 const OWNER = "omer@zyg.com";
@@ -1389,6 +1389,42 @@ test("a page that fails to read never fails the turn: the block holds the other 
   await memory.warm(SESSION, (line) => lines.push(line), "task");
   assert.ok(lines.some((line) => /no opening entries.*the Brain is down/.test(line)));
   assert.deepEqual(memory.promptContext(SESSION)!.entries.map((entry) => entry.fact), ["an episode"]);
+});
+
+test("a bot session waits for a slow Brain's playbook page instead of running without it (E2E r10: 5.5 s and 9.9 s lists missed the 6 s default)", async (t) => {
+  const b = brain();
+  b.seed(PAGE, serializePlaybook(page({ rules: [{ id: "r1", text: "Check the loader first", cites: ["p"], recurred: 2 }] })));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const slow: BrainCall = async (capability, input) => {
+    if (capability === "memory.list") await new Promise((resolve) => setTimeout(resolve, 9_900));
+    return b.call(capability, input);
+  };
+  const warmWith = async (store: MemoryStore) => {
+    const memory = new HostMemory({ store: () => store }, sessions);
+    const lines: string[] = [];
+    let done = false;
+    const warming = memory.warm(SESSION, (line) => lines.push(line), "task").finally(() => {
+      done = true;
+    });
+    for (let waited = 0; !done && waited < 120_000; waited += 100) {
+      await new Promise((resolve) => setImmediate(resolve));
+      t.mock.timers.tick(100);
+    }
+    await warming;
+    return { facts: (memory.promptContext(SESSION)?.entries ?? []).map((entry) => entry.fact), lines };
+  };
+  const timedOut = (lines: string[]) => lines.some((line) => /no opening entries.*the opening read timed out/.test(line));
+
+  const store = botMemoryStore(slow, { workspace: "zyg", bot: "databot", owner: OWNER, role: "work" });
+  assert.equal(store.openingTimeoutMs, BOT_OPENING_TIMEOUT_MS);
+  const waited = await warmWith(store);
+  assert.match(waited.facts[0] ?? "", /^Your playbook/);
+  assert.equal(timedOut(waited.lines), false);
+
+  const { openingTimeoutMs: _botTimeout, ...defaultTimeout } = botMemoryStore(slow, { workspace: "zyg", bot: "databot", owner: OWNER, role: "work" });
+  const missed = await warmWith(defaultTimeout);
+  assert.equal(timedOut(missed.lines), true, "the shared 6 s default is what the bot store raises");
+  assert.equal(missed.facts.some((fact) => /^Your playbook/.test(fact)), false);
 });
 
 test("after a consolidation the next bot session reads the slice again: retired and merged rows are not served from the host cache (E18 bug 6)", async () => {

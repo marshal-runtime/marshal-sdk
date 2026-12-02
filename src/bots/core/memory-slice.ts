@@ -428,6 +428,13 @@ export interface BotMemoryStore extends MemoryStore {
 }
 
 /**
+ * How long a bot session's first turn waits for its playbook page. A scheduled run has one turn, so a missed page means
+ * a run without its playbook. The default 6 s was missed by one 5.5 s Brain list (E2E r10, 23:00Z) and by a catch-up
+ * fired while the Brain was still starting (its first list took 9.9 s; Brain starts took up to 16 s).
+ */
+export const BOT_OPENING_TIMEOUT_MS = 30_000;
+
+/**
  * A bot session's only memory store: the workspace home with scopes [workspace, bot slice, tier=episode, tier=pattern],
  * writing to the tier its role owns (`work`: episode, `consolidator`: pattern, `chat`: none), and a route that pins
  * categories, writes private rows, fences corrections by the record's own scope and drops foreign slice rows on read.
@@ -448,7 +455,7 @@ export function botMemoryStore(
     route,
     scopes: [workspaceScope(input.workspace), botSliceScope(input.workspace, input.bot), botTierScope(input.workspace, input.bot, "episode"), botTierScope(input.workspace, input.bot, "pattern")],
     ...(writeScope ? { writeScope } : {}),
-    ...(role === "consolidator" ? { inPrompt: false as const } : { opening }),
+    ...(role === "consolidator" ? { inPrompt: false as const } : { opening, openingTimeoutMs: BOT_OPENING_TIMEOUT_MS }),
     step,
     foreignRows: () => stats.foreign,
     page: pageRead,

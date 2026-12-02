@@ -183,6 +183,11 @@ export interface MemoryStore {
    * a store that has a page implements it; a failure renders nothing and never fails the turn.
    */
   opening?: () => Promise<{ id: string; text: string }[]>;
+  /**
+   * How long the session's turn waits for `opening` before it goes on without it. Default 6 s. A failed opening is asked
+   * again only on the session's next turn, so a store whose sessions often have one turn (a bot's scheduled run) sets more.
+   */
+  openingTimeoutMs?: number;
   /** False: the store's rows never enter the prompt's memory block (a bot's consolidator sees only the rows it listed, r4 m9). */
   inPrompt?: false;
 }
@@ -913,7 +918,7 @@ export class HostMemory {
         const held = await Promise.race([
           store.opening(),
           new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error("the opening read timed out")), START_TIMEOUT_MS);
+            timer = setTimeout(() => reject(new Error("the opening read timed out")), store.openingTimeoutMs ?? START_TIMEOUT_MS);
           }),
         ]).finally(() => clearTimeout(timer));
         for (const item of held) entries.push({ fact: `${item.text} (memory ${item.id})`, category: "fact", createdAt: new Date().toISOString(), source: "brain" });
