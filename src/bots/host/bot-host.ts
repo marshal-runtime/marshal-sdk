@@ -25,7 +25,7 @@ import {
 } from "../core/index.js";
 import { BOT_LABEL, BOT_ROLE_LABEL, BOT_ROLES, type BotEntry, type BotRole, type BudgetRow, type ControlRow, type CostRow, type KpiRow, type LedgerRow, type LedgerStore, type MonthToDate, type ReportCard, type RunStateStore } from "../types.js";
 import { charterEntry } from "../core/charter.js";
-import { CHARTER_ROLE_ASBOT, CHARTER_TASK_LABEL, charterReadRoots, charterRoleFor, isCharterRole, type CharterRole, type CharterSessionInfo, type ProfileSurface } from "../core/charter-roles.js";
+import { CHARTER_ROLE_ASBOT, CHARTER_TASK_LABEL, charterReadRoots, charterRoleFor, replyCapOf, isCharterRole, type CharterRole, type CharterSessionInfo, type ProfileSurface } from "../core/charter-roles.js";
 import { charterPromptLayer, preferencesVisible } from "../core/charter-prompt.js";
 import { notebookViewFor, renderNotebook } from "../core/notebook.js";
 import { sdkBotRoot } from "../core/bot-store.js";
@@ -220,6 +220,8 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
   if (pathProblems.length) throw new Error(`bots.json: ${pathProblems.join(" ")}`);
   const plugins: BotHostPlugin[] = [...(options.plugins ?? DEFAULT_BOT_HOST_PLUGINS.map((make) => make(options)).filter((plugin): plugin is BotHostPlugin => plugin !== undefined))];
   // v4: the charter bots' own tools (routines, workers, KPIs, the soul) and the owner's clicks; they need the Slack front for cards.
+  /** M5.1: bots whose breaker is tripped; their routine units are off until it clears, so scheduled fires are held too. */
+  const heldBots = new Set<string>();
   if (!options.plugins && config.charters?.length) plugins.push(botToolsPlugin({ config, slack: () => plugins.find((plugin): plugin is SlackFrontPlugin => plugin.id === "slack-front") }));
   const toolRules = pluginToolRules(plugins, BASE_BOT_TOOLS, new Set([...bots.values()].flatMap((bot) => [...bot.capabilities])));
   const reserved = plugins.flatMap((plugin) => plugin.reservedStatePrefixes ?? []);
@@ -288,6 +290,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       profile,
       ...(task ? { taskCapabilities: new Set(task.split(",").map((item) => item.trim()).filter(Boolean)) } : {}),
       ...(conversation ? { conversation: { key: conversation.key, owner: conversation.owner } } : {}),
+      ...(session?.labels?.dryRun === "1" ? { dryRun: true } : {}),
       readRoots: charterReadRoots(role, [config.workspace.root, bot.outDir]),
     };
   };
@@ -319,6 +322,17 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     if (starts.some((start) => start.id === id)) return;
     fs.mkdirSync(path.dirname(startsFile(name)), { recursive: true, mode: 0o700 });
     fs.writeFileSync(startsFile(name), JSON.stringify(noteStart(starts, id, now())), { mode: 0o600 });
+    syncHeld(name);
+  };
+  /** Takes a tripped bot's routine units out (and puts them back when it clears), with one log line each way (a control row would read as a pause at the next start). */
+  const syncHeld = (name: string) => {
+    const tripped = breakerState(readStarts(name), now()).tripped;
+    if (tripped === heldBots.has(name)) return;
+    if (tripped) heldBots.add(name);
+    else heldBots.delete(name);
+    log(`bot ${name}: the loop breaker ${tripped ? "tripped: its routine fires and non-owner starts are held" : "cleared: its routines run again"}`);
+    void reconcileRef?.().catch(() => undefined);
+    if (tripped) setTimeout(() => syncHeld(name), 5 * 60_000).unref();
   };
   const startsAllowed = (name: string, isOwner: boolean): { ok: true } | { ok: false; reason: string } => {
     if (isOwner) return { ok: true };
@@ -352,7 +366,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     const person = conversation && conversation.key === `dm:${conversation.user}` ? conversation.user : undefined;
     const notebook = role === "composer" ? renderNotebook(notebookViewFor(new NotebookStore(root, now).read(), person)) : undefined;
     const preferences = role === "composer" && preferencesVisible(conversation?.key, conversation?.user) && conversation?.user ? readPerson(root, conversation.user)?.preferences : undefined;
-    return charterPromptLayer({ role, charter: stored.charter, soul: stored.soul, soulVersion: stored.version, ...(notebook ? { notebook } : {}), ...(preferences?.length ? { preferences } : {}), ...(config.slack?.[name]?.replyMaxChars !== undefined ? { replyCap: config.slack[name]!.replyMaxChars } : {}) });
+    return charterPromptLayer({ role, charter: stored.charter, soul: stored.soul, soulVersion: stored.version, ...(notebook ? { notebook } : {}), ...(preferences?.length ? { preferences } : {}), replyCap: replyCapOf(stored.charter.replyMaxChars ?? config.slack?.[name]?.replyMaxChars) });
   };
   /** Bots whose Brain caller is not their owner (r4 N9.2): no memory writes for their sessions. */
   const ownerMismatch = new Set<string>();
@@ -881,6 +895,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       reconcile: async () => void (await reconcile()),
       reloadCharter,
       startsAllowed,
+      breakerHeld: (bot) => heldBots.has(bot),
       profileOf: (name) => profiles.get(bots.get(name)?.charterProfile ?? ""),
     };
     reconcileRef = reconcile;

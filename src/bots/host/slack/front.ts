@@ -9,7 +9,7 @@ import { bootstrapChannel } from "./channel.js";
 import { parseCommand, runCommand, type SlackCommandPorts } from "./commands.js";
 import { SlackMirrorRoute, deskBlocks, parseDeskAction } from "./desk-route.js";
 import { ConversationSessions, keyOfEvent } from "./conversations.js";
-import { NotebookStore } from "../notebook-store.js";
+import { NotebookStore, readPerson } from "../notebook-store.js";
 import { FileBotStore } from "../file-bot-store.js";
 import { notebookViewFor, renderNotebook } from "../../core/notebook.js";
 import { replyCapOf } from "../../core/charter-roles.js";
@@ -267,8 +267,24 @@ export class BotSlackFront {
     } catch {
       return false;
     }
+    // n5: from here until the session next goes idle a result turn is queued or running in it. Whatever the owner writes meanwhile
+    // runs after it, so the session is not in a live owner turn until that turn has ended.
+    this.resultInFlight.add(sessionId);
     this.conversations!.set(held.key, { ...held.row, live: false });
     return true;
+  }
+
+  /** Sessions with a result turn queued or running (not an owner Slack turn). Cleared by `turnEnded`. */
+  private readonly resultInFlight = new Set<string>();
+
+  /** The host saw this session go idle: the result turn (if any) is over. */
+  turnEnded(sessionId: string): void {
+    this.resultInFlight.delete(sessionId);
+  }
+
+  /** True only for a turn that came from the owner's own Slack message: the row says so and no result turn is in flight. */
+  isLive(sessionId: string): boolean {
+    return this.conversations?.ofSession(sessionId)?.row.live === true && !this.resultInFlight.has(sessionId);
   }
 
   /**
@@ -277,6 +293,12 @@ export class BotSlackFront {
    */
   async wakeChannel(text: string): Promise<void> {
     if (!this.conversations || !this.channelId) return;
+    // M5.1: a wake is a start of a session nobody asked for; with the breaker tripped it stays a ledger row (the routine's own run row).
+    const gate = this.context.startsAllowed?.(this.bot.entry.id, false);
+    if (gate && !gate.ok) {
+      this.context.log(`slack ${this.bot.entry.id}: a flagged result did not wake the channel session (${gate.reason})`);
+      return;
+    }
     const existing = this.sessionOf("channel");
     if (existing && this.deliverResult(existing, text)) return;
     const at = this.context.now().toISOString();
@@ -291,7 +313,7 @@ export class BotSlackFront {
   }
 
   /** The reply cap of this bot: the charter's (changed by the owner's click), else `bots.json`'s, else 700. */
-  private replyCap(): number {
+  replyCapNow(): number {
     let charterCap: number | undefined;
     try {
       charterCap = new FileBotStore(this.context.config.stateRoot).read(this.bot.entry.id)?.charter.replyMaxChars;
@@ -327,7 +349,7 @@ export class BotSlackFront {
 
   private async replyNow(sessionId: string, text: string, ask?: string): Promise<void> {
     if (this.conversations) {
-      const cap = this.replyCap();
+      const cap = this.replyCapNow();
       if ([...text].length > cap) throw new Error(`A reply is at most ${cap} characters: one point per message.`);
     }
     let record = this.store.session(sessionId);
@@ -471,7 +493,10 @@ export class BotSlackFront {
   private notebookLine(user: string, key: string): string {
     if (!this.notebook) return "";
     const person = key === `dm:${user}` ? user : undefined;
-    return `${renderNotebook(notebookViewFor(this.notebook.read(), person), 1_200)}\n\n`;
+    const notebook = `${renderNotebook(notebookViewFor(this.notebook.read(), person), 1_200)}\n\n`;
+    // m6: this person's preferences ride along only in their own DM, fresh each turn (the prompt layer reads them once, at start).
+    const preferences = person ? readPerson(sdkBotRoot(this.context.config.stateRoot, this.bot.entry.id), person)?.preferences : undefined;
+    return preferences?.length ? `${notebook}Preferences this person asked for:\n${preferences.map((line) => `- ${line.replace(/\s+/g, " ").trim()}`).join("\n")}\n\n` : notebook;
   }
 
   /** A click on a proposal card: the clicker's verified Slack email must be the owner's; the write happens here, in the host. */
@@ -575,7 +600,7 @@ export class BotSlackFront {
         try {
           this.context.host.agents.send(held.sessionId, `${this.notebookLine(input.user, conversation.key)}${payload.task}`, "queue");
           // n10: once anyone but the owner has written into a conversation it is no longer only the owner's; the flag never returns to true.
-          this.conversations.set(conversation.key, { sessionId: held.sessionId, owner: held.owner && conversation.owner, user: input.user, live: true });
+          this.conversations.set(conversation.key, { sessionId: held.sessionId, owner: held.owner && conversation.owner, user: input.user, live: !this.resultInFlight.has(held.sessionId) });
           this.store.putSession(held.sessionId, eventId);
           this.activeThreads.set(threadKey, held.sessionId);
           void this.watch(held.sessionId, eventId, record, threadKey);
@@ -748,7 +773,7 @@ export function slackFrontPlugin(options: SlackFrontOptions): SlackFrontPlugin {
       if (!sessionId) return undefined;
       for (const front of fronts.values()) {
         const held = front.conversations?.ofSession(sessionId);
-        if (held) return { key: held.key, owner: held.row.owner, live: held.row.live === true, ...(held.row.user ? { user: held.row.user } : {}) };
+        if (held) return { key: held.key, owner: held.row.owner, live: front.isLive(sessionId), ...(held.row.user ? { user: held.row.user } : {}) };
       }
       return undefined;
     },

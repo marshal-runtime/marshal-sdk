@@ -132,7 +132,12 @@ export interface CharterSessionInfo {
   /** Composer: its conversation. A composer without one (the channel session) counts as not the owner's. */
   conversation?: ConversationInfo;
   readRoots: readonly string[];
+  /** A dry test fire of a routine: it reads and answers, and writes nothing (M2.2). */
+  dryRun?: boolean;
 }
+
+/** What a dry run may not do: every call that writes or delivers. */
+const DRY_RUN_WRITES = new Set(["marshal.tool.remember", "marshal.tool.recordDecision", "marshal.bots.state.put", "marshal.bots.state.delete", "marshal.bots.kpis.report", "marshal.bots.channel.post", "marshal.bots.slack.reply", "marshal.bots.result.flag"]);
 
 /** A composer's named capabilities must all exist on the profile and be `low` risk (n1); the reasons, empty when fine. */
 export function composerCapabilityProblems(profile: { id: string; capabilities: ReadonlyMap<string, CapabilityRisk>; composerCapabilities: Iterable<string> }): string[] {
@@ -164,6 +169,7 @@ export function composerWriteAllowed(info: Pick<CharterSessionInfo, "role" | "co
  */
 export function decideCharterCall(info: CharterSessionInfo, name: string, input: Record<string, unknown> = {}, where: { nested?: boolean } = {}): Decision {
   if (NEVER_SERVED.has(name)) return deny(`${name} is never served to a bot session.`, "bot_never_served");
+  if (info.dryRun && DRY_RUN_WRITES.has(name)) return deny("A dry test run writes and delivers nothing.", "bot_dry_run");
   if (name.startsWith("marshal.bots.") && typeof input.bot === "string" && input.bot !== info.bot) return deny("A bot reaches only its own state and slice.", "bot_other_bot");
   if (name.startsWith("marshal.bots.state.")) {
     for (const field of ["key", "prefix"] as const) {

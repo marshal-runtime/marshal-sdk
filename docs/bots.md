@@ -193,10 +193,10 @@ A charter bot's composer session holds the bot tools; every other role holds onl
 | Tool | Who | What it does |
 | --- | --- | --- |
 | `marshal.bots.routines.propose` | composer | Validates a routine and runs one dry test fire (no delivery); stores nothing. |
-| `marshal.bots.routines.create` / `update` | composer | Live at once only in the owner's own live turn (the event record says owner and the conversation's sticky owner flag is still true, and the newest turn came from a Slack message). Otherwise it writes a V2 proposal and posts an Apply card. |
+| `marshal.bots.routines.create` / `update` | composer | Live at once only in the owner's own live turn (the event record says owner and the conversation's sticky owner flag is still true, and the session is in a turn that came from the owner's Slack message: while a worker's or routine's result turn is queued or running in it, the session is not live, and an owner message that arrives meanwhile does not make it so until that turn has ended). Otherwise it writes a V2 proposal and posts an Apply card. |
 | `marshal.bots.routines.pause` / `delete` / `list` | composer | Always allowed. |
-| `marshal.bots.workers.start` | composer | Starts a worker session with the worker table and a `<conversation>` excerpt. At most 3 at a time; `model` Opus needs a `why`. The result returns to the composer session that asked, as a non-live turn. |
-| `marshal.bots.kpis.propose` | composer | A KPI definition (or retire, or a target change) with one test value, as an Apply card. A measure is a `low`-risk capability, or routine-reported (`source: reported`, with `sampleSize` and evidence ids; a `primary` KPI keeps a capability measure where one exists). |
+| `marshal.bots.workers.start` | composer | Starts a worker session with the worker table and a `<conversation>` excerpt. At most 3 at a time, dry test runs included, counted by the host from what it launched; `model` Opus needs a `why`. The result returns to the composer session that asked, as a non-live turn. |
+| `marshal.bots.kpis.propose` | composer | A KPI definition (or retire, or a target change) with one test value, as an Apply card. A measure is a `low`-risk capability of the composer's own table (`composerCapabilities`; the test value is a call the composer could make itself, and the card shows the capability and its input), or routine-reported (`source: reported`, with `sampleSize` and evidence ids; a `primary` KPI keeps a capability measure where one exists). |
 | `marshal.bots.kpis.report` | tier1/tier2 routines | Writes a reported KPI row. |
 | `marshal.bots.soul.get` / `propose` / `revert` | get: every role; propose, revert: composer | The card shows the complete new text; 2,000 characters at most. |
 | `marshal.bots.replycap.propose` | composer | Raises the `slack.reply` cap (default 700, `replyMaxChars` in the charter) after the owner's click. |
@@ -205,7 +205,9 @@ Routines live in `<stateRoot>/bots/<bot>/host/routines/<id>.json`, are reconcile
 
 **Clicks.** Apply / Not yet / Revert buttons carry `prop:<proposalId>:apply|decline:<digest16>`. The Slack front handles them, never a session: the clicker's verified email must be the owner's, the digest must match the stored proposal, then V2's `apply(proposalId, digest, clicker)` (or `decline`) runs. Each applied change posts one line, such as `Soul updated (v4 → v5): why`.
 
-**Loop breaker.** Per bot at most 200 session starts a day and 40 an hour, counted once per session id across all kinds. After a trip, non-owner Slack starts and `workers.start` are held and the owner is told once an hour; the owner's own turns still run. Routine fires are counted but not held (the scheduler cannot be gated at prompt time); the limits above bound them.
+**Loop breaker.** Per bot at most 200 session starts a day and 40 an hour, counted once per session id across all kinds. After a trip, every start the bot did not get from its owner is held: non-owner Slack messages, `workers.start`, `routines.propose`'s dry run and the channel wake of a flagged result (which stays a log line). The bot's routine automations are switched off while it is tripped and back on when it clears. The owner is told once an hour; the owner's own turns still run. A dry test run may read and answer but writes and delivers nothing.
+
+A proposal or routine that is longer than one Slack message is posted in full in the thread under its card, never cut.
 
 ## What a bot session may do
 

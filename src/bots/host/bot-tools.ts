@@ -30,6 +30,8 @@ const slackText = (value: string) => escapeForSlack(value);
 export interface BotToolsOptions {
   config: BotsConfig;
   slack: () => SlackFrontPlugin | undefined;
+  /** M5.1: a bot whose breaker is tripped has its routine units switched off. */
+  held?: (bot: string) => boolean;
 }
 
 export interface BotToolsPlugin extends BotHostPlugin {
@@ -72,11 +74,24 @@ export function botToolsPlugin(options: BotToolsOptions): BotToolsPlugin {
     return held !== undefined && held.owner && held.live;
   };
 
+  /** What a card holds before the rest goes to its thread (Slack's text and section limits are 3,000 characters). */
+  const CARD_MAX = 2_400;
+  /** Posts `body`; when it does not fit one message the card says so and the complete text follows in its thread, never cut (M2.4). */
+  const postLong = async (front: NonNullable<ReturnType<typeof frontOf>>, body: string, blocksFor?: (text: string) => unknown[]): Promise<void> => {
+    if (body.length <= CARD_MAX) {
+      const text = slackText(body);
+      await front.postCard(text, blocksFor?.(text));
+      return;
+    }
+    const head = slackText(`${body.slice(0, 600)}…\n_This is longer than one message holds; the complete text is in the thread below (${body.length} characters)._`);
+    const card = await front.postCard(head, blocksFor?.(head));
+    for (let at = 0; at < body.length; at += 2_400) await front.postCardThread(card, body.slice(at, at + 2_400));
+  };
+
   const postCard = async (bot: string, body: string, proposal: { id: string; digest: string }, labels?: { apply: string; decline: string }): Promise<boolean> => {
     const front = frontOf(bot);
     if (!front?.ready) return false;
-    const trimmed = body.length > 2_800 ? `${body.slice(0, 2_799)}…` : body;
-    await front.postCard(slackText(trimmed), proposalBlocks(slackText(trimmed), proposal.id, proposal.digest, labels));
+    await postLong(front, body, (text) => proposalBlocks(text, proposal.id, proposal.digest, labels));
     return true;
   };
 
@@ -85,6 +100,8 @@ export function botToolsPlugin(options: BotToolsOptions): BotToolsPlugin {
     const risk = surface?.capabilities.get(capability);
     if (risk === undefined) throw new Error(`${capability} is not a capability of this bot's profile.`);
     if (risk !== "low") throw new Error(`${capability} is ${risk} risk; a KPI measure must be a low-risk capability.`);
+    // n1/M3: the test measurement is a call the composer could make itself, so only a capability of its own table can be proposed.
+    if (!surface?.composerCapabilities.has(capability)) throw new Error(`${capability} is not one of this bot's composer capabilities; a KPI test measure runs within the composer's table.`);
   };
 
   // ---- routines -----------------------------------------------------------------------------------------------
@@ -113,15 +130,34 @@ export function botToolsPlugin(options: BotToolsOptions): BotToolsPlugin {
   const describe = (routine: Omit<BotRoutine, "by" | "at" | "version">): string =>
     `*${routine.title}* (${routine.tier}) — ${[...(routine.schedules ?? []).map((schedule) => `cron ${schedule} ${routine.timezone ?? "UTC"}`), ...(routine.events ?? []).map((event) => `on ${event}`)].join(", ")}${routine.why ? `\n_Why:_ ${routine.why}` : ""}\n_Task (in full):_\n${routine.task}`;
 
+  /** Workers and dry runs launched and not yet seen finished, per bot; the cap counts these, not a list that shows a launch late. */
+  const active = new Set<string>();
+  const activeCount = (bot: string): number => {
+    for (const key of [...active]) {
+      const [owner, id] = key.split("\u0000") as [string, string];
+      const state = ctx().session(id)?.state;
+      if (owner === bot && state !== undefined && state !== "running") active.delete(key);
+    }
+    return [...active].filter((key) => key.startsWith(`${bot}\u0000`)).length;
+  };
+  /** The checks before any session start of the bot's own making: the breaker, then the cap shared by workers and dry runs. Synchronous with the launch that follows. */
+  const mayStart = (bot: string, what: string): void => {
+    const gate = ctx().startsAllowed?.(bot, false);
+    if (gate && !gate.ok) throw new Error(gate.reason);
+    if (activeCount(bot) >= MAX_WORKERS) throw new Error(`At most ${MAX_WORKERS} workers and test runs run at a time; wait for one to finish before ${what}.`);
+  };
+
   /** One dry test fire (M2.2): the routine's task as a session of its tier's role, labelled `dryRun`, nothing delivered from it. */
   const dryRun = (bot: string, routine: Omit<BotRoutine, "by" | "at" | "version">): string => {
     const c = ctx();
+    mayStart(bot, "another test run");
     const launched = c.host.agents.launch({
       task: routinePrompt(routine as BotRoutine, { dryRun: true }),
       idempotencyKey: `dry-${bot}-${routine.id}-${sha(routine.task, String(c.now().getTime())).slice(0, 12)}`,
       name: `${bot} dry run: ${routine.title}`,
       labels: { bot, botRole: ROUTINE_ROLE[routine.tier], dryRun: "1", ...(routine.taskCapabilities?.length ? { charterTask: routine.taskCapabilities.join(",") } : {}) },
     });
+    active.add(`${bot}\u0000${launched.id}`);
     return launched.id;
   };
 
@@ -133,7 +169,8 @@ export function botToolsPlugin(options: BotToolsOptions): BotToolsPlugin {
       const written = store.writeRoutine(bot, { ...record, by: store.read(bot)!.charter.owner });
       await c.reconcile?.();
       await refreshNotebook_(bot);
-      await frontOf(bot)?.postCard(slackText(`Routine added: ${describe(written)}`)).catch(() => undefined);
+      const front = frontOf(bot);
+      if (front) await postLong(front, `Routine added: ${describe(written)}`).catch((error) => c.log(`bot-tools ${bot}: the routine line did not post (${error instanceof Error ? error.message : String(error)})`));
       return { live: true, id: written.id };
     }
     const proposal = store.propose(bot, { kind: "routine", after: record, why, by: bot });
@@ -285,10 +322,7 @@ export function botToolsPlugin(options: BotToolsOptions): BotToolsPlugin {
       async run(call) {
         const { bot } = callerRole(call, ["composer"]);
         const c = ctx();
-        const gate = c.startsAllowed?.(bot, false);
-        if (gate && !gate.ok) throw new Error(gate.reason);
-        const running = c.host.sessions.list().filter((session) => session.labels?.bot === bot && session.labels?.botRole === "worker" && session.state === "running").length;
-        if (running >= MAX_WORKERS) throw new Error(`At most ${MAX_WORKERS} workers run at a time; wait for one to finish.`);
+        mayStart(bot, "another worker");
         const model = typeof call.input.model === "string" && call.input.model ? call.input.model : undefined;
         if (model && /opus/i.test(model) && (typeof call.input.why !== "string" || !call.input.why.trim())) throw new Error("An Opus worker needs a `why`: say why a smaller model will not do.");
         const task = text(call.input.task, "task");
@@ -301,6 +335,7 @@ export function botToolsPlugin(options: BotToolsOptions): BotToolsPlugin {
           ...(model ? { model } : {}),
           labels: { bot, botRole: "worker", ...(call.sessionId ? { workerOf: call.sessionId } : {}), ...(held ? { askedKey: held.key } : {}) },
         });
+        active.add(`${bot}\u0000${launched.id}`);
         return { workerId: launched.id };
       },
     },
@@ -360,7 +395,7 @@ export function botToolsPlugin(options: BotToolsOptions): BotToolsPlugin {
             kpi.measure = { capability, ...(measure.input ? { input: measure.input } : {}) };
             try {
               const value = parseKpiMeasurement(await ctx().host.invoke(capability, measure.input ?? {}));
-              testValue = `\n_Test value:_ ${value.value === null ? "none" : value.value} (sample ${value.sampleSize})`;
+              testValue = `\n_Measure:_ ${capability}(${JSON.stringify(measure.input ?? {})})\n_Test value:_ ${value.value === null ? "none" : value.value} (sample ${value.sampleSize})`;
             } catch (error) {
               throw new Error(`The test measurement failed: ${error instanceof Error ? error.message : String(error)}`);
             }
@@ -473,7 +508,7 @@ export function botToolsPlugin(options: BotToolsOptions): BotToolsPlugin {
       try {
         const proposal = store.readProposal(bot, proposalId);
         if (!proposal) return { ok: false, line: "That card is no longer current." };
-        if (!proposal.digest.startsWith(digest)) return { ok: false, line: "That card does not match what was proposed; nothing was changed." };
+        if (digest.length < 16 || proposal.digest.slice(0, 16) !== digest) return { ok: false, line: "That card does not match what was proposed; nothing was changed." };
         const before = store.read(bot)!;
         if (action === "decline") {
           store.decline(bot, proposalId, { clicker: clickerEmail });
@@ -521,6 +556,10 @@ export function botToolsPlugin(options: BotToolsOptions): BotToolsPlugin {
   const onSessionEvent: BotHostPlugin["onSessionEvent"] = (type, payload, session, c) => {
     const bot = session.labels?.bot;
     const role = session.labels?.botRole;
+    if (bot && type === "session.idle") {
+      active.delete(`${bot}\u0000${session.id}`);
+      frontOf(bot)?.turnEnded(session.id);
+    }
     if (!bot || type !== "session.idle" || session.labels?.dryRun === "1") return;
     if (role !== "worker" && !String(role).startsWith("routine-tier")) return;
     const front = frontOf(bot);
@@ -567,7 +606,7 @@ export function botToolsPlugin(options: BotToolsOptions): BotToolsPlugin {
           signature,
           role: ROUTINE_ROLE[routine.tier],
           labels,
-          input: { name: `${botId} routine ${routine.id}`, prompt: routinePrompt(routine), ...trigger, enabled: enabled && routine.paused !== true } as PluginUnit["input"],
+          input: { name: `${botId} routine ${routine.id}`, prompt: routinePrompt(routine), ...trigger, enabled: enabled && routine.paused !== true && options.held?.(botId) !== true && context?.breakerHeld?.(botId) !== true } as PluginUnit["input"],
         }),
       );
     }

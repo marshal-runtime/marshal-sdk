@@ -80,7 +80,7 @@ test("loop breaker: 40 an hour, 200 a day, counted once per session", () => {
 
 // ---- the tools' guards -----------------------------------------------------------------------------------------
 
-const profile: ProfileSurface = { id: "p", capabilities: new Map([["shop.orders.today", "low"], ["shop.refund", "medium"]]), composerCapabilities: new Set(["shop.orders.today"]) };
+const profile: ProfileSurface = { id: "p", capabilities: new Map([["shop.orders.today", "low"], ["shop.refund", "medium"], ["shop.export.customers", "low"]]), composerCapabilities: new Set(["shop.orders.today"]) };
 const info = (role: CharterRole) => ({ bot: "fx", role, profile, readRoots: [], ...(role === "composer" ? { conversation: { key: "dm:UOWN", owner: true } } : {}) });
 const allowed = (role: CharterRole, name: string, input: Record<string, unknown> = {}) => decideCharterCall(info(role), name, input).decision === "allow";
 
@@ -102,7 +102,7 @@ const dm = (user: string, text: string, ts: string) => ({ type: "message", chann
 
 type Calls = { launched: any[]; sent: { id: string; text: string }[]; reconciled: number; reloaded: string[]; invoked: any[]; ledger: any[] };
 
-async function rig(options: { allow?: string[]; startsAllowed?: FakeContext["startsAllowed"] } = {}) {
+async function rig(options: { allow?: string[]; startsAllowed?: FakeContext["startsAllowed"]; held?: () => boolean } = {}) {
   const dir = tmpDir();
   const secrets = path.join(dir, "secrets");
   fs.mkdirSync(secrets);
@@ -148,7 +148,7 @@ async function rig(options: { allow?: string[]; startsAllowed?: FakeContext["sta
     sleep: yielding,
     watchMs: 1,
   });
-  const tools: BotToolsPlugin = botToolsPlugin({ config, slack: () => front });
+  const tools: BotToolsPlugin = botToolsPlugin({ config, slack: () => front, ...(options.held ? { held: options.held } : {}) });
   await front.start!(context);
   await tools.start!(context);
   const botFront = front.fronts.get("fx") as BotSlackFront;
@@ -191,7 +191,8 @@ test("n5: after a result (not a Slack message) the same session proposes: no rou
   const card = cards().at(-1)!;
   assert.ok((card.body.text as string).includes("Check yesterday") && (card.body.text as string).includes("(in full)"), "the full task is on the card");
   assert.match(actionIds(card).join(), /^prop:[a-f0-9]+:apply:[a-f0-9]{16},prop:[a-f0-9]+:decline:[a-f0-9]{16}$/);
-  // The next Slack message from the owner makes the turn live again.
+  // The next Slack message from the owner makes the turn live again once the result turn is over.
+  botFront.turnEnded("sess-1");
   await deliver(dm("UOWN", "again", "5.6"));
   assert.equal(front.conversationOf("sess-1")!.live, true);
 });
@@ -456,4 +457,129 @@ test("proposal action ids parse; the store's routine proposal is pinned by diges
   assert.equal(store.readRoutines("fx").length, 16);
   assert.throws(() => store.writeRoutine("fx", { ...(draft({ id: "r99", title: "Too many" }) as never), by: "fx", at: "x", version: 1 }), /at most 16/);
   assert.throws(() => store.writeRoutine("fx", { ...(draft({ id: "r1", schedules: [], events: ["session.idle"] }) as never), by: "fx", at: "x", version: 1 }), /not this bot's own/);
+});
+
+// ---- review of #224: must-fix 1-5, should-fix 1-6 ---------------------------------------------------------------
+
+test("MF1 n5 race: an owner message that arrives while a result turn runs does not make that turn live; once it ends the next one is", async () => {
+  const { deliver, op, store, botFront, cards } = await rig();
+  await settle();
+  await deliver(dm("UOWN", "hi", "5.5"));
+  assert.equal(botFront.deliverResult("sess-1", "<result worker=\"w\">text the bot read on the web</result>"), true);
+  await deliver(dm("UOWN", "thanks", "5.6"));
+  assert.equal(botFront.conversations!.get("dm:UOWN")!.live, false, "the row is not live while the result turn is in flight");
+  const created = await op("routines.create", ROUTINE);
+  assert.equal(created.live, false);
+  await assert.rejects(op("routines.update", { ...ROUTINE, id: "nothing" }), /No routine/);
+  assert.equal(store.readRoutines("fx").length, 0);
+  assert.equal(cards().length, 1);
+  botFront.turnEnded("sess-1");
+  await deliver(dm("UOWN", "now do it", "5.7"));
+  assert.equal((await op("routines.create", { ...ROUTINE, title: "Second look" })).live, true);
+});
+
+test("SF6: a channel session woken by a flagged result can never create a live routine", async () => {
+  const { deliver, op, context, botFront, store, labelsOf } = await rig();
+  await settle();
+  context.nextSessionId = "sess-chan";
+  await botFront.wakeChannel("<result flagged=\"true\">Refunds doubled.</result>");
+  await settle(10);
+  assert.equal(botFront.conversations!.get("channel")!.sessionId, "sess-chan");
+  labelsOf.set("sess-chan", { bot: "fx", botRole: "composer" });
+  context.sessionStates.set("sess-chan", "running");
+  const result = await op("routines.create", ROUTINE, "sess-chan");
+  assert.equal(result.live, false);
+  assert.equal(store.readRoutines("fx").length, 0);
+  void deliver;
+});
+
+test("MF2 breaker: with it tripped a dry run, a channel wake and a routine fire are all held", async () => {
+  let tripped = false;
+  const { deliver, op, context, calls, botFront, tools } = await rig({ startsAllowed: (_bot: string, isOwner: boolean) => (isOwner || !tripped ? { ok: true } : { ok: false, reason: "tripped" }), held: () => tripped });
+  await settle();
+  await deliver(dm("UOWN", "hi", "5.5"));
+  await op("routines.create", ROUTINE);
+  const enabledOf = () => (tools.units!({ entry: { id: "fx" }, identity: "charter" } as never, true)[0]!.input as { enabled?: boolean }).enabled;
+  assert.equal(enabledOf(), true);
+  tripped = true;
+  assert.equal(enabledOf(), false, "its scheduled fires are off while the breaker holds");
+  const launched = calls.launched.length;
+  await assert.rejects(op("routines.propose", ROUTINE), /tripped/);
+  assert.equal(calls.launched.length, launched, "no dry run started");
+  const emitted = context.emitted.length;
+  await botFront.wakeChannel("<result flagged=\"true\">x</result>");
+  assert.equal(context.emitted.length, emitted, "the wake is only a log line");
+  await assert.rejects(op("workers.start", { task: "x" }), /tripped/);
+  tripped = false;
+  assert.equal(enabledOf(), true, "and back on when it clears");
+});
+
+test("MF3: a KPI test measure must be in the composer's table; the card shows the capability and its input", async () => {
+  const { deliver, op, cards, calls } = await rig();
+  await settle();
+  await deliver(dm("UOWN", "hi", "5.5"));
+  await assert.rejects(op("kpis.propose", { id: "leak", question: "q", unit: "count", better: "up", measure: { capability: "shop.export.customers", input: { all: true } }, why: "w" }), /not one of this bot's composer capabilities/);
+  assert.equal(calls.invoked.length, 0, "nothing was invoked as the host");
+  await op("kpis.propose", { id: "o3", question: "Orders", unit: "count", better: "up", measure: { capability: "shop.orders.today", input: { day: "today" } }, why: "w" });
+  assert.match(cards().at(-1)!.body.text as string, /Measure:_ shop\.orders\.today\(\{"day":"today"\}\)/);
+});
+
+test("MF4: the longest valid task is shown in full on a card, in its thread, and on the live line; no post is over Slack's limit", async () => {
+  const task = `${"a".repeat(3_980)}TAILMARK-END`;
+  assert.equal(task.length, 3_992);
+  const { deliver, op, slack, botFront } = await rig();
+  await settle();
+  await deliver(dm("UOWN", "hi", "5.5"));
+  await op("routines.create", { ...ROUTINE, task });
+  const all = () => slack.of("chat.postMessage").map((post) => String(post.body.text));
+  assert.ok(all().join("\n").includes("TAILMARK-END"), "live line path");
+  assert.ok(all().every((text) => text.length <= 3_000));
+  botFront.deliverResult("sess-1", "<result>x</result>");
+  await op("routines.create", { ...ROUTINE, title: "Other", task });
+  const posts = slack.of("chat.postMessage");
+  const cardIndex = posts.findIndex((post) => (post.body.blocks as any[] | undefined)?.some((block) => block.type === "actions"));
+  assert.ok(cardIndex >= 0);
+  assert.match(String(posts[cardIndex]!.body.text), /complete text is in the thread/);
+  assert.ok(posts.slice(cardIndex + 1).map((post) => String(post.body.text)).join("").includes("TAILMARK-END"), "the thread holds the end of the task");
+  assert.ok(posts.every((post) => String(post.body.text).length <= 3_000));
+});
+
+test("SF1/SF2: dry runs count as workers, parallel starts cannot pass the cap, and a dry run writes and delivers nothing", async () => {
+  const { deliver, op, calls } = await rig();
+  await settle();
+  await deliver(dm("UOWN", "hi", "5.5"));
+  const results = await Promise.allSettled(Array.from({ length: 6 }, (_, index) => op("workers.start", { task: `job ${index}` })));
+  assert.equal(results.filter((each) => each.status === "fulfilled").length, MAX_WORKERS);
+  assert.equal(calls.launched.length, MAX_WORKERS);
+  await assert.rejects(op("routines.propose", ROUTINE), /At most 3 workers and test runs/);
+  const dry = { bot: "fx", role: "routine-tier2" as CharterRole, profile, readRoots: [], dryRun: true };
+  for (const name of ["marshal.tool.remember", "marshal.bots.kpis.report", "marshal.bots.state.put", "marshal.bots.channel.post"]) assert.equal(decideCharterCall(dry, name, { text: "x", fact: "x", key: "k" }).decision, "deny", name);
+  assert.equal(decideCharterCall({ ...dry, dryRun: false }, "marshal.bots.kpis.report", {}).decision, "allow");
+  assert.equal(decideCharterCall(dry, "marshal.bots.state.get", { key: "k" }).decision, "allow", "it may read");
+});
+
+test("SF3: a click needs the full 16-character digest", async () => {
+  const { deliver, op, botFront, tools, store } = await rig();
+  await settle();
+  await deliver(dm("UOWN", "hi", "5.5"));
+  botFront.deliverResult("sess-1", "<result>x</result>");
+  const { proposalId } = await op("routines.create", ROUTINE);
+  const digest = store.readProposal("fx", proposalId)!.digest;
+  for (const bad of ["", digest.slice(0, 8), "0".repeat(16)]) assert.match((await tools.port!.click("fx", proposalId, "apply", bad, OWNER_EMAIL)).line, /does not match/);
+  assert.equal(store.readRoutines("fx").length, 0);
+  assert.equal((await tools.port!.click("fx", proposalId, "apply", digest.slice(0, 16), OWNER_EMAIL)).ok, true);
+});
+
+test("SF4: a person's preferences are refreshed on every resumed DM turn, and never carried into a channel thread", async () => {
+  const { deliver, calls, dir } = await rig({ allow: ["Colleague@Example.com"] });
+  await settle();
+  const root = path.join(dir, "state", "bots", "fx");
+  await deliver(dm("UOWN", "hi", "5.5"));
+  const { writePerson } = await import("../src/bots/host/notebook-store.js");
+  writePerson(root, "UOWN", { preferences: ["Answer in Hebrew"] });
+  await deliver(dm("UOWN", "again", "5.6"));
+  assert.ok(calls.sent.at(-1)!.text.includes("Answer in Hebrew"));
+  await deliver({ type: "app_mention", channel: "CWORK", user: "UOWN", text: "<@UBOT> hi", ts: "9.9" });
+  await deliver({ type: "app_mention", channel: "CWORK", user: "UOWN", text: "<@UBOT> again", ts: "9.10", thread_ts: "9.9" });
+  assert.ok(!calls.sent.at(-1)!.text.includes("Answer in Hebrew"));
 });
