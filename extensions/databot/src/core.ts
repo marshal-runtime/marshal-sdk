@@ -244,9 +244,10 @@ export function createDatabot(context: Context, deps: Deps, engine?: EngineDeps)
   const engineBigQuery = async (sql: string): Promise<{ ok: true; rows: Row[]; bytes: number } | { ok: false; refused: string }> => {
     try {
       const dry = await engine!.bigquery(sql, { dryRun: true });
+      if (!dry.statementType) return { ok: false, refused: "BigQuery was not read: the dry run gave no statement type, so the read-only check cannot run." };
       // The same gate as the host build, on the engine's dry run: the engine's own guard answers SELECT-only, databot keeps the table allow-list.
       const verdict = gateDryRun(
-        { statistics: { query: { statementType: dry.statementType ?? "SELECT", referencedTables: dry.referencedTables, totalBytesProcessed: String(dry.bytes) } } },
+        { statistics: { query: { statementType: dry.statementType, referencedTables: dry.referencedTables, totalBytesProcessed: String(dry.bytes) } } },
         { regionViews: false },
       );
       if (!verdict.ok) return verdict;
@@ -576,7 +577,12 @@ export function createDatabot(context: Context, deps: Deps, engine?: EngineDeps)
       }
     },
   };
-  return { capabilityProviders: [provider], bot, descriptors, call: (name: string, input: Row) => byName.get(name)!.handler(input) };
+  return { capabilityProviders: [provider], bot, descriptors, call: (name: string, input: Row) => {
+      const capability = byName.get(name);
+      if (!capability) throw new Error(`Unknown capability "${name}".`);
+      return capability.handler(input);
+    },
+  };
 }
 
 export const CAPABILITY_NAMES = [

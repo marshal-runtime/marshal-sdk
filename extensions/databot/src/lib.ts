@@ -213,6 +213,7 @@ export type StateGeneration = string | number;
 export interface StatePort {
   get(key: string): Promise<{ value: unknown; generation: StateGeneration } | undefined>;
   put(key: string, value: unknown, generation?: StateGeneration | null): Promise<StateGeneration>;
+  /** The full keys under the prefix, with no suffix added (`ext/incidents/<id>`), sorted: what `BotState.list` returns. `readIncidents` reads nothing if a bucket adapter returns anything else. */
   list(prefix: string): Promise<string[]>;
 }
 
