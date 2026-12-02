@@ -70,7 +70,15 @@ interface TableRef {
   tableId?: string;
 }
 
-function tableAllowed(ref: TableRef): string | undefined {
+export interface GateOptions {
+  /**
+   * Whether `region-*` INFORMATION_SCHEMA views are allowed (default true: the Coder host reads them with a login that may).
+   * The engine build turns them off: its Google login is granted the pipeline dataset only, so a region view could never run.
+   */
+  regionViews?: boolean;
+}
+
+function tableAllowed(ref: TableRef, options: GateOptions): string | undefined {
   const label = `${ref.projectId ?? "?"}.${ref.datasetId ?? "?"}.${ref.tableId ?? "?"}`;
   if (ref.projectId !== BQ_PROJECT) return `table ${label} is outside project ${BQ_PROJECT}`;
   const dataset = ref.datasetId ?? "";
@@ -79,7 +87,7 @@ function tableAllowed(ref: TableRef): string | undefined {
   if (table.startsWith("INFORMATION_SCHEMA.") || table === "INFORMATION_SCHEMA") {
     if (!view || !(ALLOWED_INFORMATION_SCHEMA as readonly string[]).includes(view)) return `INFORMATION_SCHEMA view ${table} is not allowed (${ALLOWED_INFORMATION_SCHEMA.join(", ")} are)`;
     // Region views come as {datasetId: "region-us"}; a dataset's own views as {datasetId: "infra_pipeline_tables"}.
-    if (dataset === PIPELINE_DATASET || /^region-[a-z0-9-]+$/.test(dataset)) return undefined;
+    if (dataset === PIPELINE_DATASET || (options.regionViews !== false && /^region-[a-z0-9-]+$/.test(dataset))) return undefined;
     return `INFORMATION_SCHEMA view ${table} of dataset ${dataset} is not allowed`;
   }
   if (dataset === PIPELINE_DATASET && table) return undefined;
@@ -87,7 +95,7 @@ function tableAllowed(ref: TableRef): string | undefined {
 }
 
 /** The dry run's answer (a BigQuery job resource), judged. The only place the gate's rules live. */
-export function gateDryRun(job: unknown): GateResult {
+export function gateDryRun(job: unknown, options: GateOptions = {}): GateResult {
   const resource = (job && typeof job === "object" ? job : {}) as Record<string, any>;
   const query = resource.statistics?.query as Record<string, any> | undefined;
   if (!query) return { ok: false, refused: "the dry run returned no query statistics" };
@@ -103,7 +111,7 @@ export function gateDryRun(job: unknown): GateResult {
     return { ok: false, refused: `the statement references ${query.referencedTables.length} tables; at ${MAX_REFERENCED_TABLES} or more BigQuery's list is incomplete` };
   }
   for (const ref of query.referencedTables as TableRef[]) {
-    const problem = tableAllowed(ref);
+    const problem = tableAllowed(ref, options);
     if (problem) return { ok: false, refused: problem };
   }
   const bytes = Number(query.totalBytesProcessed ?? resource.statistics?.totalBytesProcessed ?? Number.NaN);
@@ -169,6 +177,74 @@ export class BotState {
   }
 }
 
+/** What the incident code needs of a state store: the file-backed {@link BotState} (sync) and the engine's port (async) both fit. */
+export interface StateStore {
+  get<T = unknown>(key: string): T | undefined | Promise<T | undefined>;
+  put(key: string, value: unknown): void | Promise<void>;
+  list(prefix: string): string[] | Promise<string[]>;
+}
+
+/** A write whose precondition no longer holds: another run changed the key since this one read it. */
+export class StateConflictError extends Error {
+  readonly code = "state-conflict";
+  constructor(key: string) {
+    super(`state conflict on ${key}: it changed since it was read`);
+    this.name = "StateConflictError";
+  }
+}
+
+/** The engine's Airflow reader answered 403 (or threw this): the login has no Airflow grant. */
+export class NotGrantedError extends Error {
+  readonly code = "not-granted";
+  constructor(message = "not-granted") {
+    super(message);
+    this.name = "NotGrantedError";
+  }
+}
+
+/** A generation of a stored object as the port reports it. `null` as a precondition means "the key must not exist". */
+export type StateGeneration = string | number;
+
+/**
+ * The engine's state port (the records bucket on zyg-agents): generation-conditional writes. `put` with a generation
+ * must throw {@link StateConflictError} when the stored one differs (`null`: when the key exists); without one it writes
+ * unconditionally. Every `put` returns the new generation.
+ */
+export interface StatePort {
+  get(key: string): Promise<{ value: unknown; generation: StateGeneration } | undefined>;
+  put(key: string, value: unknown, generation?: StateGeneration | null): Promise<StateGeneration>;
+  list(prefix: string): Promise<string[]>;
+}
+
+/**
+ * A {@link StateStore} over the port. Each key's generation is remembered from this run's last read or write and sent
+ * with the next write of that key, so two units that both read an incident and both write it do not overwrite each
+ * other (the second gets a {@link StateConflictError}); a key this run never read is written unconditionally.
+ */
+export function portStore(port: StatePort): StateStore {
+  const seen = new Map<string, StateGeneration | null>();
+  return {
+    async get<T>(key: string): Promise<T | undefined> {
+      const found = await port.get(key);
+      seen.set(key, found ? found.generation : null);
+      return found?.value as T | undefined;
+    },
+    async put(key: string, value: unknown): Promise<void> {
+      const generation = await port.put(key, value, seen.get(key));
+      seen.set(key, generation);
+    },
+    list: (prefix) => port.list(prefix),
+  };
+}
+
+/** Where a closed incident's finding goes and where the coverage KPI reads findings from. */
+export interface FindingsSink {
+  append(line: FindingLine): void | Promise<void>;
+  read(): FindingLine[] | Promise<FindingLine[]>;
+  /** The human-readable report, rewritten on each close; a sink with no place for it leaves this out. */
+  writeReport?(text: string): void | Promise<void>;
+}
+
 // ---- incidents ----------------------------------------------------------------------------------------------
 
 export type IncidentState = "pending" | "open" | "queued" | "closed" | "stale";
@@ -211,6 +287,16 @@ export function incidentsIn(state: BotState): Incident[] {
     .filter((incident): incident is Incident => Boolean(incident));
 }
 
+/** The incident book of any store: {@link incidentsIn} for a store that may answer later. */
+export async function readIncidents(state: StateStore): Promise<Incident[]> {
+  const found: Incident[] = [];
+  for (const key of await state.list(INCIDENT_PREFIX)) {
+    const incident = await state.get<Incident>(key);
+    if (incident) found.push(incident);
+  }
+  return found;
+}
+
 /** Investigations that hold a slot: started (open) or waiting to be re-emitted (pending). */
 export const activeCount = (incidents: readonly Incident[]) => incidents.filter((incident) => incident.state === "open" || incident.state === "pending").length;
 
@@ -230,13 +316,13 @@ export interface OpenInput {
 export type OpenResult = { ok: true; incidentId: string; state: IncidentState; queued?: boolean; pending?: boolean; note?: string } | { ok: false; error: string };
 
 /** Starts the oldest queued incident while a slot is free. Returns the id it started, if any. */
-async function startNextQueued(state: BotState, emit: Emit, now: () => Date): Promise<string | undefined> {
-  const all = incidentsIn(state);
+async function startNextQueued(state: StateStore, emit: Emit, now: () => Date): Promise<string | undefined> {
+  const all = await readIncidents(state);
   const next = all.filter((candidate) => candidate.state === "queued").sort((a, b) => String(a.queuedAt).localeCompare(String(b.queuedAt)))[0];
   if (!next || activeCount(all) >= MAX_OPEN_INVESTIGATIONS) return undefined;
   const pending: Incident = { ...next, state: "pending" };
   delete pending.queuedAt;
-  state.put(incidentKey(next.id), pending);
+  await state.put(incidentKey(next.id), pending);
   await emitAndMark(state, pending, emit, now);
   return next.id;
 }
@@ -245,14 +331,14 @@ async function startNextQueued(state: BotState, emit: Emit, now: () => Date): Pr
  * Frees the slots of open incidents past their lease (state `stale`, no diagnosis) and starts queued ones in their
  * place. Called by `open`, `close` and the watcher's `sweep`, so a stuck slot is freed at the next watcher run at the latest.
  */
-export async function expireStale(state: BotState, emit: Emit, now: () => Date): Promise<string[]> {
+export async function expireStale(state: StateStore, emit: Emit, now: () => Date): Promise<string[]> {
   const at = now();
   const expired: string[] = [];
-  for (const incident of incidentsIn(state)) {
+  for (const incident of await readIncidents(state)) {
     if (incident.state !== "open") continue;
     const since = Date.parse(incident.openedAt ?? incident.createdAt);
     if (Number.isFinite(since) && at.getTime() - since > INCIDENT_LEASE_MS) {
-      state.put(incidentKey(incident.id), { ...incident, state: "stale", staleAt: at.toISOString() } satisfies Incident);
+      await state.put(incidentKey(incident.id), { ...incident, state: "stale", staleAt: at.toISOString() } satisfies Incident);
       expired.push(incident.id);
     }
   }
@@ -265,8 +351,13 @@ export async function expireStale(state: BotState, emit: Emit, now: () => Date):
  * as `stale`. `databot.incidents.list` answers from this, so a `low` (chat-reachable) read never starts an investigation.
  */
 export function incidentsView(state: BotState, now: () => Date): Incident[] {
+  return viewOf(incidentsIn(state), now);
+}
+
+/** {@link incidentsView} over incidents already read. */
+export function viewOf(incidents: readonly Incident[], now: () => Date): Incident[] {
   const at = now();
-  return incidentsIn(state).map((incident) => {
+  return incidents.map((incident) => {
     if (incident.state !== "open") return incident;
     const since = Date.parse(incident.openedAt ?? incident.createdAt);
     return Number.isFinite(since) && at.getTime() - since > INCIDENT_LEASE_MS ? { ...incident, state: "stale" } : incident;
@@ -274,10 +365,10 @@ export function incidentsView(state: BotState, now: () => Date): Incident[] {
 }
 
 /** Writes the incident, then emits the event; an emit that fails leaves it `pending` for the next watcher run. */
-export async function openIncident(state: BotState, input: OpenInput, emit: Emit, now: () => Date): Promise<OpenResult> {
+export async function openIncident(state: StateStore, input: OpenInput, emit: Emit, now: () => Date): Promise<OpenResult> {
   if (!INCIDENT_ID.test(input.incidentId)) return { ok: false, error: "incidentId must be lowercase letters, digits, '.', '_' or '-' (at most 64)" };
   await expireStale(state, emit, now);
-  const existing = state.get<Incident>(incidentKey(input.incidentId));
+  const existing = await state.get<Incident>(incidentKey(input.incidentId));
   if (input.reemit) {
     if (!existing) return { ok: false, error: `no incident ${input.incidentId}` };
     if (existing.state !== "pending") return { ok: false, error: `incident ${input.incidentId} is ${existing.state}, not pending` };
@@ -293,21 +384,21 @@ export async function openIncident(state: BotState, input: OpenInput, emit: Emit
     ...(input.since ? { since: input.since } : {}),
     createdAt: now().toISOString(),
   };
-  if (activeCount(incidentsIn(state)) >= MAX_OPEN_INVESTIGATIONS) {
-    state.put(incidentKey(incident.id), { ...incident, state: "queued", queuedAt: incident.createdAt } satisfies Incident);
+  if (activeCount(await readIncidents(state)) >= MAX_OPEN_INVESTIGATIONS) {
+    await state.put(incidentKey(incident.id), { ...incident, state: "queued", queuedAt: incident.createdAt } satisfies Incident);
     return { ok: true, incidentId: incident.id, state: "queued", queued: true };
   }
-  state.put(incidentKey(incident.id), incident);
+  await state.put(incidentKey(incident.id), incident);
   return emitAndMark(state, incident, emit, now);
 }
 
-async function emitAndMark(state: BotState, incident: Incident, emit: Emit, now: () => Date): Promise<OpenResult> {
+async function emitAndMark(state: StateStore, incident: Incident, emit: Emit, now: () => Date): Promise<OpenResult> {
   try {
     await emit(INCIDENT_EVENT, { incidentId: incident.id });
   } catch (error) {
     return { ok: true, incidentId: incident.id, state: "pending", pending: true, note: `the event was not emitted (${(error as Error).message.slice(0, 200)}); the next watcher run re-emits it` };
   }
-  state.put(incidentKey(incident.id), { ...incident, state: "open", openedAt: now().toISOString() } satisfies Incident);
+  await state.put(incidentKey(incident.id), { ...incident, state: "open", openedAt: now().toISOString() } satisfies Incident);
   return { ok: true, incidentId: incident.id, state: "open" };
 }
 
@@ -347,6 +438,21 @@ export interface FindingLine {
   fix: string;
   confidence: string;
   evidence: { kind: string; ref: string }[];
+}
+
+/** The findings of a host that keeps them in a folder (`<outDir>/findings.jsonl`, and the report beside it). */
+export function fileFindings(outDir: string): FindingsSink {
+  return {
+    append: (line) => {
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.appendFileSync(path.join(outDir, "findings.jsonl"), `${JSON.stringify(line)}\n`);
+    },
+    read: () => readFindings(outDir),
+    writeReport: (text) => {
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(path.join(outDir, "report.md"), text);
+    },
+  };
 }
 
 export function readFindings(outDir: string): FindingLine[] {
@@ -395,14 +501,15 @@ export function reportOf(incidents: readonly Incident[], now: Date): string {
 
 /** Writes the diagnosis, appends the finding, rewrites the report, then starts the oldest queued incident. */
 export async function closeIncident(
-  state: BotState,
-  outDir: string,
+  state: StateStore,
+  findings: string | FindingsSink,
   incidentId: string,
   rawDiagnosis: unknown,
   emit: Emit,
   now: () => Date,
 ): Promise<CloseResult> {
-  const incident = state.get<Incident>(incidentKey(incidentId));
+  const sink = typeof findings === "string" ? fileFindings(findings) : findings;
+  const incident = await state.get<Incident>(incidentKey(incidentId));
   if (!incident) return { ok: false, error: `no incident ${incidentId}` };
   if (incident.state === "closed") return { ok: false, error: `incident ${incidentId} is already closed` };
   if (incident.state === "queued") return { ok: false, error: `incident ${incidentId} is queued and has not been investigated` };
@@ -413,8 +520,7 @@ export async function closeIncident(
     return { ok: false, error: (error as Error).message };
   }
   const at = now().toISOString();
-  state.put(incidentKey(incidentId), { ...incident, state: "closed", closedAt: at, diagnosis } satisfies Incident);
-  fs.mkdirSync(outDir, { recursive: true });
+  await state.put(incidentKey(incidentId), { ...incident, state: "closed", closedAt: at, diagnosis } satisfies Incident);
   const line: FindingLine = {
     at,
     incidentId,
@@ -426,10 +532,10 @@ export async function closeIncident(
     confidence: diagnosis.confidence,
     evidence: diagnosis.evidence,
   };
-  fs.appendFileSync(path.join(outDir, "findings.jsonl"), `${JSON.stringify(line)}\n`);
+  await sink.append(line);
   await expireStale(state, emit, now);
   const started = await startNextQueued(state, emit, now);
-  fs.writeFileSync(path.join(outDir, "report.md"), reportOf(incidentsIn(state), now()));
+  await sink.writeReport?.(reportOf(await readIncidents(state), now()));
   return started ? { ok: true, incidentId, started } : { ok: true, incidentId };
 }
 
