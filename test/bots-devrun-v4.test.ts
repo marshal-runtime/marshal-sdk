@@ -167,12 +167,12 @@ function charterRoot(prefix: string) {
   return { root, config };
 }
 
-async function slackHost(config: ReturnType<typeof charterRoot>["config"]) {
+async function slackHost(config: ReturnType<typeof charterRoot>["config"], extra: { breakerRecheckMs?: number } = {}) {
   const slack = new FakeSlack();
   const sockets: FakeSocket[] = [];
   const front: SlackFrontPlugin = slackFrontPlugin({ settingsOf: (bot) => config.slack?.[bot], memoryFilter: false, ports: hostCommandPorts, transport: slack.transport, connect: () => (sockets.push(new FakeSocket()), sockets.at(-1)!), watchMs: 20 });
   const seen = { turns: [] as Turn[] };
-  const botHost = await createBotHost({ config, query: scriptedModel(seen), kit: false, startScheduler: false, env: {}, plugins: [front, botToolsPlugin({ config, slack: () => front })] });
+  const botHost = await createBotHost({ config, query: scriptedModel(seen), kit: false, startScheduler: false, env: {}, ...extra, plugins: [front, botToolsPlugin({ config, slack: () => front })] });
   for (let index = 0; index < 100 && !sockets[0]; index += 1) await new Promise((resolve) => setTimeout(resolve, 50));
   assert.ok(sockets[0], "the front connected");
   await settle(10);
@@ -211,21 +211,40 @@ test("SF5: after the owner raises the reply cap by click, a new session's prompt
   }
 });
 
-test("MF2 at host level: when a bot's session starts reach the limit its routine automations are switched off, and on again when the window clears", async () => {
+test("MF2 at host level: tripped turns a bot's routines off, a restart while tripped keeps them off, clearing turns them on again, and the owner's pause still wins", async () => {
   const { root, config } = charterRoot("v4-held-");
-  const startsDir = path.join(root, "state", "bots", "devbot", "host");
-  fs.mkdirSync(startsDir, { recursive: true });
+  const startsFile = path.join(root, "state", "bots", "devbot", "host", "session-starts.json");
+  fs.mkdirSync(path.dirname(startsFile), { recursive: true });
   const nowIso = new Date().toISOString();
-  fs.writeFileSync(path.join(startsDir, "session-starts.json"), JSON.stringify(Array.from({ length: 39 }, (_, index) => ({ id: `old-${index}`, at: nowIso }))));
-  const { botHost, say } = await slackHost(config);
+  fs.writeFileSync(startsFile, JSON.stringify(Array.from({ length: 39 }, (_, index) => ({ id: `old-${index}`, at: nowIso }))));
+  const enabledOf = (botHost: Awaited<ReturnType<typeof slackHost>>["botHost"], source: string) => (botHost.host.automations.list().find((each) => each.labels?.botSource === source) as { enabled?: boolean } | undefined)?.enabled;
+  const waitFor = async (check: () => boolean) => {
+    for (let index = 0; index < 200 && !check(); index += 1) await new Promise((resolve) => setTimeout(resolve, 25));
+  };
+  let first = await slackHost(config, { breakerRecheckMs: 40 });
   try {
-    await say("watch the orders every morning", "1.1");
-    for (let index = 0; index < 100 && !botHost.host.automations.list().some((each) => each.labels?.botSource === "bot-routine:morning-look"); index += 1) await settle(5);
-    const automation = botHost.host.automations.list().find((each) => each.labels?.botSource === "bot-routine:morning-look");
-    assert.ok(automation, "the routine exists");
-    assert.equal((automation as { enabled?: boolean }).enabled, false, "tripped at the 40th start: the routine does not fire");
+    await first.say("watch the orders every morning", "1.1");
+    await waitFor(() => enabledOf(first.botHost, "bot-routine:morning-look") !== undefined);
+    assert.equal(enabledOf(first.botHost, "bot-routine:morning-look"), false, "tripped at the 40th start: the routine does not fire");
+    // A second routine the owner paused: it must stay off after the clear.
+    const store = new FileBotStore(config.stateRoot);
+    store.writeRoutine("devbot", { id: "paused-one", title: "Paused one", task: "x", tier: "tier2", schedules: ["0 8 * * *"], paused: true, by: OWNER_EMAIL, at: nowIso, version: 1 } as never);
+    await first.botHost.reconcile();
   } finally {
-    await botHost.dispose();
+    await first.botHost.dispose();
+  }
+  // A restart while still tripped: the routines come up off, not on.
+  const second = await slackHost(config, { breakerRecheckMs: 40 });
+  try {
+    await waitFor(() => enabledOf(second.botHost, "bot-routine:morning-look") !== undefined);
+    assert.equal(enabledOf(second.botHost, "bot-routine:morning-look"), false, "a restart while tripped keeps it off");
+    // The window clears (the starts age out): the recheck turns the routines back on without anyone writing to the bot.
+    fs.writeFileSync(startsFile, "[]");
+    await waitFor(() => enabledOf(second.botHost, "bot-routine:morning-look") === true);
+    assert.equal(enabledOf(second.botHost, "bot-routine:morning-look"), true, "cleared: on again");
+    assert.equal(enabledOf(second.botHost, "bot-routine:paused-one"), false, "the owner's pause still wins");
+  } finally {
+    await second.botHost.dispose();
   }
 });
 

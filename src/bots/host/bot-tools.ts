@@ -3,10 +3,11 @@
 // no session tool writes the store.
 import { createHash } from "node:crypto";
 
-import { parseKpiMeasurement } from "../core/kpi.js";
+import { kpiMeasureInput, parseKpiMeasurement } from "../core/kpi.js";
+import { CHARTER_KPI_WINDOW } from "../core/charter.js";
 import { addNotable, refreshNotebook, type NotebookKpi, type NotebookRoutine, type NotebookWorker } from "../core/notebook.js";
 import { parseResult, routinePrompt, validateRoutine, type BotRoutine, type RoutineDraft } from "../core/bot-routines.js";
-import { resultTarget, type CharterRole } from "../core/charter-roles.js";
+import { decideCharterCall, resultTarget, type CharterRole } from "../core/charter-roles.js";
 import type { Charter, CharterKpi } from "../core/charter.js";
 import { BotStoreError } from "../core/bot-store.js";
 import type { KpiRow } from "../types.js";
@@ -75,17 +76,37 @@ export function botToolsPlugin(options: BotToolsOptions): BotToolsPlugin {
   };
 
   /** What a card holds before the rest goes to its thread (Slack's text and section limits are 3,000 characters). */
-  const CARD_MAX = 2_400;
-  /** Posts `body`; when it does not fit one message the card says so and the complete text follows in its thread, never cut (M2.4). */
+  const CARD_MAX = 2_900;
+  /** The escaped text in pieces of at most `max`, never splitting an entity (`&amp;`, `&lt;`, `&gt;`). */
+  const chunkEscaped = (escaped: string, max: number): string[] => {
+    const chunks: string[] = [];
+    for (let at = 0; at < escaped.length; ) {
+      let end = Math.min(at + max, escaped.length);
+      const amp = escaped.lastIndexOf("&", end - 1);
+      if (end < escaped.length && amp > at && !escaped.slice(amp, end).includes(";")) end = amp;
+      chunks.push(escaped.slice(at, end));
+      at = end;
+    }
+    return chunks;
+  };
+  /**
+   * Posts `body`; when its escaped form does not fit one message the card says so and the complete text follows in its thread
+   * (as many posts as it takes, measured after escaping, so no part is cut). If a thread post fails the card loses its buttons (M2.4).
+   */
   const postLong = async (front: NonNullable<ReturnType<typeof frontOf>>, body: string, blocksFor?: (text: string) => unknown[]): Promise<void> => {
-    if (body.length <= CARD_MAX) {
-      const text = slackText(body);
-      await front.postCard(text, blocksFor?.(text));
+    const escaped = slackText(body);
+    if (escaped.length <= CARD_MAX) {
+      await front.postCard(escaped, blocksFor?.(escaped));
       return;
     }
-    const head = slackText(`${body.slice(0, 600)}…\n_This is longer than one message holds; the complete text is in the thread below (${body.length} characters)._`);
+    const head = slackText(`${body.slice(0, 400)}…\n_This is longer than one message holds; the complete text is in the thread below (${body.length} characters)._`);
     const card = await front.postCard(head, blocksFor?.(head));
-    for (let at = 0; at < body.length; at += 2_400) await front.postCardThread(card, body.slice(at, at + 2_400));
+    try {
+      for (const chunk of chunkEscaped(escaped, CARD_MAX)) await front.postCardThreadEscaped(card, chunk);
+    } catch (error) {
+      await front.disableCard(card, "This proposal could not be shown in full, so it was withdrawn. Ask again.");
+      throw error;
+    }
   };
 
   const postCard = async (bot: string, body: string, proposal: { id: string; digest: string }, labels?: { apply: string; decline: string }): Promise<boolean> => {
@@ -394,7 +415,15 @@ export function botToolsPlugin(options: BotToolsOptions): BotToolsPlugin {
             requireLow(bot, capability);
             kpi.measure = { capability, ...(measure.input ? { input: measure.input } : {}) };
             try {
-              const value = parseKpiMeasurement(await ctx().host.invoke(capability, measure.input ?? {}));
+              // M3: tried as the bot, in the kpi role, with the input the scheduled job will send; the row is labelled and marked a test.
+              const c = ctx();
+              const asOf = c.now().toISOString();
+              const input = kpiMeasureInput(measure as { input?: Record<string, unknown> }, bot, id, CHARTER_KPI_WINDOW, asOf);
+              const surface = c.profileOf?.(bot);
+              const decision = surface ? decideCharterCall({ bot, role: "kpi", profile: surface, readRoots: [] }, capability, input) : undefined;
+              if (!decision || decision.decision !== "allow") throw new Error(`The kpi role may not call ${capability}.`);
+              const value = parseKpiMeasurement(await c.host.invoke(capability, input));
+              await c.ledger.append([{ v: 1, kind: "kpi", id: `${bot}:${id}:${asOf}:test`, at: asOf, host: c.hostId, labels: { bot, botRole: "kpi", test: "1", kpi: id }, bot, kpi: id, window: CHARTER_KPI_WINDOW, asOf, value: value.value, sampleSize: value.sampleSize, test: true } as KpiRow]);
               testValue = `\n_Measure:_ ${capability}(${JSON.stringify(measure.input ?? {})})\n_Test value:_ ${value.value === null ? "none" : value.value} (sample ${value.sampleSize})`;
             } catch (error) {
               throw new Error(`The test measurement failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -540,7 +569,7 @@ export function botToolsPlugin(options: BotToolsOptions): BotToolsPlugin {
     if (!stored) return;
     const rows = (await c.ledger.query({ kinds: ["kpi"], label: { key: "bot", value: bot } }).catch(() => [])) as KpiRow[];
     const kpis: NotebookKpi[] = stored.charter.kpis.map((kpi) => {
-      const latest = rows.filter((row) => row.kpi === kpi.id && row.value !== null).at(-1);
+      const latest = rows.filter((row) => row.kpi === kpi.id && row.value !== null && row.test !== true).at(-1);
       return { id: kpi.id, question: kpi.question, unit: kpi.unit, ...(kpi.target !== undefined ? { target: kpi.target } : {}), ...(latest ? { latest: latest.value as number, asOf: latest.asOf } : {}) };
     });
     const workers: NotebookWorker[] = c.host.sessions
@@ -618,6 +647,9 @@ export function botToolsPlugin(options: BotToolsOptions): BotToolsPlugin {
     operations,
     port,
     onSessionEvent,
+    prepare(given) {
+      context = given;
+    },
     units: (bot, enabled) => (bot.identity === "charter" ? unitsFor(bot.entry.id, enabled) : []),
     async start(started) {
       context = started;

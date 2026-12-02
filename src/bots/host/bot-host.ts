@@ -31,6 +31,7 @@ import { notebookViewFor, renderNotebook } from "../core/notebook.js";
 import { sdkBotRoot } from "../core/bot-store.js";
 import { resolveProfiles } from "./charter-host.js";
 import { botToolsPlugin } from "./bot-tools.js";
+import { kpiMeasureInput } from "../core/kpi.js";
 import { breakerState, noteStart, type SessionStart } from "../core/loop-breaker.js";
 import { NotebookStore, readPerson } from "./notebook-store.js";
 import { configPathProblems, type BotsConfig } from "./config.js";
@@ -81,6 +82,8 @@ export interface HostedBot extends LoadedBot {
 export interface BotHostOptions {
   config: BotsConfig;
   log?: (line: string) => void;
+  /** How often a tripped bot's breaker is looked at again (default 5 minutes); tests shorten it. */
+  breakerRecheckMs?: number;
   /** Test hooks: every turn on this instead of Claude; a fake clock; no Brain kit. */
   query?: QueryFn;
   now?: () => Date;
@@ -220,8 +223,6 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
   if (pathProblems.length) throw new Error(`bots.json: ${pathProblems.join(" ")}`);
   const plugins: BotHostPlugin[] = [...(options.plugins ?? DEFAULT_BOT_HOST_PLUGINS.map((make) => make(options)).filter((plugin): plugin is BotHostPlugin => plugin !== undefined))];
   // v4: the charter bots' own tools (routines, workers, KPIs, the soul) and the owner's clicks; they need the Slack front for cards.
-  /** M5.1: bots whose breaker is tripped; their routine units are off until it clears, so scheduled fires are held too. */
-  const heldBots = new Set<string>();
   if (!options.plugins && config.charters?.length) plugins.push(botToolsPlugin({ config, slack: () => plugins.find((plugin): plugin is SlackFrontPlugin => plugin.id === "slack-front") }));
   const toolRules = pluginToolRules(plugins, BASE_BOT_TOOLS, new Set([...bots.values()].flatMap((bot) => [...bot.capabilities])));
   const reserved = plugins.flatMap((plugin) => plugin.reservedStatePrefixes ?? []);
@@ -324,15 +325,23 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     fs.writeFileSync(startsFile(name), JSON.stringify(noteStart(starts, id, now())), { mode: 0o600 });
     syncHeld(name);
   };
-  /** Takes a tripped bot's routine units out (and puts them back when it clears), with one log line each way (a control row would read as a pause at the next start). */
+  /** Whether the bot's breaker is tripped now, from the starts on disk (so a restart while tripped keeps its routines off). */
+  const heldNow = (name: string): boolean => breakerState(readStarts(name), now()).tripped;
+  /** What the last reconcile was told, to see a flip; and the one recheck timer a tripped bot has. */
+  const heldApplied = new Set<string>();
+  const rechecks = new Map<string, NodeJS.Timeout>();
+  /** Takes a tripped bot's routine units out and puts them back when it clears, one log line each way; re-arms itself while tripped. */
   const syncHeld = (name: string) => {
-    const tripped = breakerState(readStarts(name), now()).tripped;
-    if (tripped === heldBots.has(name)) return;
-    if (tripped) heldBots.add(name);
-    else heldBots.delete(name);
-    log(`bot ${name}: the loop breaker ${tripped ? "tripped: its routine fires and non-owner starts are held" : "cleared: its routines run again"}`);
-    void reconcileRef?.().catch(() => undefined);
-    if (tripped) setTimeout(() => syncHeld(name), 5 * 60_000).unref();
+    const tripped = heldNow(name);
+    clearTimeout(rechecks.get(name));
+    rechecks.delete(name);
+    if (tripped !== heldApplied.has(name)) {
+      if (tripped) heldApplied.add(name);
+      else heldApplied.delete(name);
+      log(`bot ${name}: the loop breaker ${tripped ? "tripped: its routine fires and non-owner starts are held" : "cleared: its routines run again"}`);
+      void reconcileRef?.().catch(() => undefined);
+    }
+    if (tripped) rechecks.set(name, setTimeout(() => syncHeld(name), options.breakerRecheckMs ?? 5 * 60_000).unref());
   };
   const startsAllowed = (name: string, isOwner: boolean): { ok: true } | { ok: false; reason: string } => {
     if (isOwner) return { ok: true };
@@ -402,7 +411,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     const kpi = bot.entry.kpis?.find((each) => each.role === "accountable");
     if (!kpi) return undefined;
     const rows = (await ledger.query({ kinds: ["kpi"], label: { key: "bot", value: bot.entry.id }, since: previousMonthStart(now()) })) as KpiRow[];
-    const last = rows.filter((row) => row.kpi === kpi.id).at(-1);
+    const last = rows.filter((row) => row.kpi === kpi.id && row.test !== true).at(-1);
     return { kpi: kpi.id, value: last?.value ?? null, ...(kpi.target !== undefined ? { target: kpi.target } : {}), ...(last ? { asOf: last.asOf } : {}) };
   };
 
@@ -499,7 +508,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       let measured: { value: number | null; sampleSize: number; error?: string };
       let failure: string | undefined;
       try {
-        const output = await host!.invoke(kpi.measure.capability, { ...(kpi.measure.input ?? {}), bot: bot.entry.id, kpi: kpi.id, window: kpi.window, asOf });
+        const output = await host!.invoke(kpi.measure.capability, kpiMeasureInput(kpi.measure, bot.entry.id, kpi.id, kpi.window, asOf));
         const parsed = parseKpiMeasurement(output);
         measured = { value: parsed.value, sampleSize: parsed.sampleSize, ...(parsed.error ? { error: parsed.error } : {}) };
       } catch (error) {
@@ -508,7 +517,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       }
       const labels = { ...(request.automation.labels ?? {}) };
       const previous = ((await ledger.query({ kinds: ["kpi"], label: { key: "bot", value: bot.entry.id }, since: previousMonthStart(request.at) })) as KpiRow[])
-        .filter((row) => row.kpi === kpi.id)
+        .filter((row) => row.kpi === kpi.id && row.test !== true)
         .at(-1);
       await ledger.append([
         { v: 1, kind: "kpi", id: `${bot.entry.id}:${kpi.id}:${asOf}`, at: now().toISOString(), host: hostId, automationId: request.automation.id, labels, bot: bot.entry.id, kpi: kpi.id, window: kpi.window, asOf, ...measured } as KpiRow,
@@ -895,13 +904,16 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       reconcile: async () => void (await reconcile()),
       reloadCharter,
       startsAllowed,
-      breakerHeld: (bot) => heldBots.has(bot),
+      breakerHeld: heldNow,
       profileOf: (name) => profiles.get(bots.get(name)?.charterProfile ?? ""),
     };
     reconcileRef = reconcile;
     // The profiles' surfaces and the composer's `low`-risk floor (n1): a bad profile fails the start, before any session runs.
     for (const [id, surface] of await resolveProfiles(config, created as never)) profiles.set(id, surface);
+    for (const plugin of plugins) plugin.prepare?.(pluginContext);
     await reconcile();
+    // A restart while tripped starts with the routines off (breakerHeld reads the starts on disk); keep looking until it clears.
+    for (const name of bots.keys()) if (heldNow(name)) syncHeld(name);
     contextReady(pluginContext);
     for (const plugin of plugins) {
       try {
@@ -962,6 +974,8 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     reconcile,
     async dispose() {
       clearInterval(liveness);
+      for (const timer of rechecks.values()) clearTimeout(timer);
+      rechecks.clear();
       for (const plugin of active()) {
         try {
           await plugin.stop?.();

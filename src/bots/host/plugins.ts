@@ -45,6 +45,8 @@ export interface BotHostPlugin {
    * Called once reconcile has run. A failure turns the plugin off: its units are removed, its operations answer that it
    * is not running, and each bot gets one desk gap.
    */
+  /** Called once, synchronously, before the first reconcile: a plugin whose `units` read the context gets it here. */
+  prepare?(context: BotHostContext): void;
   start?(context: BotHostContext): Promise<void>;
   stop?(): Promise<void> | void;
 }
@@ -89,9 +91,9 @@ export interface BotHostContext {
   reloadCharter?(bot: string): Promise<void>;
   /** Reconciles every bot's automations with what is declared (a routine was added, changed or removed). */
   reconcile?(): Promise<void>;
-  /** The loop breaker (M5.1): whether a new session may start now; the owner's start is never held. */
   /** M5.1: true while the bot's breaker is tripped (its routine units are off). */
   breakerHeld?(bot: string): boolean;
+  /** The loop breaker (M5.1): whether a new session may start now; the owner's start is never held. */
   startsAllowed?(bot: string, isOwner: boolean): { ok: true } | { ok: false; reason: string };
   /** A charter bot's resolved profile (its capabilities with their risk), or undefined. */
   profileOf?(bot: string): ProfileSurface | undefined;

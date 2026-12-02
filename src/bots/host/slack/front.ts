@@ -248,6 +248,18 @@ export class BotSlackFront {
     await this.api.call("chat.postMessage", { channel: card.channel, thread_ts: card.ts, text: sliceEscaped(escapeForSlack(text), 2900) }).catch(() => undefined);
   }
 
+  /** A thread reply whose text is already escaped and at most 2,900 characters: nothing is cut and a failure is the caller's to handle. */
+  async postCardThreadEscaped(card: { channel?: string; ts?: string }, escaped: string): Promise<void> {
+    if (!card.channel || !card.ts) throw new Error("The card has no place to reply to.");
+    await this.api.call("chat.postMessage", { channel: card.channel, thread_ts: card.ts, text: escaped });
+  }
+
+  /** Takes the buttons off a card that could not be completed, and says why. */
+  async disableCard(card: { channel?: string; ts?: string }, note: string): Promise<void> {
+    if (!card.channel || !card.ts) return;
+    await this.api.call("chat.update", { channel: card.channel, ts: card.ts, text: escapeForSlack(note), blocks: [] }).catch(() => undefined);
+  }
+
   /** The session holding a conversation key, if it is still alive. */
   sessionOf(key: string): string | undefined {
     const held = this.conversations?.get(key);
