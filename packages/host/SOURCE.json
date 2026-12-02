@@ -1,7 +1,7 @@
 {
   "repository": "OmerMachluf/marshal",
   "entry": "electron/marshal-runtime",
-  "commit": "ca582472e75c54510067605bbcbb919971d627e5",
-  "files": 288,
-  "sha256": "0a95dc2590487101acc6c54be3225b9f5842cb011d3dcd7dec1f57c1b7c4dd3d"
+  "commit": "147c0691150568322c4b67d7fbb8fd7bb979fc94",
+  "files": 249,
+  "sha256": "b8627a81d21cde7d783b9cfffae63f6beb874e8e85da0fb3f5b604ed5dc722ae"
 }

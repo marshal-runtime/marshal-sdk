@@ -2091,7 +2091,7 @@ export interface MSettings extends MiniModeSettings, WorkServiceProviderSettings
   experiments?: ExperimentFlags;
   /** Organization URL (serves `/.well-known/marshal-org.json`). An admin policy `orgUrl` overrides it. */
   orgUrl?: string;
-  /** Developer builds only: trust the local build of an extension that may use the org services. */
+  /** Trust the local build of an extension that may use the org services (such as the Brain); an admin policy value overrides it. */
   trustLocalOrgExtensions?: boolean;
   /** String-keyed runtime adapter selected at the next app startup. */
   runtimeId?: string;
@@ -2220,7 +2220,7 @@ export type ExperimentFlags = {
   orgPlacement?: boolean;
   /** Flag `org.liveSessions`: shared sessions people write in together; each person's own Marshal answers their own messages on their own computer. Needs `orgRemoteSessions`, `orgSessionSharing`, `orgMentions` and an organization that serves `sharedTranscript` (default off). */
   orgLiveSessions?: boolean;
-  /** Flag `org.rooms` (hidden experiment): rooms extensions share live through the organization's rooms service; needs `orgSignIn` and an organization that serves `rooms` (default off). */
+  /** Flag `org.rooms`: rooms extensions share live through the organization's rooms service; needs `orgSignIn` and an organization that serves `rooms` (default on). */
   orgRooms?: boolean;
 };
 
