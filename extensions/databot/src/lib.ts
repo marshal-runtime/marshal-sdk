@@ -4,9 +4,6 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-export const BQ_PROJECT = "zyg-ecom-prod";
-export const PIPELINE_DATASET = "infra_pipeline_tables";
-export const DBT_RESULTS_TABLE = "dbt_hourly_test_results";
 /** The dry run may report at most this many bytes processed, and the real job is billed at most this many. A host constant, never an input. */
 export const MAX_BYTES = 2 * 1024 * 1024 * 1024;
 export const MAX_ROWS = 200;
@@ -20,9 +17,6 @@ export const MAX_OPEN_INVESTIGATIONS = 2;
 export const INCIDENT_LEASE_MS = 60 * 60_000;
 /** BigQuery documents that a dry run's referencedTables is incomplete past 50 tables, so the allow-list can't be checked. */
 export const MAX_REFERENCED_TABLES = 50;
-export const PROD_SUFFIX = "_scheduled_prod";
-export const E2E_DAG = "pipeline_e2e";
-export const ALLOWED_INFORMATION_SCHEMA = ["TABLES", "COLUMNS", "PARTITIONS", "TABLE_STORAGE", "SCHEMATA"] as const;
 const COVERAGE_GRACE_MS = 2 * 3_600_000;
 
 export const UNTRUSTED_PREAMBLE =
@@ -43,7 +37,7 @@ export function wrapUntrusted(source: string, text: string): Untrusted {
 
 export interface Signal {
   id: string;
-  kind: "dag_run" | "retry" | "import_error" | "e2e_run" | "dbt_test";
+  kind: "dag_run" | "task_failed" | "retry" | "import_error" | "brand_build" | "dbt_tests" | "brand_stale" | "mart_stale" | "note";
   [field: string]: unknown;
 }
 
@@ -70,24 +64,28 @@ interface TableRef {
   tableId?: string;
 }
 
-function tableAllowed(ref: TableRef): string | undefined {
+/** What a SELECT may read: one project, its prod datasets by exact name, and the region's TABLE_STORAGE view (a metadata view: sizes and last-modified times, never rows). */
+export interface GatePolicy {
+  project: string;
+  region: string;
+  datasets: readonly string[];
+}
+
+function tableAllowed(ref: TableRef, policy: GatePolicy): string | undefined {
   const label = `${ref.projectId ?? "?"}.${ref.datasetId ?? "?"}.${ref.tableId ?? "?"}`;
-  if (ref.projectId !== BQ_PROJECT) return `table ${label} is outside project ${BQ_PROJECT}`;
+  if (ref.projectId !== policy.project) return `table ${label} is outside project ${policy.project}`;
   const dataset = ref.datasetId ?? "";
   const table = ref.tableId ?? "";
-  const view = /^INFORMATION_SCHEMA\.([A-Z_]+)$/.exec(table)?.[1];
-  if (table.startsWith("INFORMATION_SCHEMA.") || table === "INFORMATION_SCHEMA") {
-    if (!view || !(ALLOWED_INFORMATION_SCHEMA as readonly string[]).includes(view)) return `INFORMATION_SCHEMA view ${table} is not allowed (${ALLOWED_INFORMATION_SCHEMA.join(", ")} are)`;
-    // Region views come as {datasetId: "region-us"}; a dataset's own views as {datasetId: "infra_pipeline_tables"}.
-    if (dataset === PIPELINE_DATASET || /^region-[a-z0-9-]+$/.test(dataset)) return undefined;
-    return `INFORMATION_SCHEMA view ${table} of dataset ${dataset} is not allowed`;
-  }
-  if (dataset === PIPELINE_DATASET && table) return undefined;
-  return `table ${label} is not on the allow-list (${PIPELINE_DATASET}.* and INFORMATION_SCHEMA views)`;
+  // The region view comes as {datasetId: "region-us", tableId: "INFORMATION_SCHEMA.TABLE_STORAGE"}.
+  if (dataset === `region-${policy.region}` && table === "INFORMATION_SCHEMA.TABLE_STORAGE") return undefined;
+  if (table === "INFORMATION_SCHEMA" || table.startsWith("INFORMATION_SCHEMA.")) return `INFORMATION_SCHEMA view ${table} of dataset ${dataset} is not allowed (only region-${policy.region}.INFORMATION_SCHEMA.TABLE_STORAGE is)`;
+  if (table.startsWith("__")) return `meta table ${table} is not allowed`;
+  if (table && policy.datasets.includes(dataset)) return undefined;
+  return `table ${label} is not on the allow-list (${policy.datasets.length} prod datasets and region-${policy.region}.INFORMATION_SCHEMA.TABLE_STORAGE)`;
 }
 
 /** The dry run's answer (a BigQuery job resource), judged. The only place the gate's rules live. */
-export function gateDryRun(job: unknown): GateResult {
+export function gateDryRun(job: unknown, policy: GatePolicy): GateResult {
   const resource = (job && typeof job === "object" ? job : {}) as Record<string, any>;
   const query = resource.statistics?.query as Record<string, any> | undefined;
   if (!query) return { ok: false, refused: "the dry run returned no query statistics" };
@@ -103,7 +101,7 @@ export function gateDryRun(job: unknown): GateResult {
     return { ok: false, refused: `the statement references ${query.referencedTables.length} tables; at ${MAX_REFERENCED_TABLES} or more BigQuery's list is incomplete` };
   }
   for (const ref of query.referencedTables as TableRef[]) {
-    const problem = tableAllowed(ref);
+    const problem = tableAllowed(ref, policy);
     if (problem) return { ok: false, refused: problem };
   }
   const bytes = Number(query.totalBytesProcessed ?? resource.statistics?.totalBytesProcessed ?? Number.NaN);
@@ -169,6 +167,75 @@ export class BotState {
   }
 }
 
+/** What the incident code needs of a state store: the file-backed {@link BotState} (sync) and the engine's port (async) both fit. */
+export interface StateStore {
+  get<T = unknown>(key: string): T | undefined | Promise<T | undefined>;
+  put(key: string, value: unknown): void | Promise<void>;
+  list(prefix: string): string[] | Promise<string[]>;
+}
+
+/** A write whose precondition no longer holds: another run changed the key since this one read it. */
+export class StateConflictError extends Error {
+  readonly code = "state-conflict";
+  constructor(key: string) {
+    super(`state conflict on ${key}: it changed since it was read`);
+    this.name = "StateConflictError";
+  }
+}
+
+/** The engine's Airflow reader answered 403 (or threw this): the login has no Airflow grant. */
+export class NotGrantedError extends Error {
+  readonly code = "not-granted";
+  constructor(message = "not-granted") {
+    super(message);
+    this.name = "NotGrantedError";
+  }
+}
+
+/** A generation of a stored object as the port reports it. `null` as a precondition means "the key must not exist". */
+export type StateGeneration = string | number;
+
+/**
+ * The engine's state port (the records bucket on zyg-agents): generation-conditional writes. `put` with a generation
+ * must throw {@link StateConflictError} when the stored one differs (`null`: when the key exists); without one it writes
+ * unconditionally. Every `put` returns the new generation.
+ */
+export interface StatePort {
+  get(key: string): Promise<{ value: unknown; generation: StateGeneration } | undefined>;
+  put(key: string, value: unknown, generation?: StateGeneration | null): Promise<StateGeneration>;
+  /** The full keys under the prefix, with no suffix added (`ext/incidents/<id>`), sorted: what `BotState.list` returns. `readIncidents` reads nothing if a bucket adapter returns anything else. */
+  list(prefix: string): Promise<string[]>;
+}
+
+/**
+ * A {@link StateStore} over the port. Each key's generation is remembered from this run's last read or write and sent
+ * with the next write of that key, so two units that both read an incident and both write it do not overwrite each
+ * other (the second gets a {@link StateConflictError}); a key this run never read is written unconditionally.
+ */
+export function portStore(port: StatePort): StateStore {
+  const seen = new Map<string, StateGeneration | null>();
+  return {
+    async get<T>(key: string): Promise<T | undefined> {
+      const found = await port.get(key);
+      seen.set(key, found ? found.generation : null);
+      return found?.value as T | undefined;
+    },
+    async put(key: string, value: unknown): Promise<void> {
+      const generation = await port.put(key, value, seen.get(key));
+      seen.set(key, generation);
+    },
+    list: (prefix) => port.list(prefix),
+  };
+}
+
+/** Where a closed incident's finding goes and where the coverage KPI reads findings from. */
+export interface FindingsSink {
+  append(line: FindingLine): void | Promise<void>;
+  read(): FindingLine[] | Promise<FindingLine[]>;
+  /** The human-readable report, rewritten on each close; a sink with no place for it leaves this out. */
+  writeReport?(text: string): void | Promise<void>;
+}
+
 // ---- incidents ----------------------------------------------------------------------------------------------
 
 export type IncidentState = "pending" | "open" | "queued" | "closed" | "stale";
@@ -211,6 +278,16 @@ export function incidentsIn(state: BotState): Incident[] {
     .filter((incident): incident is Incident => Boolean(incident));
 }
 
+/** The incident book of any store: {@link incidentsIn} for a store that may answer later. */
+export async function readIncidents(state: StateStore): Promise<Incident[]> {
+  const found: Incident[] = [];
+  for (const key of await state.list(INCIDENT_PREFIX)) {
+    const incident = await state.get<Incident>(key);
+    if (incident) found.push(incident);
+  }
+  return found;
+}
+
 /** Investigations that hold a slot: started (open) or waiting to be re-emitted (pending). */
 export const activeCount = (incidents: readonly Incident[]) => incidents.filter((incident) => incident.state === "open" || incident.state === "pending").length;
 
@@ -230,13 +307,13 @@ export interface OpenInput {
 export type OpenResult = { ok: true; incidentId: string; state: IncidentState; queued?: boolean; pending?: boolean; note?: string } | { ok: false; error: string };
 
 /** Starts the oldest queued incident while a slot is free. Returns the id it started, if any. */
-async function startNextQueued(state: BotState, emit: Emit, now: () => Date): Promise<string | undefined> {
-  const all = incidentsIn(state);
+async function startNextQueued(state: StateStore, emit: Emit, now: () => Date): Promise<string | undefined> {
+  const all = await readIncidents(state);
   const next = all.filter((candidate) => candidate.state === "queued").sort((a, b) => String(a.queuedAt).localeCompare(String(b.queuedAt)))[0];
   if (!next || activeCount(all) >= MAX_OPEN_INVESTIGATIONS) return undefined;
   const pending: Incident = { ...next, state: "pending" };
   delete pending.queuedAt;
-  state.put(incidentKey(next.id), pending);
+  await state.put(incidentKey(next.id), pending);
   await emitAndMark(state, pending, emit, now);
   return next.id;
 }
@@ -245,14 +322,14 @@ async function startNextQueued(state: BotState, emit: Emit, now: () => Date): Pr
  * Frees the slots of open incidents past their lease (state `stale`, no diagnosis) and starts queued ones in their
  * place. Called by `open`, `close` and the watcher's `sweep`, so a stuck slot is freed at the next watcher run at the latest.
  */
-export async function expireStale(state: BotState, emit: Emit, now: () => Date): Promise<string[]> {
+export async function expireStale(state: StateStore, emit: Emit, now: () => Date): Promise<string[]> {
   const at = now();
   const expired: string[] = [];
-  for (const incident of incidentsIn(state)) {
+  for (const incident of await readIncidents(state)) {
     if (incident.state !== "open") continue;
     const since = Date.parse(incident.openedAt ?? incident.createdAt);
     if (Number.isFinite(since) && at.getTime() - since > INCIDENT_LEASE_MS) {
-      state.put(incidentKey(incident.id), { ...incident, state: "stale", staleAt: at.toISOString() } satisfies Incident);
+      await state.put(incidentKey(incident.id), { ...incident, state: "stale", staleAt: at.toISOString() } satisfies Incident);
       expired.push(incident.id);
     }
   }
@@ -265,8 +342,13 @@ export async function expireStale(state: BotState, emit: Emit, now: () => Date):
  * as `stale`. `databot.incidents.list` answers from this, so a `low` (chat-reachable) read never starts an investigation.
  */
 export function incidentsView(state: BotState, now: () => Date): Incident[] {
+  return viewOf(incidentsIn(state), now);
+}
+
+/** {@link incidentsView} over incidents already read. */
+export function viewOf(incidents: readonly Incident[], now: () => Date): Incident[] {
   const at = now();
-  return incidentsIn(state).map((incident) => {
+  return incidents.map((incident) => {
     if (incident.state !== "open") return incident;
     const since = Date.parse(incident.openedAt ?? incident.createdAt);
     return Number.isFinite(since) && at.getTime() - since > INCIDENT_LEASE_MS ? { ...incident, state: "stale" } : incident;
@@ -274,10 +356,10 @@ export function incidentsView(state: BotState, now: () => Date): Incident[] {
 }
 
 /** Writes the incident, then emits the event; an emit that fails leaves it `pending` for the next watcher run. */
-export async function openIncident(state: BotState, input: OpenInput, emit: Emit, now: () => Date): Promise<OpenResult> {
+export async function openIncident(state: StateStore, input: OpenInput, emit: Emit, now: () => Date): Promise<OpenResult> {
   if (!INCIDENT_ID.test(input.incidentId)) return { ok: false, error: "incidentId must be lowercase letters, digits, '.', '_' or '-' (at most 64)" };
   await expireStale(state, emit, now);
-  const existing = state.get<Incident>(incidentKey(input.incidentId));
+  const existing = await state.get<Incident>(incidentKey(input.incidentId));
   if (input.reemit) {
     if (!existing) return { ok: false, error: `no incident ${input.incidentId}` };
     if (existing.state !== "pending") return { ok: false, error: `incident ${input.incidentId} is ${existing.state}, not pending` };
@@ -293,21 +375,21 @@ export async function openIncident(state: BotState, input: OpenInput, emit: Emit
     ...(input.since ? { since: input.since } : {}),
     createdAt: now().toISOString(),
   };
-  if (activeCount(incidentsIn(state)) >= MAX_OPEN_INVESTIGATIONS) {
-    state.put(incidentKey(incident.id), { ...incident, state: "queued", queuedAt: incident.createdAt } satisfies Incident);
+  if (activeCount(await readIncidents(state)) >= MAX_OPEN_INVESTIGATIONS) {
+    await state.put(incidentKey(incident.id), { ...incident, state: "queued", queuedAt: incident.createdAt } satisfies Incident);
     return { ok: true, incidentId: incident.id, state: "queued", queued: true };
   }
-  state.put(incidentKey(incident.id), incident);
+  await state.put(incidentKey(incident.id), incident);
   return emitAndMark(state, incident, emit, now);
 }
 
-async function emitAndMark(state: BotState, incident: Incident, emit: Emit, now: () => Date): Promise<OpenResult> {
+async function emitAndMark(state: StateStore, incident: Incident, emit: Emit, now: () => Date): Promise<OpenResult> {
   try {
     await emit(INCIDENT_EVENT, { incidentId: incident.id });
   } catch (error) {
     return { ok: true, incidentId: incident.id, state: "pending", pending: true, note: `the event was not emitted (${(error as Error).message.slice(0, 200)}); the next watcher run re-emits it` };
   }
-  state.put(incidentKey(incident.id), { ...incident, state: "open", openedAt: now().toISOString() } satisfies Incident);
+  await state.put(incidentKey(incident.id), { ...incident, state: "open", openedAt: now().toISOString() } satisfies Incident);
   return { ok: true, incidentId: incident.id, state: "open" };
 }
 
@@ -347,6 +429,21 @@ export interface FindingLine {
   fix: string;
   confidence: string;
   evidence: { kind: string; ref: string }[];
+}
+
+/** The findings of a host that keeps them in a folder (`<outDir>/findings.jsonl`, and the report beside it). */
+export function fileFindings(outDir: string): FindingsSink {
+  return {
+    append: (line) => {
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.appendFileSync(path.join(outDir, "findings.jsonl"), `${JSON.stringify(line)}\n`);
+    },
+    read: () => readFindings(outDir),
+    writeReport: (text) => {
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(path.join(outDir, "report.md"), text);
+    },
+  };
 }
 
 export function readFindings(outDir: string): FindingLine[] {
@@ -395,14 +492,15 @@ export function reportOf(incidents: readonly Incident[], now: Date): string {
 
 /** Writes the diagnosis, appends the finding, rewrites the report, then starts the oldest queued incident. */
 export async function closeIncident(
-  state: BotState,
-  outDir: string,
+  state: StateStore,
+  findings: string | FindingsSink,
   incidentId: string,
   rawDiagnosis: unknown,
   emit: Emit,
   now: () => Date,
 ): Promise<CloseResult> {
-  const incident = state.get<Incident>(incidentKey(incidentId));
+  const sink = typeof findings === "string" ? fileFindings(findings) : findings;
+  const incident = await state.get<Incident>(incidentKey(incidentId));
   if (!incident) return { ok: false, error: `no incident ${incidentId}` };
   if (incident.state === "closed") return { ok: false, error: `incident ${incidentId} is already closed` };
   if (incident.state === "queued") return { ok: false, error: `incident ${incidentId} is queued and has not been investigated` };
@@ -413,8 +511,7 @@ export async function closeIncident(
     return { ok: false, error: (error as Error).message };
   }
   const at = now().toISOString();
-  state.put(incidentKey(incidentId), { ...incident, state: "closed", closedAt: at, diagnosis } satisfies Incident);
-  fs.mkdirSync(outDir, { recursive: true });
+  await state.put(incidentKey(incidentId), { ...incident, state: "closed", closedAt: at, diagnosis } satisfies Incident);
   const line: FindingLine = {
     at,
     incidentId,
@@ -426,10 +523,10 @@ export async function closeIncident(
     confidence: diagnosis.confidence,
     evidence: diagnosis.evidence,
   };
-  fs.appendFileSync(path.join(outDir, "findings.jsonl"), `${JSON.stringify(line)}\n`);
+  await sink.append(line);
   await expireStale(state, emit, now);
   const started = await startNextQueued(state, emit, now);
-  fs.writeFileSync(path.join(outDir, "report.md"), reportOf(incidentsIn(state), now()));
+  await sink.writeReport?.(reportOf(await readIncidents(state), now()));
   return started ? { ok: true, incidentId, started } : { ok: true, incidentId };
 }
 
@@ -495,32 +592,77 @@ export function diagnosisCoverage(input: {
   };
 }
 
-/** Per production DAG (unpaused, with a run that ended in the window): is its latest ended run a success. */
-export function prodDagSuccess(input: { dags: readonly { dagId: string; paused: boolean }[]; runs: readonly RunLite[]; asOf: string }): KpiMeasurement {
+/** Per watched DAG that is unpaused and ended a run in the window: is its latest ended run a success. */
+export function dagSuccessRate(input: { dags: readonly { dagId: string; paused: boolean }[]; watched: readonly string[]; runs: readonly RunLite[]; asOf: string }): KpiMeasurement {
   const latest = new Map<string, RunLite>();
   for (const run of input.runs) {
     if (!run.endDate || (run.state !== "success" && run.state !== "failed")) continue;
     const current = latest.get(run.dagId);
     if (!current || Date.parse(run.endDate) > Date.parse(current.endDate!)) latest.set(run.dagId, run);
   }
-  const live = input.dags.filter((dag) => !dag.paused && dag.dagId.endsWith(PROD_SUFFIX) && latest.has(dag.dagId));
+  const live = input.dags.filter((dag) => !dag.paused && input.watched.includes(dag.dagId) && latest.has(dag.dagId));
   const ok = live.filter((dag) => latest.get(dag.dagId)!.state === "success").length;
   return {
     value: live.length ? ok / live.length : null,
     sampleSize: live.length,
     asOf: input.asOf,
-    detail: { dagsPassing: ok, dagsWithEndedRun: live.length, ...(live.length ? {} : { reason: "no unpaused production DAG ended a run in the window" }) },
+    detail: {
+      dagsPassing: ok,
+      dagsWithEndedRun: live.length,
+      ...(input.dags.length ? { missing: input.watched.filter((dagId) => !input.dags.some((dag) => dag.dagId === dagId)) } : {}),
+      ...(live.length ? {} : { reason: "no unpaused watched DAG ended a run in the window" }),
+    },
   };
 }
 
-export function e2eSuccess(input: { runs: readonly RunLite[]; asOf: string }): KpiMeasurement {
-  const ended = input.runs.filter((run) => run.dagId === E2E_DAG && (run.state === "success" || run.state === "failed"));
-  const ok = ended.filter((run) => run.state === "success").length;
-  return { value: ended.length ? ok / ended.length : null, sampleSize: ended.length, asOf: input.asOf, ...(ended.length ? {} : { detail: { reason: "no pipeline_e2e run ended in the window" } }) };
+/** Share of dbt builds whose receipt says `tested`: each brand build and shared build in the window, plus the last daily test run as one more. */
+export function dbtTestedShare(input: { builds: readonly { tested: boolean }[]; dailyTests?: string; asOf: string }): KpiMeasurement {
+  const units = [...input.builds.map((build) => build.tested), ...(input.dailyTests ? [input.dailyTests === "success"] : [])];
+  const tested = units.filter(Boolean).length;
+  return {
+    value: units.length ? tested / units.length : null,
+    sampleSize: units.length,
+    asOf: input.asOf,
+    detail: { tested, builds: input.builds.length, ...(input.dailyTests ? { dailyTests: input.dailyTests } : {}), ...(units.length ? {} : { reason: "no dbt build or test run in the window" }) },
+  };
 }
 
-export function dbtTestPass(input: { counts: Record<string, number>; asOf: string }): KpiMeasurement {
-  const pass = input.counts.pass ?? 0;
-  const total = ["pass", "warn", "fail", "error"].reduce((sum, status) => sum + (input.counts[status] ?? 0), 0);
-  return { value: total ? pass / total : null, sampleSize: total, asOf: input.asOf, detail: { counts: input.counts, ...(total ? {} : { reason: "no dbt test result in the window" }) } };
+/** Share of brands whose live raw dataset changed within `maxAgeHours` of `now`. A brand with no storage row at all is not fresh. */
+export function brandFreshnessOkShare(input: { brands: readonly { brandId: string; dataset: string; lastModified?: string }[]; now: string; maxAgeHours: number; asOf: string }): KpiMeasurement {
+  const limit = Date.parse(input.now) - input.maxAgeHours * 3_600_000;
+  const stale = input.brands.filter((brand) => !brand.lastModified || !(Date.parse(brand.lastModified) >= limit));
+  return {
+    value: input.brands.length ? (input.brands.length - stale.length) / input.brands.length : null,
+    sampleSize: input.brands.length,
+    asOf: input.asOf,
+    detail: { stale: stale.map((brand) => brand.brandId).slice(0, 20), maxAgeHours: input.maxAgeHours, ...(input.brands.length ? {} : { reason: "the pipeline's recent runs name no dispatched brand" }) },
+  };
+}
+
+/**
+ * Brands whose latest build in the window succeeded / brands the pipeline took up in the window (the check chose them or its
+ * check of them failed). A brand with no new data is not taken up, so it is neither built nor missed.
+ */
+export function brandPipelineCoverage(input: { outcomes: ReadonlyMap<string, boolean> | readonly { brandId: string; built: boolean }[]; asOf: string }): KpiMeasurement {
+  const entries = input.outcomes instanceof Map ? [...input.outcomes].map(([brandId, built]) => ({ brandId, built })) : [...(input.outcomes as readonly { brandId: string; built: boolean }[])];
+  const built = entries.filter((entry) => entry.built).length;
+  return {
+    value: entries.length ? built / entries.length : null,
+    sampleSize: entries.length,
+    asOf: input.asOf,
+    detail: { built, notBuilt: entries.filter((entry) => !entry.built).map((entry) => entry.brandId).slice(0, 20), ...(entries.length ? {} : { reason: "the pipeline took up no brand in the window" }) },
+  };
+}
+
+/** Median minutes from a failure (`since`: when the first red run ended) to the incident that names it, over incidents created in the window. */
+export function timeToDetectP50(input: { incidents: readonly Incident[]; asOf: string; windowMs: number }): KpiMeasurement {
+  const from = Date.parse(input.asOf) - input.windowMs;
+  const minutes = input.incidents
+    .filter((incident) => incident.since && Date.parse(incident.createdAt) >= from && Date.parse(incident.createdAt) <= Date.parse(input.asOf) && Date.parse(incident.since) <= Date.parse(incident.createdAt))
+    .map((incident) => (Date.parse(incident.createdAt) - Date.parse(incident.since!)) / 60_000)
+    .sort((a, b) => a - b);
+  if (!minutes.length) return { value: null, sampleSize: 0, asOf: input.asOf, detail: { reason: "no incident with a failure time was created in the window" } };
+  const middle = Math.floor(minutes.length / 2);
+  const value = minutes.length % 2 ? minutes[middle]! : (minutes[middle - 1]! + minutes[middle]!) / 2;
+  return { value: Math.round(value * 10) / 10, sampleSize: minutes.length, asOf: input.asOf, detail: { unit: "minutes" } };
 }
