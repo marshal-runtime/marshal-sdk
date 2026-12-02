@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import type { BrainMemoryLink } from "../../memory.js";
+import type { BrainMemoryLink } from "../../memory-shapes.js";
 import { isServerSetLink } from "../core/server-links.js";
 import { buildPlaybook, checkPlaybook, credentialFormat, MAX_RULE_CHARS, type PlanRule, type PlaybookPage } from "../core/playbook/index.js";
 

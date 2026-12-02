@@ -1,4 +1,4 @@
-import type { BrainMemoryLink } from "../../memory.js";
+import type { BrainMemoryLink } from "../../memory-shapes.js";
 
 /**
  * Edges the Brain adds to a bot's row itself (who wrote it, for whom). A read hands them back with the row's links, and the

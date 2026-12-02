@@ -44,9 +44,11 @@ const portablePackages = new Set(["yaml"]);
 const portableSources = [
   /^src\/bots\/(portable|types)\.ts$/,
   /^src\/bots\/core\/(?!memory-slice\.ts$)[^/]+\.ts$/,
+  /^src\/bots\/core\/playbook\/[^/]+\.ts$/,
+  /^src\/bots\/kit\/(plan|compile)\.ts$/,
   /^src\/bots\/host\/prompt-layer\.ts$/,
-  /^src\/bots\/host\/slack\/(envelope|sender|commands|scan)\.ts$/,
-  /^src\/(agent-entries|prompt-layers|native-tools|routine-file|tenant-zone)\.ts$/,
+  /^src\/bots\/host\/slack\/(access|envelope|sender|commands|scan)\.ts$/,
+  /^src\/(agent-entries|memory-shapes|prompt-layers|native-tools|routine-file|tenant-zone)\.ts$/,
 ];
 // Bundled, not a peer: the session prompt is the text of the SDK's own pin of the prompt package, whatever the host has.
 const bundled = ["@marshal/agent-runtime-prompt"];
