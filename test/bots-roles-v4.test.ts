@@ -157,7 +157,7 @@ test("each role's host tools are exactly its table: nothing else of the base too
   assert.equal(allowed("routine-tier3", "marshal.tool.remember", { fact: "x" }), false);
   assert.equal(allowed("routine-tier3", "marshal.bots.result.flag", { summary: "x" }), true);
   assert.equal(allowed("routine-tier3", "marshal.bots.state.put", { key: "k" }), true);
-  assert.deepEqual(CHARTER_HOST_TOOLS.kpi, []);
+  assert.deepEqual(CHARTER_HOST_TOOLS.kpi, ["marshal.bots.soul.get"]);
   assert.deepEqual(CHARTER_HOST_TOOLS.consolidator, []);
   assert.equal(allowed("worker", "marshal.bots.slack.reply", { text: "hi" }), false, "a worker never speaks");
 });
@@ -247,7 +247,7 @@ test("conversation index: one session per key, persisted, with its owner flag", 
   index.set("dm:U1", { sessionId: "s1", owner: true, user: "U1" });
   index.set("slack:C1:1.1", { sessionId: "s2", owner: false, user: "U2" });
   const again = new ConversationSessions(dir);
-  assert.deepEqual(again.get("dm:U1"), { sessionId: "s1", owner: true, user: "U1" });
+  assert.deepEqual(again.get("dm:U1"), { sessionId: "s1", owner: true, user: "U1", live: false });
   assert.equal(again.ofSession("s2")!.key, "slack:C1:1.1");
   assert.equal(again.ofSession("nope"), undefined);
   fs.writeFileSync(path.join(dir, "conversations.json"), "not json");

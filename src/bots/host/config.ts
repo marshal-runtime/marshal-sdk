@@ -22,7 +22,7 @@ export const BotsConfigSchema = z
     profiles: z
       .record(
         z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/),
-        z.object({ extensions: z.array(z.string().min(1).max(256)).max(64), composerCapabilities: z.array(z.string().min(1).max(256)).max(64).default([]) }).strict(),
+        z.object({ extensions: z.array(z.string().min(1).max(256)).max(64), composerCapabilities: z.array(z.string().min(1).max(256)).max(64).default([]), /** n11: event names a routine of a bot on this profile may name besides the bot's own `bot.<id>.…` events. */ events: z.array(z.string().min(1).max(128)).max(32).optional() }).strict(),
       )
       .optional(),
     workspace: z.object({ name: z.string().min(1).max(128), root: absolute }).strict(),

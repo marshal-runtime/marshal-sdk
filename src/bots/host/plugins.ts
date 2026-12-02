@@ -1,7 +1,7 @@
 import type { AutomationInput, JobRequest } from "../../automations.js";
 import type { MarshalHost } from "../../host.js";
 import type { SessionRecord } from "../../session-store.js";
-import type { CharterRole } from "../core/charter-roles.js";
+import type { CharterRole, ProfileSurface } from "../core/charter-roles.js";
 import type { BotRole, LedgerStore, RunStateStore } from "../types.js";
 import type { BotsApi } from "./capabilities.js";
 import type { BotsConfig } from "./config.js";
@@ -45,6 +45,8 @@ export interface BotHostPlugin {
    * Called once reconcile has run. A failure turns the plugin off: its units are removed, its operations answer that it
    * is not running, and each bot gets one desk gap.
    */
+  /** Called once, synchronously, before the first reconcile: a plugin whose `units` read the context gets it here. */
+  prepare?(context: BotHostContext): void;
   start?(context: BotHostContext): Promise<void>;
   stop?(): Promise<void> | void;
 }
@@ -59,6 +61,8 @@ export interface PluginUnit {
   input: Omit<AutomationInput, "labels">;
   /** A v3 role, or (for a charter bot's unit) a charter role; reconcile writes it into the `botRole` label. */
   role: BotRole | CharterRole;
+  /** Extra labels for the unit's automation and its sessions (a tier3 routine's `charterTask`). */
+  labels?: Record<string, string>;
 }
 
 /** What a plugin sees of the running host. */
@@ -83,6 +87,16 @@ export interface BotHostContext {
   setPlaybook?(bot: string, enabled: boolean): Promise<void>;
   /** True while the Brain's signed-in person is not the bot's owner (r4 N9.2); a plugin job skips its memory writes then. The host wires it (the bot host's owner-mismatch set). */
   memoryWritesBlocked?(bot: string): boolean;
+  /** Re-reads a charter bot's live definition (KPIs, soul) from the store and reconciles its automations (after an owner's click). */
+  reloadCharter?(bot: string): Promise<void>;
+  /** Reconciles every bot's automations with what is declared (a routine was added, changed or removed). */
+  reconcile?(): Promise<void>;
+  /** M5.1: true while the bot's breaker is tripped (its routine units are off). */
+  breakerHeld?(bot: string): boolean;
+  /** The loop breaker (M5.1): whether a new session may start now; the owner's start is never held. */
+  startsAllowed?(bot: string, isOwner: boolean): { ok: true } | { ok: false; reason: string };
+  /** A charter bot's resolved profile (its capabilities with their risk), or undefined. */
+  profileOf?(bot: string): ProfileSurface | undefined;
 }
 
 type Json = Record<string, unknown>;

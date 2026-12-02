@@ -127,7 +127,7 @@ export function declaredUnits(bot: LoadedBot, enabled: boolean, plugins: readonl
         triggerIndex: unit.triggerIndex,
         signature: unit.signature,
         // A paused bot's unit is off whatever the plugin set: the pause switch does not depend on each plugin.
-        input: { ...unit.input, enabled: unit.input.enabled !== false && enabled, labels: { ...botLabels(bot, unit.source, unit.triggerIndex), [BOT_ROLE_LABEL]: unit.role } },
+        input: { ...unit.input, enabled: unit.input.enabled !== false && enabled, labels: { ...unit.labels, ...botLabels(bot, unit.source, unit.triggerIndex), [BOT_ROLE_LABEL]: unit.role } },
       });
     }
   }

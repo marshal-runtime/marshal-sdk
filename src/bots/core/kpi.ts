@@ -13,6 +13,9 @@ export function kpiWindowMs(window: string): number {
   return amount * (match[2] === "h" ? 3_600_000 : 86_400_000);
 }
 
+/** The input every measurement of a KPI gets, scheduled or tried: the measure's own input, with the bot, KPI, window and time set by the host. */
+export const kpiMeasureInput = (measure: { input?: Record<string, unknown> }, bot: string, kpi: string, window: string, asOf: string): Record<string, unknown> => ({ ...(measure.input ?? {}), bot, kpi, window, asOf });
+
 /** Validates a measure capability's output as a KpiMeasurement; throws on anything else. No model computes a KPI. */
 export function parseKpiMeasurement(value: unknown): KpiMeasurement {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw invalid("A KPI measurement must be an object.");

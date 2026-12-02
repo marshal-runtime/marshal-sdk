@@ -172,6 +172,11 @@ export interface KpiRow extends LedgerBase {
   window: string;
   asOf: string;
   error?: string;
+  /** n2: a routine-reported value; it carries evidence ids. Measured rows have neither. */
+  source?: "reported";
+  evidence?: string[];
+  /** A test value measured for a KPI proposal (as the bot, kpi role); it is not part of the KPI's history. */
+  test?: true;
 }
 
 export interface BudgetRow extends LedgerBase {

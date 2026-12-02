@@ -31,7 +31,7 @@ export function buildReportCard(input: { bot: BotEntry; rows: readonly LedgerRow
 
   const accountableKpi = bot.kpis?.find((kpi) => kpi.role === "accountable");
   const contextKpis = (bot.kpis ?? []).filter((kpi) => kpi.role !== "accountable");
-  const kpiRows = rows.filter((row): row is KpiRow => row.kind === "kpi" && row.bot === bot.id);
+  const kpiRows = rows.filter((row): row is KpiRow => row.kind === "kpi" && row.bot === bot.id && row.test !== true);
   const latestKpi = (id: string, day?: string): KpiRow | undefined =>
     kpiRows.filter((row) => row.kpi === id && (day === undefined || dayOf(row.at) === day)).sort((left, right) => (left.at < right.at ? -1 : 1)).at(-1);
 

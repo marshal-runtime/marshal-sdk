@@ -28,6 +28,8 @@ export interface Charter {
   kpis: CharterKpi[];
   profile: string;
   senders: string[];
+  /** m12: `slack.reply`'s length cap for this bot (default 700). Changed only by the owner's click on a card. */
+  replyMaxChars?: number;
 }
 
 export const SOUL_MAX_CHARS = 2_000;
@@ -35,7 +37,7 @@ export const CHARTER_TEXT_MAX_CHARS = 2_000;
 export const CHARTER_MAX_KPIS = 8;
 export const CHARTER_MAX_SENDERS = 32;
 
-const CHARTER_KEYS = ["id", "owner", "identity", "channel", "soul", "purpose", "role", "kpis", "profile", "senders"];
+const CHARTER_KEYS = ["id", "owner", "identity", "channel", "soul", "purpose", "role", "kpis", "profile", "senders", "replyMaxChars"];
 const REFUSED_KEYS: Record<string, string> = {
   agents: "a v4 bot has no predeclared agents: the host gives every bot a composer, workers and routines",
   routines: "a v4 bot starts with no routines: its composer creates them (a v3 bot's routines are imported once, by `importV3Bot`)",
@@ -131,6 +133,11 @@ export function parseCharter(value: unknown): Charter {
     const ids = new Set<string>();
     charter.kpis = value.kpis.map((item): CharterKpi => parseKpi(item, where, ids));
     if (charter.kpis.filter((kpi) => kpi.primary === true).length > 1) fail(`${where}: at most one KPI may be primary.`);
+  }
+
+  if (value.replyMaxChars !== undefined) {
+    if (typeof value.replyMaxChars !== "number" || !Number.isInteger(value.replyMaxChars) || value.replyMaxChars < 1 || value.replyMaxChars > 3_000) fail(`${where}: replyMaxChars must be a whole number from 1 to 3000.`);
+    charter.replyMaxChars = value.replyMaxChars as number;
   }
 
   if (value.senders !== undefined) {
