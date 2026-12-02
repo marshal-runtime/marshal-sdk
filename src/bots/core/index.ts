@@ -30,3 +30,6 @@ export * from "./autonomy-sections.js";
 export * from "./playbook/index.js";
 export * from "./charter.js";
 export * from "./bot-store.js";
+export * from "./charter-roles.js";
+export * from "./notebook.js";
+export * from "./charter-prompt.js";

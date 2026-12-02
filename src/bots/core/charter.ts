@@ -207,7 +207,8 @@ export function charterEntry(charter: Omit<Charter, "soul">): BotEntry {
     owner: charter.owner,
     agents: [],
     routines: [],
-    identity: { displayName: charter.identity.displayName, ...(charter.identity.handle ? { handle: charter.identity.handle } : {}) },
+    // The composer is the bot's one Slack-facing role; `agent` is a name only (a charter bot has no package agents).
+    identity: { displayName: charter.identity.displayName, ...(charter.identity.handle ? { handle: charter.identity.handle } : {}), ...(charter.identity.slack ? { slack: { appId: charter.identity.slack.appId, agent: "composer" } } : {}) },
     ...(kpis.length ? { kpis } : {}),
   };
 }

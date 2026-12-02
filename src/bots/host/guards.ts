@@ -6,6 +6,7 @@ import type { PermissionBroker } from "@marshal/runtime";
 import { callerSessionId } from "../../agent-provider.js";
 import type { RuntimePermissionHandler, RuntimePermissionRequest } from "../../providers.js";
 import { BASE_BOT_TOOLS, decideBotCall, type BotOfSession, type BotSessionInfo } from "../core/roles.js";
+import { decideCharterCall, type CharterSessionInfo } from "../core/charter-roles.js";
 import type { BotToolRule } from "./plugins.js";
 
 export { BASE_BOT_TOOLS, decideBotCall, type BotOfSession, type BotSessionInfo };
@@ -62,6 +63,34 @@ export function botBroker(
       const input = (check.request as { input?: unknown }).input;
       const decision = decideBotCall(info, check.capability.name, input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {}, rules, { nested: isNestedCall(check.context) });
       if (decision.decision === "deny") log?.(`bot ${info.bot}: denied ${check.capability.name} (${decision.code})`);
+      return decision;
+    },
+  } as PermissionBroker;
+}
+
+/**
+ * The broker for a charter bot's sessions (DESIGN-v4 §4): each role's table over the profile surface, the never-served list
+ * and `decideBotCall`'s argument checks. A session that is not a charter bot's goes to `inner` (the v3 broker).
+ */
+export function charterBroker(
+  charterOf: (sessionId: string | undefined) => CharterSessionInfo | undefined,
+  inner: PermissionBroker,
+  log?: (line: string) => void,
+  blocked?: (bot: string) => boolean,
+  memoryWriters: ReadonlySet<string> = new Set(),
+): PermissionBroker {
+  return {
+    decide(check) {
+      const info = charterOf(callerSessionId(check.context as never));
+      if (!info) return inner.decide(check);
+      const name = check.capability.name;
+      if ((MEMORY_WRITE_TOOLS.has(name) || memoryWriters.has(name)) && blocked?.(info.bot)) {
+        log?.(`bot ${info.bot}: denied ${name} (bot_owner_mismatch)`);
+        return { decision: "deny", reason: "This bot's memory writes are off: the Brain's signed-in person is not the bot's owner.", code: "bot_owner_mismatch" };
+      }
+      const input = (check.request as { input?: unknown }).input;
+      const decision = decideCharterCall(info, name, input && typeof input === "object" && !Array.isArray(input) ? (input as Record<string, unknown>) : {}, { nested: isNestedCall(check.context) });
+      if (decision.decision === "deny") log?.(`bot ${info.bot}: denied ${name} (${decision.code})`);
       return decision;
     },
   } as PermissionBroker;

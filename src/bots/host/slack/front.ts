@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 
 import type { PersonRoute, DecisionEntry } from "../../../decisions.js";
 import { SlackApi, SlackError, type SlackTransport } from "./api.js";
@@ -7,6 +8,10 @@ import { SenderAccess, refusalText, type SenderVerdict } from "./access.js";
 import { bootstrapChannel } from "./channel.js";
 import { parseCommand, runCommand, type SlackCommandPorts } from "./commands.js";
 import { SlackMirrorRoute, deskBlocks, parseDeskAction } from "./desk-route.js";
+import { ConversationSessions, keyOfEvent } from "./conversations.js";
+import { NotebookStore } from "../notebook-store.js";
+import { replyCapOf } from "../../core/charter-roles.js";
+import { sdkBotRoot } from "../../core/bot-store.js";
 import { buildSlackPayload, MAX_THREAD_MESSAGES } from "./envelope.js";
 import { SlackSender, SlackSendError, escapeForSlack, sliceEscaped, type Destination } from "./sender.js";
 import { SocketModeClient, type SocketLike } from "./socket.js";
@@ -80,6 +85,10 @@ export class BotSlackFront {
   private ownerUserId: string | undefined;
   private channelId: string | undefined;
   private readonly activeThreads = new Map<string, string>();
+  /** v4 charter bots: one composer session per conversation (M1); undefined for v3 package bots, which start a session per message. */
+  readonly conversations: ConversationSessions | undefined;
+  /** v4 charter bots: the host's notebook files. */
+  readonly notebook: NotebookStore | undefined;
   /** Event ids being taken in: a redelivery arriving before the first is recorded must not start a second session. */
   private readonly inFlight = new Set<string>();
   /** Work that checks a counter and then acts, one at a time per key, so concurrent calls can't all pass the check. */
@@ -96,6 +105,8 @@ export class BotSlackFront {
   ) {
     this.store = new HostSlackStore(context.config.stateRoot, bot.entry.id, () => context.now());
     this.handle = bot.entry.identity?.handle ?? bot.entry.id;
+    this.notebook = bot.identity === "charter" ? new NotebookStore(sdkBotRoot(context.config.stateRoot, bot.entry.id), () => context.now()) : undefined;
+    this.conversations = bot.identity === "charter" ? new ConversationSessions(path.join(context.config.stateRoot, "bots", bot.entry.id, "host", "conversations")) : undefined;
   }
 
   get ready(): boolean {
@@ -216,11 +227,15 @@ export class BotSlackFront {
   }
 
   /** The reply of a `chat` session: to the thread or DM it came from (or the slash command's response_url), at most 3 times. */
-  reply(sessionId: string, text: string): Promise<void> {
-    return this.serialize(`reply:${sessionId}`, () => this.replyNow(sessionId, text));
+  reply(sessionId: string, text: string, ask?: string): Promise<void> {
+    return this.serialize(`reply:${sessionId}`, () => this.replyNow(sessionId, text, ask));
   }
 
-  private async replyNow(sessionId: string, text: string): Promise<void> {
+  private async replyNow(sessionId: string, text: string, ask?: string): Promise<void> {
+    if (this.conversations) {
+      const cap = replyCapOf(this.settings.replyMaxChars);
+      if ([...text].length > cap) throw new Error(`A reply is at most ${cap} characters: one point per message.`);
+    }
     let record = this.store.session(sessionId);
     const sleep = this.options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
     // The event's session is recorded just after `emit` returns, so a very fast reply waits briefly for the mapping.
@@ -234,6 +249,11 @@ export class BotSlackFront {
     if (!event) throw new Error("The Slack message of this session is no longer recorded.");
     await this.sender.send(this.destinationOf(record.eventId, event), text, { origin: "model" });
     this.store.bumpReplies(sessionId);
+    // n9: the host records the ask (one per person per day); a refused ask leaves the reply as sent.
+    if (ask && this.conversations && this.notebook) {
+      const held = this.conversations.ofSession(sessionId);
+      if (held) this.notebook.recordAsk({ person: event.user, text: ask, key: held.key });
+    }
   }
 
   private destinationOf(eventId: string, event: EventRecord): Destination {
@@ -400,6 +420,7 @@ export class BotSlackFront {
       return;
     }
     this.store.bump("sessions");
+    this.notebook?.answered(input.user);
 
     let thread: { name: string; text: string }[] = [];
     if (input.threadTs) {
@@ -421,10 +442,28 @@ export class BotSlackFront {
       message: input.text,
       thread,
     });
+    const conversation = this.conversations ? { key: keyOfEvent({ kind, user: input.user, channel: input.channel, ...(input.threadTs ? { threadTs: input.threadTs } : {}), ...(input.messageTs ? { messageTs: input.messageTs } : {}) }), owner: verdict.isOwner } : undefined;
+    if (conversation && this.conversations) {
+      const held = this.conversations.get(conversation.key);
+      const state = held ? this.context.session(held.sessionId)?.state : undefined;
+      if (held && state !== undefined && state !== "failed") {
+        try {
+          this.context.host.agents.send(held.sessionId, payload.task, "queue");
+          this.conversations.set(conversation.key, { sessionId: held.sessionId, owner: conversation.owner, user: input.user });
+          this.store.putSession(held.sessionId, eventId);
+          this.activeThreads.set(threadKey, held.sessionId);
+          void this.watch(held.sessionId, eventId, record, threadKey);
+          return;
+        } catch (error) {
+          this.context.log(`slack ${this.bot.entry.id}: could not resume ${held.sessionId} (${error instanceof Error ? error.message : String(error)}); starting a new session`);
+        }
+      }
+    }
     const started = await this.context.host.automations.emit(slackEventType(this.bot.entry.id), payload as unknown as Record<string, unknown>);
     for (const { sessionId } of started) {
       this.store.putSession(sessionId, eventId);
       this.activeThreads.set(threadKey, sessionId);
+      if (conversation) this.conversations?.set(conversation.key, { sessionId, owner: conversation.owner, user: input.user });
       void this.watch(sessionId, eventId, record, threadKey);
     }
     if (started.length === 0) {
@@ -499,6 +538,7 @@ export async function runtimeCapabilityRisks(context: BotHostContext, names: rea
   return risks;
 }
 
+const COMPOSER_TASK = "A person wrote to you in Slack; the message is in the event. Answer with marshal.bots.slack.reply, one point per message. Later messages of this conversation arrive in this same session.";
 const CHAT_LINE = "You answer one Slack message. Reply only with marshal.bots.slack.reply (at most 3 replies); you keep no memory and post nowhere else.";
 const WORK_LINE = "In Slack you post incident lines to your own channel with marshal.bots.channel.post, and nothing else.";
 
@@ -508,6 +548,7 @@ const TEXT_INPUT = {
   required: ["text"],
   properties: { text: { type: "string", minLength: 1, maxLength: 3000 } },
 };
+const REPLY_INPUT = { ...TEXT_INPUT, properties: { ...TEXT_INPUT.properties, ask: { type: "string", minLength: 1, maxLength: 600 } } };
 const POSTED_OUTPUT = {
   type: "object",
   additionalProperties: false,
@@ -519,6 +560,8 @@ export type SlackFrontPlugin = BotHostPlugin & {
   /** Wraps a bot's desk route with the Slack mirror (the route keeps its id). */
   wrapDeskRoute(bot: string, inner: PersonRoute, log?: (line: string) => void): PersonRoute;
   readonly fronts: ReadonlyMap<string, BotSlackFront>;
+  /** v4: the conversation a charter composer session holds (its key and whether its latest sender is the owner). */
+  conversationOf(sessionId: string | undefined): { key: string; owner: boolean; user?: string } | undefined;
 };
 
 /** The Slack front as a bot-host plugin (v3 §6, lane S). A bot gets a front only when it has both `identity.slack` and settings. */
@@ -542,12 +585,14 @@ export function slackFrontPlugin(options: SlackFrontOptions): SlackFrontPlugin {
       caller: "bot",
       risk: "low",
       roles: ["chat"],
-      input: TEXT_INPUT,
+      charterRoles: ["composer"],
+      input: REPLY_INPUT,
       output: POSTED_OUTPUT,
       async run(call) {
-        if (Object.keys(call.input).some((key) => key !== "text") || typeof call.input.text !== "string") throw new Error("slack.reply takes only {text}.");
+        if (Object.keys(call.input).some((key) => key !== "text" && key !== "ask") || typeof call.input.text !== "string") throw new Error("slack.reply takes only {text} and an optional {ask}.");
+        if (call.input.ask !== undefined && (typeof call.input.ask !== "string" || !call.input.ask.trim() || call.input.ask.length > 600)) throw new Error("slack.reply's ask is a question of at most 600 characters.");
         if (!call.sessionId) throw new Error("slack.reply needs a calling session.");
-        await frontOf(call.bot).reply(call.sessionId, call.input.text);
+        await frontOf(call.bot).reply(call.sessionId, call.input.text, call.input.ask as string | undefined);
         return { posted: true };
       },
     },
@@ -557,6 +602,7 @@ export function slackFrontPlugin(options: SlackFrontOptions): SlackFrontPlugin {
       caller: "bot",
       risk: "medium",
       roles: ["work"],
+      charterRoles: ["composer"],
       input: TEXT_INPUT,
       output: POSTED_OUTPUT,
       async run(call) {
@@ -570,6 +616,14 @@ export function slackFrontPlugin(options: SlackFrontOptions): SlackFrontPlugin {
   return {
     id: "slack-front",
     fronts,
+    conversationOf(sessionId) {
+      if (!sessionId) return undefined;
+      for (const front of fronts.values()) {
+        const held = front.conversations?.ofSession(sessionId);
+        if (held) return { key: held.key, owner: held.row.owner, ...(held.row.user ? { user: held.row.user } : {}) };
+      }
+      return undefined;
+    },
     operations,
     reservedStatePrefixes: ["host/", "slack/"],
     // A list read for another version of the bot's package is not trusted (a capability may have become `medium`).
@@ -587,8 +641,11 @@ export function slackFrontPlugin(options: SlackFrontOptions): SlackFrontPlugin {
           source: "slack",
           triggerIndex: 0,
           signature: sha("slack", slack.appId, slack.agent, bot.version),
-          role: "chat",
-          input: { name: `${name} Slack`, extension: { id: bot.identity, agent: slack.agent }, triggerType: "event", event: slackEventType(bot.entry.id), enabled },
+          role: bot.identity === "charter" ? "composer" : "chat",
+          input:
+            bot.identity === "charter"
+              ? { name: `${name} Slack`, prompt: COMPOSER_TASK, triggerType: "event", event: slackEventType(bot.entry.id), enabled }
+              : { name: `${name} Slack`, extension: { id: bot.identity, agent: slack.agent }, triggerType: "event", event: slackEventType(bot.entry.id), enabled },
         },
         {
           source: "slackReport",

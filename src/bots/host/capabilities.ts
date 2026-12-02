@@ -171,6 +171,8 @@ export function createBotsProvider(
   options: {
     reserved?: readonly string[];
     roleOf?: (sessionId: string | undefined) => BotRole | undefined;
+    /** v4: the charter role of a charter bot's session; such a session is checked against an operation's `charterRoles`. */
+    charterRoleOf?: (sessionId: string | undefined) => string | undefined;
     /** The running host's context, once it exists (a call before then waits). */
     context?: () => Promise<BotHostContext>;
     /** Whether a bot of this host has that id (an owner operation's `bot` is checked before `run`). */
@@ -230,8 +232,13 @@ export function createBotsProvider(
             return { output: { success: true, ...(await plugin.run({ ...(typeof given.bot === "string" ? { bot: given.bot } : {}), ...(caller ? { sessionId: caller } : {}), by: caller ?? "host", input: given }, hostContext)) } };
           }
           if (!callerBot) return { output: { success: false, error: `${name} is for bot sessions only; this caller carries no bot label.` } };
-          const role = options.roleOf?.(caller) ?? "work";
-          if (!plugin.roles?.includes(role)) return { output: { success: false, error: `${name} is not for a ${role} session.` } };
+          const charterRole = options.charterRoleOf?.(caller);
+          if (charterRole !== undefined) {
+            if (!plugin.charterRoles?.includes(charterRole)) return { output: { success: false, error: `${name} is not for a ${charterRole} session.` } };
+          } else {
+            const role = options.roleOf?.(caller) ?? "work";
+            if (!plugin.roles?.includes(role)) return { output: { success: false, error: `${name} is not for a ${role} session.` } };
+          }
           const hostContext = await options.context();
           return { output: { success: true, ...(await plugin.run({ bot: callerBot, ...(caller ? { sessionId: caller } : {}), by: caller ?? callerBot, input: given }, hostContext)) } };
         }

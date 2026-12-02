@@ -1,6 +1,7 @@
 import type { AutomationInput, JobRequest } from "../../automations.js";
 import type { MarshalHost } from "../../host.js";
 import type { SessionRecord } from "../../session-store.js";
+import type { CharterRole } from "../core/charter-roles.js";
 import type { BotRole, LedgerStore, RunStateStore } from "../types.js";
 import type { BotsApi } from "./capabilities.js";
 import type { BotsConfig } from "./config.js";
@@ -56,7 +57,8 @@ export interface PluginUnit {
   signature: string;
   /** Without labels: reconcile adds the bot's labels plus `botRole`. */
   input: Omit<AutomationInput, "labels">;
-  role: BotRole;
+  /** A v3 role, or (for a charter bot's unit) a charter role; reconcile writes it into the `botRole` label. */
+  role: BotRole | CharterRole;
 }
 
 /** What a plugin sees of the running host. */
@@ -95,6 +97,8 @@ export interface BotOperation {
   output: Json;
   /** For `caller: "bot"`: the roles that may call it; also the broker rule. Required for bot operations. */
   roles?: readonly BotRole[];
+  /** v4: the charter roles that may call it (a charter bot's session is checked against these, not `roles`). */
+  charterRoles?: readonly string[];
   /** For `caller: "bot"`: a broker check on the input. */
   check?(input: Record<string, unknown>): { reason: string; code: string } | undefined;
   /**
