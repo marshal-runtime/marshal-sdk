@@ -364,7 +364,7 @@ test("marshal-sdk bots export: the command writes the store's folder and refuses
   const tokenFile = path.join(root, "token");
   fs.writeFileSync(tokenFile, "t");
   const config = path.join(root, "bots.json");
-  fs.writeFileSync(config, JSON.stringify({ packages: [measurePackage(root)], charters: [dir], workspace: { name: "w", root }, stateRoot: path.join(root, "state"), outRoot: path.join(root, "out"), claude: { tokenFile, configDir: path.join(root, "claude") } }));
+  fs.writeFileSync(config, JSON.stringify({ packages: [measurePackage(root)], charters: [dir], profiles: { "zygstinct-data": { extensions: [] } }, workspace: { name: "w", root }, stateRoot: path.join(root, "state"), outRoot: path.join(root, "out"), claude: { tokenFile, configDir: path.join(root, "claude") } }));
   importSeed(new FileBotStore(path.join(root, "state")), readCharterSeed(dir));
   const written: string[] = [];
   const realWrite = process.stdout.write.bind(process.stdout);
@@ -411,6 +411,7 @@ test("host: a charter-only bot starts, is listed with no agents or routines, and
   const config = parseBotsConfig({
     packages: [measurePackage(root)],
     charters: [seedDir(root)],
+    profiles: { "zygstinct-data": { extensions: [] } },
     creators: [CREATOR],
     workspace: { name: "fixture", root: workspace },
     stateRoot: path.join(root, "state"),
@@ -447,7 +448,7 @@ test("host: a KPI whose measure no listed package provides, and a charter id a p
   fs.mkdirSync(workspace);
   const tokenFile = path.join(root, "token");
   fs.writeFileSync(tokenFile, "t");
-  const base = { packages: [measurePackage(root)], workspace: { name: "f", root: workspace }, stateRoot: path.join(root, "state"), outRoot: path.join(root, "out"), claude: { tokenFile, configDir: path.join(root, "claude") }, overrides: { scheduler: false } };
+  const base = { packages: [measurePackage(root)], profiles: { "zygstinct-data": { extensions: [] } }, workspace: { name: "f", root: workspace }, stateRoot: path.join(root, "state"), outRoot: path.join(root, "out"), claude: { tokenFile, configDir: path.join(root, "claude") }, overrides: { scheduler: false } };
   const bad = seedDir(root, "Be brief.", { kpis: [{ id: "k1", question: "q", unit: "ratio", better: "up", primary: true, measure: { capability: "nobody.provides" } }] });
   const query: QueryFn = () => (async function* () {})();
   await assert.rejects(createBotHost({ config: parseBotsConfig({ ...base, charters: [bad] }), query, kit: false, startScheduler: false, env: {} }), /nobody\.provides, which no listed package provides/);
@@ -535,4 +536,37 @@ test("should-fix 2: the owner can decline a proposal (Not yet); a declined propo
   assert.throws(() => store.decline("syncbot", proposal.id, { clicker: OWNER }), /already declined/);
   assert.equal(store.read("syncbot")!.version, 1);
   assert.equal(store.read("syncbot")!.soul, "Be brief.");
+});
+
+test("host: a charter bot's roles at the session level: consolidator stays v3's, composer is a work-tier writer, an unlabelled session gets the narrowest role", async () => {
+  const root = tmp();
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace);
+  const tokenFile = path.join(root, "token");
+  fs.writeFileSync(tokenFile, "token-one");
+  fs.writeFileSync(`${tokenFile}.expires`, new Date(Date.now() + 3 * 3_600_000).toISOString());
+  const config = parseBotsConfig({
+    packages: [measurePackage(root)],
+    charters: [seedDir(root)],
+    profiles: { "zygstinct-data": { extensions: [] } },
+    creators: [CREATOR],
+    workspace: { name: "fixture", root: workspace },
+    stateRoot: path.join(root, "state"),
+    outRoot: path.join(root, "out"),
+    claude: { tokenFile, configDir: path.join(root, "claude-home") },
+    overrides: { scheduler: false },
+  });
+  let context: { roleOfSession(id: string | undefined): string | undefined } | undefined;
+  const query: QueryFn = () => (async function* () {})();
+  const botHost = await createBotHost({ config, query, kit: false, startScheduler: false, env: {}, plugins: [{ id: "probe", start: async (given: never) => void (context = given) }] });
+  try {
+    const roleWith = (labels: Record<string, string>) => context!.roleOfSession(botHost.host.sessions.create({ title: "t", runtime: "claude", native: { kind: "claude", cwd: workspace }, labels }).id);
+    assert.equal(roleWith({ bot: "syncbot", botRole: "consolidator" }), "consolidator");
+    assert.equal(roleWith({ bot: "syncbot", botRole: "composer" }), "work");
+    assert.equal(roleWith({ bot: "syncbot", botRole: "kpi" }), "chat");
+    assert.equal(roleWith({ bot: "syncbot" }), "chat", "no role label: not the widest");
+    assert.equal(roleWith({ bot: "syncbot", botRole: "nonsense" }), "chat");
+  } finally {
+    await botHost.dispose();
+  }
 });

@@ -15,6 +15,16 @@ export const BotsConfigSchema = z
     charters: z.array(absolute).max(32).optional(),
     /** v4 M4.5: who may change a bot's `owner` or `senders`, and only through the factory. */
     creators: z.array(z.string().email().max(256)).max(16).optional(),
+    /**
+     * v4 (DESIGN-v4 §4): what a charter bot may call is built from its profile: `extensions` contribute the surface (their
+     * capabilities); `composerCapabilities` names the few the composer may call, each of which must be `low` risk (checked at start).
+     */
+    profiles: z
+      .record(
+        z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/),
+        z.object({ extensions: z.array(z.string().min(1).max(256)).max(64), composerCapabilities: z.array(z.string().min(1).max(256)).max(64).default([]) }).strict(),
+      )
+      .optional(),
     workspace: z.object({ name: z.string().min(1).max(128), root: absolute }).strict(),
     stateRoot: absolute,
     outRoot: absolute,
@@ -42,6 +52,8 @@ export const BotsConfigSchema = z
             appTokenFile: absolute,
             allow: z.array(z.string().email().max(256)).max(64).optional(),
             channel: z.enum(["private", "public"]).optional(),
+            /** v4 m12: a charter bot's `slack.reply` length cap (default 700). Only the owner, in this file, raises it. */
+            replyMaxChars: z.number().int().min(1).max(3000).optional(),
           })
           .strict(),
       )

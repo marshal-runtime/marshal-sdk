@@ -25,12 +25,18 @@ import {
 } from "../core/index.js";
 import { BOT_LABEL, BOT_ROLE_LABEL, BOT_ROLES, type BotEntry, type BotRole, type BudgetRow, type ControlRow, type CostRow, type KpiRow, type LedgerRow, type LedgerStore, type MonthToDate, type ReportCard, type RunStateStore } from "../types.js";
 import { charterEntry } from "../core/charter.js";
+import { CHARTER_ROLE_ASBOT, CHARTER_TASK_LABEL, charterReadRoots, charterRoleFor, isCharterRole, type CharterRole, type CharterSessionInfo, type ProfileSurface } from "../core/charter-roles.js";
+import { charterPromptLayer, preferencesVisible } from "../core/charter-prompt.js";
+import { notebookViewFor, renderNotebook } from "../core/notebook.js";
+import { sdkBotRoot } from "../core/bot-store.js";
+import { resolveProfiles } from "./charter-host.js";
+import { NotebookStore, readPerson } from "./notebook-store.js";
 import { configPathProblems, type BotsConfig } from "./config.js";
 import { importSeed, readCharterSeed } from "./charter-seed.js";
 import { FileBotStore } from "./file-bot-store.js";
 import { createBotsProvider, type BotsApi } from "./capabilities.js";
 import { claudeLaunchOptions } from "./claude-launch.js";
-import { BASE_BOT_TOOLS, botBroker, botCanUseTool, prepareBotEnvironment, type BotSessionInfo } from "./guards.js";
+import { BASE_BOT_TOOLS, botBroker, botCanUseTool, charterBroker, prepareBotEnvironment, type BotSessionInfo } from "./guards.js";
 import { acquireHostLock } from "./host-lock.js";
 import { BOT_LAYER_MAX_CHARS, botPromptLayer } from "./prompt-layer.js";
 import { hostCommandPorts } from "./slack/ports.js";
@@ -66,6 +72,8 @@ export interface HostedBot extends LoadedBot {
   stateDir: string;
   /** The package root as bots.json names it (extension configuration is keyed by it). */
   configRoot: string;
+  /** v4 charter bots: the `bots.json` profile the charter names. */
+  charterProfile?: string;
 }
 
 export interface BotHostOptions {
@@ -151,11 +159,13 @@ function loadCharterBots(config: BotsConfig, log: (line: string) => void, bots: 
     const { stored } = importSeed(store, seed, log);
     const entry = charterEntry(stored.charter);
     if (bots.has(entry.id)) throw new Error(`Bot id "${entry.id}" is declared by ${bots.get(entry.id)!.identity} and by the charter in ${dir}; bot ids are unique per host.`);
+    if (!config.profiles?.[stored.charter.profile]) throw new Error(`charter "${entry.id}": profile "${stored.charter.profile}" is not in bots.json profiles.`);
     for (const kpi of entry.kpis ?? []) if (!capabilities.has(kpi.measure.capability)) throw new Error(`charter "${entry.id}": KPI "${kpi.id}" measures ${kpi.measure.capability}, which no listed package provides.`);
     bots.set(entry.id, {
       // `overrides.owner` (a test knob) does not apply to charter bots: the store's owner is the one the click check uses.
       entry,
       identity: "charter",
+      charterProfile: stored.charter.profile,
       version: String(stored.version),
       packageRoot: dir,
       capabilities,
@@ -245,17 +255,64 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
     const label = session?.labels?.[BOT_ROLE_LABEL];
     // An unknown role label gets the narrowest role, never the widest: chat (no memory or state writes).
     // Since M3 the consolidator writes patterns and pages, so it is not the narrowest.
+    if (bots.get(botNameOf(session)!)?.identity === "charter") {
+      // A charter bot's session without a charter role label gets the narrowest role (its calls are all refused, see charterRoleOf).
+      return label !== undefined && isCharterRole(label) ? CHARTER_ROLE_ASBOT[label] : "chat";
+    }
     return label === undefined ? "work" : (BOT_ROLES as readonly string[]).includes(label) ? (label as BotRole) : "chat";
+  };
+  /** v4: the charter role of a charter bot's session (its `botRole` label); undefined for v3 package bots. */
+  const charterRoleOf = (session: SessionRecord | undefined): CharterRole | undefined => {
+    const name = botNameOf(session);
+    const label = session?.labels?.[BOT_ROLE_LABEL];
+    return name ? charterRoleFor(bots.get(name)?.identity === "charter", label) : undefined;
+  };
+  const profiles = new Map<string, ProfileSurface>();
+  const slackPlugin = (): SlackFrontPlugin | undefined => plugins.find((plugin): plugin is SlackFrontPlugin => plugin.id === "slack-front");
+  const charterInfoOf = (session: SessionRecord | undefined): CharterSessionInfo | undefined => {
+    const role = charterRoleOf(session);
+    const name = botNameOf(session);
+    if (!role || !name) return undefined;
+    const bot = bots.get(name)!;
+    const conversation = slackPlugin()?.conversationOf(session?.id);
+    const task = session?.labels?.[CHARTER_TASK_LABEL];
+    // Fail closed: a profile that is not resolved yet (or unknown) has an empty surface.
+    const profile = profiles.get(bot.charterProfile ?? "") ?? { id: bot.charterProfile ?? "", capabilities: new Map(), composerCapabilities: new Set<string>() };
+    return {
+      bot: name,
+      role,
+      profile,
+      ...(task ? { taskCapabilities: new Set(task.split(",").map((item) => item.trim()).filter(Boolean)) } : {}),
+      ...(conversation ? { conversation: { key: conversation.key, owner: conversation.owner } } : {}),
+      readRoots: charterReadRoots(role, [config.workspace.root, bot.outDir]),
+    };
   };
   const infoOf = (session: SessionRecord | undefined): BotSessionInfo | undefined => {
     const name = botNameOf(session);
     if (!name) return undefined;
     const bot = bots.get(name)!;
     const role = roleOf(session)!;
+    const charterRole = charterRoleOf(session);
+    if (charterRole) return { bot: name, role, ownCapabilities: new Set(), readRoots: charterReadRoots(charterRole, [config.workspace.root, bot.outDir]) };
     return { bot: name, role, ownCapabilities: capabilitiesFor(bot, role), // A Slack chat turn reads the workspace only: the bot's output folder holds its desk and findings (r4 N9, review of #197).
       readRoots: role === "chat" ? [config.workspace.root] : [config.workspace.root, bot.outDir] };
   };
   const botOfSessionId = (id: string | undefined) => infoOf(sessionOf(id));
+  const charterOfSessionId = (id: string | undefined) => charterInfoOf(sessionOf(id));
+  const charterStore = new FileBotStore(config.stateRoot, { creators: config.creators });
+  /** A charter session's prompt layer: role text, soul from the store, the bot section, and for a composer the notebook (its person's asks only) and, in that person's DM, their preferences. */
+  const charterLayerOf = (session: SessionRecord, role: Exclude<CharterRole, "consolidator">) => {
+    const name = botNameOf(session)!;
+    const stored = charterStore.read(name);
+    if (!stored) return undefined;
+    const conversation = slackPlugin()?.conversationOf(session.id);
+    const root = sdkBotRoot(config.stateRoot, name);
+    // Asks show only in a DM session (n9): a thread or channel session holds more than one person's text.
+    const person = conversation && conversation.key === `dm:${conversation.user}` ? conversation.user : undefined;
+    const notebook = role === "composer" ? renderNotebook(notebookViewFor(new NotebookStore(root, now).read(), person)) : undefined;
+    const preferences = role === "composer" && preferencesVisible(conversation?.key, conversation?.user) && conversation?.user ? readPerson(root, conversation.user)?.preferences : undefined;
+    return charterPromptLayer({ role, charter: stored.charter, soul: stored.soul, soulVersion: stored.version, ...(notebook ? { notebook } : {}), ...(preferences?.length ? { preferences } : {}), ...(config.slack?.[name]?.replyMaxChars !== undefined ? { replyCap: config.slack[name]!.replyMaxChars } : {}) });
+  };
   /** Bots whose Brain caller is not their owner (r4 N9.2): no memory writes for their sessions. */
   const ownerMismatch = new Set<string>();
 
@@ -639,7 +696,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       return filterKnowledgeResult(result, { workspaceScope, slice: `${workspaceScope}/bot=${name}`, owner: bots.get(name)!.entry.owner });
     },
     permissions: {
-      broker: botBroker(botOfSessionId, log, toolRules, (name) => ownerMismatch.has(name), pluginMemoryWriters(plugins)),
+      broker: charterBroker(charterOfSessionId, botBroker(botOfSessionId, log, toolRules, (name) => ownerMismatch.has(name), pluginMemoryWriters(plugins)), log, (name) => ownerMismatch.has(name), pluginMemoryWriters(plugins)),
       canUseTool: botCanUseTool(botOfSessionId, config.workspace.root, log),
     },
     providerSources: [
@@ -648,6 +705,7 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
         createBotsProvider(api, pluginOperations, {
           reserved,
           roleOf: (id) => roleOf(sessionOf(id)),
+          charterRoleOf: (id) => charterRoleOf(sessionOf(id)),
           context: contextOf,
           hasBot: (name) => bots.has(name),
           offline: (name) => (offline.has(operationPlugin.get(name) ?? "") ? `${name} is off: its plugin ${operationPlugin.get(name)} did not start.` : undefined),
@@ -659,6 +717,8 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
         const name = botNameOf(session);
         if (!name) return undefined;
         const bot = bots.get(name)!;
+        const charterRole = charterRoleOf(session);
+        if (charterRole && charterRole !== "consolidator") return charterLayerOf(session, charterRole);
         const budgetUsd = budgetOf(bot);
         return layerOf(bot, roleOf(session)!, spend.get(name)?.spentUsd ?? 0, budgetUsd);
       },
@@ -778,6 +838,8 @@ async function startBotHost(options: BotHostOptions): Promise<BotHost> {
       memoryWritesBlocked: (name) => ownerMismatch.has(name),
     };
     reconcileRef = reconcile;
+    // The profiles' surfaces and the composer's `low`-risk floor (n1): a bad profile fails the start, before any session runs.
+    for (const [id, surface] of await resolveProfiles(config, created as never)) profiles.set(id, surface);
     await reconcile();
     contextReady(pluginContext);
     for (const plugin of plugins) {

@@ -131,6 +131,61 @@ No session can write `host/`: run-state keys stay under `bots/<bot>/state/` (a k
 
 **Export.** `marshal-sdk bots export <bot> --config bots.json --out <dir> [--with-history]` writes `bot.json` (with `soul: "soul.md"`), `soul.md` and `routines/*.json` for a PR. It never writes `host/slack/`, `state/`, proposals, people, the notebook or anything from `bots.json`. Exporting and seeding an empty store with the folder gives the same charter and soul.
 
+## Charter bots: roles, conversations, notebook and prompt (v4 V3)
+
+A charter bot (V2) names one **profile** in `bots.json`. The profile is a list of extensions; its **surface** is every capability those extensions contribute, each with its `risk` from the catalog (the worst of the capability's permissions; none listed counts as `high`).
+
+```json
+"profiles": {
+  "storefront": {
+    "extensions": ["@zyg/shop-reads", "@zyg/shop-writes"],
+    "composerCapabilities": ["shop.orders.today"]
+  }
+}
+```
+
+`composerCapabilities` is the only part of the surface the composer gets. Each name must exist on the profile and be `low` risk; the host refuses to start otherwise. A charter that names a profile `bots.json` does not have fails the start too.
+
+### Role tables
+
+One explicit table per role: its host tools by name, plus a filter over the surface. `routines.*`, `workers.*`, `kpis.propose`, `soul.*` and `result.flag` are built in V4; here they are names only.
+
+| Role | Host tools | Profile surface |
+|---|---|---|
+| `composer` | `slack.reply`, `channel.post`, `routines.*`, `workers.*`, `kpis.propose`, `soul.get`, `soul.propose`, `remember` (own slice), `state`, `recall`, Brain reads, `self` | `composerCapabilities` only |
+| `worker` | `remember`, `state`, `recall`, Brain reads, `recordDecision`, `self` | the whole surface |
+| `routine-tier1`, `routine-tier2` | as `worker` | the whole surface |
+| `routine-tier3` | `state`, `result.flag`, `self` | only the capabilities its task names (the `charterTask` session label) |
+| `kpi` | none | `low`-risk capabilities only |
+| `consolidator` | v3's, unchanged (the kit's operations and tool table; a charter bot's consolidator session is not a charter role) | none |
+
+Rules for every role:
+
+- **Never served**, whatever a table or a profile says: `marshal.tool.createAutomation`, `updateAutomation`, `deleteAutomation`, `runAutomationNow`; `forget`, `messageSession`, `startLane`, `updateSettings`, `goalSet`; `marshal.bots.pause`, `resume`, `runNow`.
+- A `marshal.bots.*` call that names another bot is refused. State keys and prefixes under `host/` are refused: the store, the notebook and the people files are written only by the host.
+- `decideBotCall`'s argument checks apply to every role that has the tool: `remember` only into the bot's slice with no `preference` and no `alwaysOn`; `knowledge.search` needs explicit non-memory kinds; `knowledge.context`, `impact` and `path` are not called from inside TypeScript and never on a memory node.
+- **Native tools on this host (§4):** `Read`, `Grep` and `Glob` under the bot's roots for `worker` and `routine-tier1`/`tier2` only; the composer, `routine-tier3`, `kpi` and the consolidator get none. `Bash`, `Edit` and `Write` are refused, because nothing here confines a shell. zyg-agents' rule (DESIGN-v4 §4) is different and is enforced by its engine (V5): `Bash` only inside the agent-user sandbox, `Edit` and `Write` only when the profile says `repoWrite: true`.
+- A charter bot's session with no charter role label is refused every call.
+- v3 package bots keep `ROLE_TOOLS` and their guards unchanged.
+
+### Conversations (M1)
+
+A composer session belongs to one conversation: `dm:<slack user>`, `slack:<channel>:<thread root>`, or `channel` (results nobody asked for). The Slack front keeps the key → session index in `<stateRoot>/bots/<id>/host/conversations/` and resumes that session with the next message (queued behind a running turn) instead of starting one per message; a failed session is replaced. A worker or routine result goes to the session that asked; otherwise to the `channel` session and only when flagged. A quiet result is a ledger row only.
+
+The sender rule is v3's: the owner plus `senders`, matched by verified email.
+
+**n10 (decision):** a composer writes memory and state only in a conversation the owner alone has written into: the flag turns false when anyone else speaks and never returns to true. In any other conversation the write is **refused** (`bot_not_owner_conversation`); it is not stored as an episode. Reads and the reply stay open.
+
+### The notebook (n9)
+
+`host/notebook.json` is written by the host from the ledger and the store; no session tool writes it. It holds open asks, routines and their last results, KPIs with their latest values, workers in flight and the last 10 notable results. A DM session sees its own person's open asks plus those bot-level facts; thread and channel sessions see the bot-level facts only. Never another person's asks. `slack.reply {text, ask?}`: the host records `ask` as an open ask, at most one per person per day (a second is dropped, the reply still goes out); the person's next message closes it.
+
+### The prompt
+
+`roleText` is V1's autonomy section for the role plus, for the composer, the base character rules (one point per message, one question a day, confidence follows the sample, no plumbing, humour only after the person's). They sit in the role text, so the soul cannot remove them. The soul is the store's overlay (`renderSoulOverlay`); one `bot` section holds the name, owner, purpose, role, channel and KPI definitions; the memory block stays where the host puts it; the composer also gets the notebook. A person's `host/people/<slack user>.json` preferences show only in that person's DM session. The composer, tier2, tier3 and kpi use the lean base (`botPromptOverride`); worker and tier1 keep the full one.
+
+`slack.reply`'s length cap is 700 characters for a charter bot; only the owner raises it, with `slack.<bot>.replyMaxChars` in `bots.json` (at most 3000).
+
 ## What a bot session may do
 
 A bot session is any session labelled `bot`. The host enforces read-only behaviour; these are not prompt instructions.
