@@ -10,8 +10,8 @@
     "marshal-claude": "dist/src/claude-bridge-cli.js"
   },
   "scripts": {
-    "build": "node build.mjs && node extensions/org/build.mjs",
-    "test": "node build.mjs && node extensions/org/build.mjs && node --test \"dist/test/*.test.js\"",
+    "build": "node build.mjs && node extensions/org/build.mjs && node extensions/databot/build.mjs",
+    "test": "node build.mjs && node extensions/org/build.mjs && node extensions/databot/build.mjs && node --test \"dist/test/*.test.js\"",
     "image": "node image/prepare.mjs",
     "pack": "node image/pack.mjs",
     "vendor:packs": "node scripts/vendor-packs.mjs",
@@ -59,7 +59,7 @@
       "@marshal/agent-runtime-core": "file:vendor/packs/marshal-agent-runtime-core-0.1.0-marshal-host-96.tgz",
       "@marshal/agent-runtime-delegation": "file:vendor/packs/marshal-agent-runtime-delegation-0.1.0-marshal-host-96.tgz",
       "@marshal/agent-runtime-effects": "file:vendor/packs/marshal-agent-runtime-effects-0.1.0-marshal-host-96.tgz",
-      "@marshal/agent-runtime-extensions": "file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-marshal-host-96.tgz",
+      "@marshal/agent-runtime-extensions": "file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-bots.1.tgz",
       "@marshal/agent-runtime-host": "file:vendor/packs/marshal-agent-runtime-host-0.1.0-marshal-host-96.tgz",
       "@marshal/agent-runtime-manifest": "file:vendor/packs/marshal-agent-runtime-manifest-0.1.0-marshal-host-96.tgz",
       "@marshal/agent-runtime-org": "file:vendor/packs/marshal-agent-runtime-org-0.1.0-marshal-host-96.tgz",

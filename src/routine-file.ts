@@ -1,7 +1,8 @@
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 
-import { isTenantZone, type AutomationInput } from "./automations.js";
+import type { AutomationInput } from "./automations.js";
+import { isTenantZone } from "./tenant-zone.js";
 
 /**
  * Marshal's routine file (`.marshal/routines/<id>.yaml`), the same schema the desktop (common/routines/routine-definition.ts)

@@ -7,10 +7,13 @@
 import { RUNTIME_PROTOCOL_VERSION, type CapabilityProvider, type InvocationContext } from "@marshal/runtime";
 
 import { callerSessionId } from "./agent-provider.js";
+import { scopeString, type BrainMemoryLink, type MemoryScope } from "./memory-shapes.js";
 import type { JevAskRequest } from "./models/jev/api.js";
 import type { JudgeResult } from "./models/judge.js";
 import type { PromptMemoryEntry, SessionPromptContext } from "./prompt.js";
 import type { SessionRecord, SessionStore } from "./session-store.js";
+
+export { scopeString, type BrainMemoryLink, type MemoryScope };
 
 export const MEMORY_CATEGORIES = ["preference", "decision", "fact", "context"] as const;
 export type MemoryCategory = (typeof MEMORY_CATEGORIES)[number];
@@ -22,32 +25,6 @@ export type MemoryCategory = (typeof MEMORY_CATEGORIES)[number];
  */
 export const MEMORY_HOMES = ["personal", "workspace"] as const;
 export type MemoryHome = (typeof MEMORY_HOMES)[number];
-
-/**
- * A place memories are kept for, inside one Brain store. Marley: `{id: "brand", key: {brand}}` and
- * `{id: "person", key: {brand, member}}`; a single-workspace host: `{id: "workspace", key: {workspace}}`.
- */
-export interface MemoryScope {
-  /** The scope's name as sessions use it (`appliesTo`): lower-case letters, digits, `-`, `_`. */
-  id: string;
-  key: Record<string, string>;
-  /**
-   * A single bare value instead of `key`: the scope string is `<id>:<name>`, the name as given. The workspace home uses
-   * it (`workspace:<workspace name>`), byte for byte the desktop's `workspaceScope` and the Brain extension's default.
-   */
-  name?: string;
-}
-
-/** One edge from a memory: exactly one target (a graph node, a code path with an optional symbol, a session, a person). */
-export interface BrainMemoryLink {
-  nodeId?: string;
-  path?: string;
-  symbol?: string;
-  sessionId?: string;
-  personId?: string;
-  /** The edge's relation, e.g. `about`, `explains`, `learned_in`. The Brain picks one when absent. */
-  rel?: string;
-}
 
 /** A memory node as the Brain returns it. */
 export interface BrainMemory {
@@ -64,8 +41,28 @@ export interface BrainMemory {
   /** The session that wrote it. */
   sessionId?: string;
   author?: string;
+  /**
+   * Who may read it, as the Brain stores it (`staff`, `user:<email>`, `brand:<id>`, `group:<name>`), when the route
+   * returns it. A bot's slice keeps only rows whose access is its owner's alone (v3 r4 N1).
+   */
+  access?: string[];
+  /** The record's version, when the route returns it: a promotion is bound to the version it was asked about. */
+  version?: number;
+  /** When the row was retired, when the route returns it: a create answered with a retired row is not a new row. */
+  retiredAt?: string;
   /** The home of the store it was read from or written to (set by the host when the session's store has one). */
   home?: MemoryHome;
+}
+
+/** Who the words of a memory came from (the Brain's memory card, always recorded as claimed, never verified). */
+export const MEMORY_STATED_BY = ["person", "person-quoted", "agent", "source", "import"] as const;
+export type MemoryStatedBy = (typeof MEMORY_STATED_BY)[number];
+
+/** A page of a scope listing: the Brain's cursor counts stored rows, so a short page is not the end; `nextOffset` is. */
+export interface BrainMemoryPage {
+  memories: BrainMemory[];
+  /** Absent at the end of the listing. */
+  nextOffset?: number;
 }
 
 /**
@@ -88,17 +85,52 @@ export interface BrainMemoryRoute {
     /** An import of an existing memory: the same id written again replaces that node (idempotent), and createdAt keeps its date. */
     id?: string;
     createdAt?: string;
+    /** `me`: readable by the writer alone (a bot's slice rows, v3 §2.1); `team`: the scope's default. */
+    audience?: "team" | "me";
+    /** A stable key: a create whose keyed row exists answers that row unchanged (the Brain's id is hash(author, key)). */
+    key?: string;
+    /** The memory card (v3 §1.4 step A): sent only when the Brain extension's schema lists it. */
+    statedBy?: MemoryStatedBy;
+    statedSessionId?: string;
+    /** `bot:<workspace>/<id>` (v3 §1.4 step B): sent only when the extension and the Brain both offer it. */
+    actingAs?: string;
+    /** A bot slice route only, set by the host (never reachable from model input): a re-homed copy of a pre-v3 row, exempt from the link rule. */
+    rehomed?: true;
   }): Promise<BrainMemory>;
-  /** `links` replaces the memory's whole link set. `scopes`: the session's scopes, where the memory is looked for. */
-  update(input: { id: string; scopes: string[]; content?: string; category?: MemoryCategory; alwaysOn?: boolean; links?: BrainMemoryLink[] }): Promise<BrainMemory>;
+  /**
+   * `links` replaces the memory's whole link set. `scopes`: the session's scopes. The Brain's `scopes` is not a filter
+   * (every memory the caller may read is in reach), so a fence reads the record first (`get`) and checks its own scope.
+   */
+  update(input: {
+    id: string;
+    scopes: string[];
+    content?: string;
+    category?: MemoryCategory;
+    alwaysOn?: boolean;
+    links?: BrainMemoryLink[];
+    statedBy?: MemoryStatedBy;
+    statedSessionId?: string;
+    actingAs?: string;
+  }): Promise<BrainMemory>;
   /** Adds edges. */
-  link(input: { id: string; scopes: string[]; links: BrainMemoryLink[] }): Promise<BrainMemory>;
-  /** False when no memory of the session's scopes has that id. */
-  delete(input: { id: string; scopes: string[] }): Promise<boolean>;
+  link(input: { id: string; scopes: string[]; links: BrainMemoryLink[]; actingAs?: string }): Promise<BrainMemory>;
+  /** False when no memory of the session's scopes has that id. Never purges: a retired row can be restored. */
+  delete(input: { id: string; scopes: string[]; reason?: string; actingAs?: string }): Promise<boolean>;
+  /** One record by id, with its stored scope (and access when the Brain returns it); undefined when there is none. */
+  get?(input: { id: string }): Promise<BrainMemory | undefined>;
+  /** Restores a retired row. */
+  restore?(input: { id: string }): Promise<BrainMemory>;
+  /** One page of a listing with the Brain's cursor kept (`list` drops it). */
+  listPage?(input: { scope?: string; scopePrefix?: string; alwaysOn?: boolean; since?: string; category?: MemoryCategory; limit: number; offset?: number }): Promise<BrainMemoryPage>;
   /** The Brain's existing hybrid search restricted to memory nodes of these scopes (its ranking, unchanged). */
   search(input: { query: string; scopes: string[]; limit: number; category?: MemoryCategory }): Promise<BrainMemory[]>;
   /** Memories of one scope, newest first: the prompt block (`alwaysOn`) and a day's review (`since`). */
   list(input: { scope: string; alwaysOn?: boolean; since?: string; limit: number }): Promise<BrainMemory[]>;
+  /**
+   * Input fields the route's create accepts beyond the base set (`statedBy`, `actingAs`, ...), read from the Brain
+   * extension's schema; a route that sends only the base set leaves it out. Decides by structure what a write may carry.
+   */
+  createFields?(): Promise<ReadonlySet<string>>;
   /**
    * The Brain's `memory_start` answer for the signed-in person (their page, what they saved since it was compiled, the
    * workspace's rules); the Brain derives the person from the sign-in, so the input names only the workspace. Only a
@@ -113,6 +145,23 @@ export interface MemoryStore {
   scopes: readonly MemoryScope[];
   /** Required when a session has several stores (one per home); a single store may leave it out. */
   home?: MemoryHome;
+  /**
+   * The scope id a non-preference `remember` without `appliesTo` writes to; one that names no scope fails the write.
+   * Default: the broadest scope (`scopes[0]`).
+   */
+  writeScope?: string;
+  /**
+   * Entries that open the session's memory block, before its relevant memories (v3 §2.5: a bot's playbook page). Only
+   * a store that has a page implements it; a failure renders nothing and never fails the turn.
+   */
+  opening?: () => Promise<{ id: string; text: string }[]>;
+  /**
+   * How long the session's turn waits for `opening` before it goes on without it. Default 6 s. A failed opening is asked
+   * again only on the session's next turn, so a store whose sessions often have one turn (a bot's scheduled run) sets more.
+   */
+  openingTimeoutMs?: number;
+  /** False: the store's rows never enter the prompt's memory block (a bot's consolidator sees only the rows it listed, r4 m9). */
+  inPrompt?: false;
 }
 
 export interface MemoryOptions {
@@ -281,28 +330,20 @@ export function decideRelevance(judge: JudgeCall, options: { threshold?: number;
 }
 
 const SCOPE_ID = /^[a-z0-9][a-z0-9_-]{0,39}$/;
-// `@` stays so a person scope is `person:email=<email>`, the form the Brain checks the writer against.
-const KEY_PART = /[^A-Za-z0-9._@-]+/g;
-
-/** `<id>:<k>=<v>/...`: the scope as the Brain stores it, an opaque equality key. */
-export function scopeString(scope: MemoryScope): string {
-  if (scope.name !== undefined) return `${scope.id}:${scope.name}`;
-  const parts = Object.entries(scope.key)
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([key, value]) => `${key.replace(KEY_PART, "-")}=${String(value).replace(KEY_PART, "-")}`);
-  return `${scope.id}:${parts.join("/")}`;
-}
-
 /** Runs one Brain capability (the host's runtime, as the host). */
 export type BrainCall = (capability: string, input: Record<string, unknown>) => Promise<unknown>;
+
+/** A capability's descriptor as the runtime lists it: its `inputSchema.properties` decide `createFields`. */
+export type BrainDescribe = (capability: string) => Promise<{ inputSchema?: { properties?: Record<string, unknown> } } | undefined>;
 
 /**
  * The company Brain's memory capabilities as a route: `memory.create`, `memory.update`, `memory.link`,
  * `memory.delete`, `memory.list` and `memory.search`, each taking and returning the route's shapes. With `home`, every
  * call carries it, so the Brain extension uses that home's Brain only (the host merges the homes itself).
  */
-export function brainCapabilityRoute(id: string, rawCall: BrainCall, options: { home?: MemoryHome } = {}): BrainMemoryRoute {
+export function brainCapabilityRoute(id: string, rawCall: BrainCall, options: { home?: MemoryHome; describe?: BrainDescribe; now?: () => number } = {}): BrainMemoryRoute {
   const call: BrainCall = options.home ? (capability, input) => rawCall(capability, capability.startsWith("memory.") ? { ...input, home: options.home } : input) : rawCall;
+  let fields: { at: number; names: ReadonlySet<string> } | undefined;
   const one = (value: unknown): BrainMemory => {
     const record = (value as { memory?: unknown })?.memory ?? value;
     return record as BrainMemory;
@@ -344,7 +385,74 @@ export function brainCapabilityRoute(id: string, rawCall: BrainCall, options: { 
       }
     },
     start: async (input) => call("memory.start", input),
+    get: async (input) => {
+      let answer: unknown;
+      try {
+        answer = await call("memory.get", input);
+      } catch (error) {
+        if (missing(error)) return undefined;
+        throw error;
+      }
+      const record = (answer as { memory?: unknown } | null | undefined)?.memory ?? answer;
+      if (!record || typeof record !== "object") return undefined;
+      // Fail closed: an answer without a stored scope (a ledger entry) cannot be fenced.
+      if (typeof (record as { scope?: unknown }).scope !== "string" || (record as { scope: string }).scope === "") {
+        throw Object.assign(new Error("The Brain answered a memory without its scope."), { code: "invalid-request" });
+      }
+      return record as BrainMemory;
+    },
+    restore: async (input) => one(await call("memory.restore", input)),
+    listPage: async (input) => {
+      const answer = await call("memory.list", input).catch((error: unknown) => {
+        if (missing(error)) return { memories: [] };
+        throw error;
+      });
+      const next = (answer as { nextOffset?: unknown } | null | undefined)?.nextOffset;
+      return { memories: many(answer), ...(typeof next === "number" ? { nextOffset: next } : {}) };
+    },
+    createFields: async () => {
+      const now = (options.now ?? Date.now)();
+      if (fields && now - fields.at < CREATE_FIELDS_TTL_MS) return fields.names;
+      const descriptor = await options.describe?.("memory.create");
+      const names = new Set(Object.keys(descriptor?.inputSchema?.properties ?? {}));
+      fields = { at: now, names };
+      return names;
+    },
   };
+}
+
+/** How long a read of the extension's `memory.create` schema is kept. */
+const CREATE_FIELDS_TTL_MS = 60 * 60 * 1000;
+
+/** Pages a complete listing may take at most; reached first, the listing is reported incomplete. */
+export const LIST_ALL_MAX_PAGES = 20;
+
+/**
+ * Every row of a listing: follows the Brain's cursor to its end, up to `maxPages`. The cursor counts stored rows and
+ * thins a page to the live, readable ones, so a short page is not the end (v3 r4 N3). `complete` is false when the cap
+ * was reached first or the route has no cursor and answered a full page.
+ */
+export async function listAll(
+  route: BrainMemoryRoute,
+  input: { scope?: string; scopePrefix?: string; alwaysOn?: boolean; since?: string; category?: MemoryCategory; limit?: number },
+  options: { maxPages?: number } = {},
+): Promise<{ memories: BrainMemory[]; complete: boolean }> {
+  const limit = input.limit ?? 200;
+  const { limit: _limit, ...rest } = input;
+  if (!route.listPage) {
+    if (!rest.scope) throw new Error("This route lists one scope at a time and has no cursor.");
+    const memories = await route.list({ ...rest, scope: rest.scope, limit });
+    return { memories, complete: memories.length < limit };
+  }
+  const memories: BrainMemory[] = [];
+  let offset: number | undefined;
+  for (let page = 0; page < (options.maxPages ?? LIST_ALL_MAX_PAGES); page++) {
+    const answer = await route.listPage({ ...rest, limit, ...(offset !== undefined ? { offset } : {}) });
+    memories.push(...answer.memories);
+    if (answer.nextOffset === undefined) return { memories, complete: true };
+    offset = answer.nextOffset;
+  }
+  return { memories, complete: false };
 }
 
 /**
@@ -360,10 +468,23 @@ export function companyBrainStores(call: BrainCall, input: { workspace: string; 
   ];
 }
 
-/** The Brain extension does not have that capability (yet). */
+/**
+ * The code of a failed Brain call. `host.invoke` throws an error with no `code` and the runtime's response (`status`,
+ * `error.code`); a test double or an in-process route sets `code`. One reader for all of them.
+ */
+export function errorCodeOf(error: unknown): string {
+  const failure = error as { code?: unknown; response?: { status?: unknown; error?: { code?: unknown } } } | null | undefined;
+  const code = failure?.code ?? failure?.response?.error?.code ?? failure?.response?.status;
+  return typeof code === "string" ? code : "";
+}
+
+/** Codes of a failed Brain call that mean no such record: the extension's `cloud_brain_not_found`, and the older spellings. */
+export const NOT_FOUND_CODES: ReadonlySet<string> = new Set(["cloud_brain_not_found", "not_found", "not-found", "node_not_found"]);
+
+/** The Brain extension does not have that capability (yet), or has no such record. */
 const missing = (error: unknown): boolean => {
-  const code = String((error as { code?: unknown })?.code ?? "");
-  return code === "not_found" || code === "not-found" || /capability_not_found|not registered|unknown capability/i.test(String((error as Error)?.message ?? ""));
+  const code = errorCodeOf(error);
+  return NOT_FOUND_CODES.has(code) || /capability_not_found|not registered|unknown capability/i.test(String((error as Error)?.message ?? ""));
 };
 
 const unavailable = () => Object.assign(new Error("This session has no memory store: the host connects no Brain."), { code: "unavailable" });
@@ -463,6 +584,10 @@ export class HostMemory {
   private readonly cache = new Map<string, Held>();
   private readonly readAt = new Map<string, number>();
   private readonly refreshing = new Map<string, Promise<void>>();
+  /** Bumped by `invalidate` for a key: a read that started under an older count saw the scope before the change. */
+  private readonly epoch = new Map<string, number>();
+  /** Keys with a read in flight (a first read as well as a background one), so `invalidate` reaches them before they are cached. */
+  private readonly reading = new Map<string, number>();
   /** Ids this host deleted: a background list that started before the delete must not bring them back. */
   private readonly forgotten = new Set<string>();
   /** `relevant` mode: the memories chosen for each session on its first turn. */
@@ -473,6 +598,8 @@ export class HostMemory {
   private planner: MemoryQueryPlanner | undefined;
   /** `memoryStart`: each session's start entries, fetched once before its first turn; a failed fetch is retried after a minute. */
   private readonly starts = new Map<string, PromptMemoryEntry[]>();
+  /** `MemoryStore.opening`: each session's opening entries, read once before its first turn; a failed read renders nothing and is retried next turn. */
+  private readonly openings = new Map<string, PromptMemoryEntry[]>();
   private readonly startFailedAt = new Map<string, number>();
 
   constructor(
@@ -534,7 +661,7 @@ export class HostMemory {
    * answer reads that home only: the workspace's memories (other people's always-on rows among them) never fill the gap.
    */
   private promptStoresOf(session: SessionRecord | undefined): MemoryStore[] {
-    const stores = this.storesOf(session);
+    const stores = this.storesOf(session).filter((store) => store.inPrompt !== false);
     if (!this.startRouteOf(session) || (session && this.starts.has(session.id))) return stores;
     const own = stores.filter((store) => store.home === "personal");
     return own.length ? own : stores;
@@ -620,17 +747,30 @@ export class HostMemory {
     return value;
   }
 
-  private async read(store: MemoryStore, scope: string): Promise<Held> {
+  private async read(store: MemoryStore, scope: string, attempt = 0): Promise<Held> {
     const key = this.cacheKey(store, scope);
     const startedAt = Date.now();
-    const [listedOn, listedRecent] = await this.bound(
-      store,
-      () => Promise.all([
-        store.route.list({ scope, alwaysOn: true, limit: this.options.alwaysOnLimit ?? 50 }),
-        store.route.list({ scope, alwaysOn: false, limit: this.options.promptLimit ?? 20 }),
-      ]),
-      ([on, recentList]) => [...on, ...recentList],
-    );
+    const epoch = this.epoch.get(key) ?? 0;
+    this.reading.set(key, (this.reading.get(key) ?? 0) + 1);
+    let listedOn: BrainMemory[];
+    let listedRecent: BrainMemory[];
+    try {
+      [listedOn, listedRecent] = await this.bound(
+        store,
+        () => Promise.all([
+          store.route.list({ scope, alwaysOn: true, limit: this.options.alwaysOnLimit ?? 50 }),
+          store.route.list({ scope, alwaysOn: false, limit: this.options.promptLimit ?? 20 }),
+        ]),
+        ([on, recentList]) => [...on, ...recentList],
+      );
+    } finally {
+      const left = (this.reading.get(key) ?? 1) - 1;
+      if (left > 0) this.reading.set(key, left);
+      else this.reading.delete(key);
+    }
+    // Invalidated while the lists ran: read again, at most twice; a third stale answer is kept without a read time, so the next turn reads it again.
+    const stale = (this.epoch.get(key) ?? 0) !== epoch;
+    if (stale && attempt < 2) return this.read(store, scope, attempt + 1);
     // The personal home keeps only the scope it was asked for: another scope through that route is not this person's block.
     const ofScope = (records: BrainMemory[]) => (store.home === "personal" ? records.filter((record) => record.scope === scope) : records);
     const alwaysOn = ofScope(listedOn);
@@ -645,7 +785,8 @@ export class HostMemory {
       recent: [...newer(held?.recent, recent), ...kept(recent)],
     };
     this.cache.set(key, merged);
-    this.readAt.set(key, Date.now());
+    if (stale) this.readAt.delete(key);
+    else this.readAt.set(key, Date.now());
     return merged;
   }
 
@@ -684,6 +825,7 @@ export class HostMemory {
       log?.(`memory: ${error instanceof Error ? error.message : String(error)}`);
       return;
     }
+    await this.fetchOpening(session, log);
     // A personal home whose sign-in is no longer this host's person holds nothing and is not asked (neither for its start answer nor its rows).
     const personal = session ? this.storesOf(session).find((store) => store.home === "personal") : undefined;
     let viewerConfirmed = true;
@@ -700,7 +842,8 @@ export class HostMemory {
       // nothing chosen for the previous viewer is rendered even when no new choice can be made this turn.
       const viewer = viewerConfirmed ? this.viewerOf(personal) : UNCONFIRMED;
       if (session && viewerConfirmed && this.relevant.has(session.id) && this.relevantViewer.get(session.id) !== viewer) this.relevant.delete(session.id);
-      if (session && scopes.length > 0) await this.chooseRelevant(session, task, log, viewer);
+      // A session whose stores never enter the prompt (a bot's consolidator) has nothing to choose, so no planner call is made.
+      if (session && scopes.length > 0 && this.promptStoresOf(session).length > 0) await this.chooseRelevant(session, task, log, viewer);
       return;
     }
     // Homes are read side by side: a slow Brain of one home does not hold up the other.
@@ -719,6 +862,30 @@ export class HostMemory {
         }
       }),
     );
+  }
+
+  /** `MemoryStore.opening`: the entries that open the block, asked once per session and held. A store that fails or has none adds nothing; the turn goes on. */
+  private async fetchOpening(session: SessionRecord | undefined, log?: (line: string) => void): Promise<void> {
+    if (!session || this.openings.has(session.id)) return;
+    const entries: PromptMemoryEntry[] = [];
+    let failed = false;
+    for (const store of this.storesOf(session)) {
+      if (!store.opening) continue;
+      try {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const held = await Promise.race([
+          store.opening(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("the opening read timed out")), store.openingTimeoutMs ?? START_TIMEOUT_MS);
+          }),
+        ]).finally(() => clearTimeout(timer));
+        for (const item of held) entries.push({ fact: `${item.text} (memory ${item.id})`, category: "fact", createdAt: new Date().toISOString(), source: "brain" });
+      } catch (error) {
+        failed = true;
+        log?.(`memory: no opening entries for session ${session.id}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (!failed) this.openings.set(session.id, entries);
   }
 
   /** `memoryStart`: the session's start answer, asked once and held; unavailable or unusable leaves the session on its own home. */
@@ -842,6 +1009,13 @@ export class HostMemory {
   }
 
   private render(session: SessionRecord | undefined, withPersonal: boolean): SessionPromptContext["memories"] | undefined {
+    const block = this.renderBlock(session, withPersonal);
+    const opening = session ? this.openings.get(session.id) : undefined;
+    if (!opening?.length) return block;
+    return { ...(block ?? {}), entries: [...opening, ...(block?.entries ?? [])] };
+  }
+
+  private renderBlock(session: SessionRecord | undefined, withPersonal: boolean): SessionPromptContext["memories"] | undefined {
     let scopes: ReturnType<HostMemory["scopesOf"]>;
     try {
       scopes = this.scopesOf(session);
@@ -901,6 +1075,22 @@ export class HostMemory {
     for (const [key, held] of this.cache) {
       if (!key.startsWith(`${route.id}|`)) continue;
       this.cache.set(key, { alwaysOn: held.alwaysOn.filter((record) => record.id !== id), recent: held.recent.filter((record) => record.id !== id) });
+    }
+  }
+
+  /**
+   * A writer that does not go through these tools (the bots kit's consolidator, restore and promotion, over the bot's own
+   * routes) changed `scope`, and with `under` the scopes under it too: their cached rows and read times go, so the next turn
+   * reads them again before it renders. A read that was already running when this was called reads again instead of storing
+   * what it saw before the change.
+   */
+  invalidate(scope: string, options: { under?: boolean } = {}): void {
+    const matches = (key: string) => key.endsWith(`|${scope}`) || (options.under === true && key.includes(`|${scope}/`));
+    for (const key of new Set([...this.cache.keys(), ...this.readAt.keys(), ...this.reading.keys()])) {
+      if (!matches(key)) continue;
+      this.cache.delete(key);
+      this.readAt.delete(key);
+      this.epoch.set(key, (this.epoch.get(key) ?? 0) + 1);
     }
   }
 
@@ -964,7 +1154,13 @@ export class HostMemory {
       const wanted: MemoryHome = category === "preference" ? "personal" : "workspace";
       store = input.home || !homed ? candidates[0]! : (candidates.find((each) => each.home === wanted) ?? candidates[0]!);
       // Within a store: a preference goes to the narrowest scope (the person), anything else to the broadest.
-      scope = category === "preference" ? store.scopes.at(-1) : store.scopes[0];
+      if (category === "preference") scope = store.scopes.at(-1);
+      else if (store.writeScope === undefined) scope = store.scopes[0];
+      else {
+        // A writeScope that names no scope is a host mistake: refuse rather than write into the broad scope.
+        scope = store.scopes.find((entry) => entry.id === store.writeScope);
+        if (!scope) throw new Error(`Memory store writeScope "${store.writeScope}" names none of its scopes (${store.scopes.map((entry) => entry.id).join(", ")}).`);
+      }
     }
     await this.requireViewer(store);
     const record = await store.route.create({

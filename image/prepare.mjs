@@ -86,6 +86,9 @@ for (const directory of ["dist/src", "poc"]) {
   fs.mkdirSync(path.join(args.out, directory), { recursive: true });
   copyTree(path.join(root, directory), path.join(args.out, directory));
 }
+// The bot host's own consolidator package ships inside the SDK: src/bots/kit/plugin.ts finds it at <sdk>/extensions/bot-kit.
+fs.mkdirSync(path.join(args.out, "extensions", "bot-kit"), { recursive: true });
+copyTree(path.join(root, "extensions", "bot-kit"), path.join(args.out, "extensions", "bot-kit"));
 const extensions = [];
 for (const packageRoot of args.extension) {
   const manifest = JSON.parse(fs.readFileSync(path.join(packageRoot, "runtime-extension.json"), "utf8"));
