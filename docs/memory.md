@@ -53,6 +53,11 @@ strings `<id>:<k>=<v>/...`, or `<id>:<name>` for a scope with a bare `name` (`sc
   `fuseAcrossStores`), by default interleaved by rank. Marley uses it for the brand's Spanner graph with scopes brand
   and person (the DM member).
 
+The SDK does not ship a second Quillstone indexer. The host supplies the installed typed-graph service. To check a
+host upgrade from the SDK checkout, run `pnpm check:quillstone /path/to/node_modules/@quillstone/typed-graph 0.6.28`.
+This checks the installed package version, then creates a decision, links it to a code path, lists it in its scope and
+deletes it through the built SDK route. It uses Quillstone's in-memory test store; it does not certify Spanner or a deployed index.
+
 ## Prompt
 
 **Loaded when needed (`promptMemories: "relevant"`, the default with the kit's company Brain; Omer R153).** On a
