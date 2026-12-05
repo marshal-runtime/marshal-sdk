@@ -16,6 +16,7 @@
     "pack": "node image/pack.mjs",
     "vendor:packs": "node scripts/vendor-packs.mjs",
     "check:packs": "node build.mjs && node scripts/check-packs.mjs",
+    "check:quillstone": "node build.mjs && node scripts/check-quillstone.mjs",
     "typecheck": "tsc -p tsconfig.json && node scripts/typecheck-host.mjs",
     "vendor:host": "node scripts/vendor-desktop-host.mjs sync"
   },
