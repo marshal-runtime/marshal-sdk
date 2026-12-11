@@ -643,11 +643,11 @@ export class HostMemory {
   }
 
   /** `memoryStart` on and the session has a personal home whose route offers `start`. */
-  private startRouteOf(session: SessionRecord | undefined): { route: BrainMemoryRoute; workspace: string } | undefined {
+  private startRouteOf(session: SessionRecord | undefined, resolved?: readonly MemoryStore[]): { route: BrainMemoryRoute; workspace: string } | undefined {
     if (!this.options.memoryStart || !session) return undefined;
-    let stores: MemoryStore[];
+    let stores: readonly MemoryStore[];
     try {
-      stores = this.storesOf(session);
+      stores = resolved ?? this.storesOf(session);
     } catch {
       return undefined;
     }
@@ -660,9 +660,10 @@ export class HostMemory {
    * The stores a session's prompt block reads. With `memoryStart` on and a personal home, a session without its start
    * answer reads that home only: the workspace's memories (other people's always-on rows among them) never fill the gap.
    */
-  private promptStoresOf(session: SessionRecord | undefined): MemoryStore[] {
-    const stores = this.storesOf(session).filter((store) => store.inPrompt !== false);
-    if (!this.startRouteOf(session) || (session && this.starts.has(session.id))) return stores;
+  private promptStoresOf(session: SessionRecord | undefined, resolved?: readonly MemoryStore[]): MemoryStore[] {
+    const all = resolved ?? this.storesOf(session);
+    const stores = all.filter((store) => store.inPrompt !== false);
+    if (!this.startRouteOf(session, all) || (session && this.starts.has(session.id))) return stores;
     const own = stores.filter((store) => store.home === "personal");
     return own.length ? own : stores;
   }
@@ -672,8 +673,8 @@ export class HostMemory {
     return this.storesOf(session)[0];
   }
 
-  scopesOf(session: SessionRecord | undefined): { scope: MemoryScope; key: string; store: MemoryStore }[] {
-    return this.storesOf(session).flatMap((store) => store.scopes.map((scope) => ({ scope, key: scopeString(scope), store })));
+  scopesOf(session: SessionRecord | undefined, resolved?: readonly MemoryStore[]): { scope: MemoryScope; key: string; store: MemoryStore }[] {
+    return (resolved ?? this.storesOf(session)).flatMap((store) => store.scopes.map((scope) => ({ scope, key: scopeString(scope), store })));
   }
 
   private cacheKey(store: MemoryStore, scope: string): string {
@@ -818,16 +819,20 @@ export class HostMemory {
   }
 
   private async warmReads(session: SessionRecord | undefined, log?: (line: string) => void, task?: string): Promise<void> {
+    // The stores are resolved once: a host's factory may build new store objects on every call, and the scopes read below are matched to the
+    // prompt's stores by identity.
+    let resolved: MemoryStore[];
     let scopes: ReturnType<HostMemory["scopesOf"]>;
     try {
-      scopes = this.scopesOf(session);
+      resolved = this.storesOf(session);
+      scopes = this.scopesOf(session, resolved);
     } catch (error) {
       log?.(`memory: ${error instanceof Error ? error.message : String(error)}`);
       return;
     }
     await this.fetchOpening(session, log);
     // A personal home whose sign-in is no longer this host's person holds nothing and is not asked (neither for its start answer nor its rows).
-    const personal = session ? this.storesOf(session).find((store) => store.home === "personal") : undefined;
+    const personal = resolved.find((store) => store.home === "personal");
     let viewerConfirmed = true;
     if (personal && this.options.signedIn && !(await this.confirmed(personal))) {
       viewerConfirmed = false;
@@ -843,12 +848,12 @@ export class HostMemory {
       const viewer = viewerConfirmed ? this.viewerOf(personal) : UNCONFIRMED;
       if (session && viewerConfirmed && this.relevant.has(session.id) && this.relevantViewer.get(session.id) !== viewer) this.relevant.delete(session.id);
       // A session whose stores never enter the prompt (a bot's consolidator) has nothing to choose, so no planner call is made.
-      if (session && scopes.length > 0 && this.promptStoresOf(session).length > 0) await this.chooseRelevant(session, task, log, viewer);
+      if (session && scopes.length > 0 && this.promptStoresOf(session, resolved).length > 0) await this.chooseRelevant(session, task, log, viewer);
       return;
     }
     // Homes are read side by side: a slow Brain of one home does not hold up the other.
     await Promise.all(
-      this.promptStoresOf(session).map(async (store) => {
+      this.promptStoresOf(session, resolved).map(async (store) => {
         for (const { key: scope } of scopes.filter((entry) => entry.store === store)) {
           if (this.readAt.has(this.cacheKey(store, scope))) {
             this.refresh(store, scope, log);
@@ -1016,9 +1021,11 @@ export class HostMemory {
   }
 
   private renderBlock(session: SessionRecord | undefined, withPersonal: boolean): SessionPromptContext["memories"] | undefined {
+    let resolved: MemoryStore[];
     let scopes: ReturnType<HostMemory["scopesOf"]>;
     try {
-      scopes = this.scopesOf(session);
+      resolved = this.storesOf(session);
+      scopes = this.scopesOf(session, resolved);
     } catch {
       return undefined;
     }
@@ -1039,7 +1046,7 @@ export class HostMemory {
     const newest = (a: BrainMemory, b: BrainMemory) => b.createdAt.localeCompare(a.createdAt);
     const heldOf = (store: MemoryStore) =>
       scopes.filter((entry) => entry.store === store).map(({ key }) => this.cache.get(this.cacheKey(store, key)) ?? { alwaysOn: [], recent: [] });
-    const stores = this.promptStoresOf(session).filter((store) => withPersonal || store.home !== "personal");
+    const stores = this.promptStoresOf(session, resolved).filter((store) => withPersonal || store.home !== "personal");
     const alwaysOn = stores.flatMap((store) => heldOf(store).flatMap((entry) => entry.alwaysOn).sort(newest)).slice(0, this.options.alwaysOnLimit ?? 50);
     const recent = stores
       .flatMap((store) => heldOf(store).flatMap((entry) => entry.recent))
