@@ -155,8 +155,18 @@ export interface AgentSummary {
   lastEventAt?: string;
   /** The tools, MCP servers and skills the backend reported for the session (observed, from its init event). */
   environment?: { tools: string[]; mcpServers: string[]; skills: string[] };
-  /** modelTurns: the backend's own count of model round trips (the SDK's num_turns), summed over turns. */
-  usage: { inputTokens: number; outputTokens: number; cachedInputTokens: number; costUsd: number; modelTurns?: number };
+  /**
+   * modelTurns: the backend's own count of model round trips (the SDK's num_turns), summed over turns.
+   * cacheWriteTokens: prompt-cache writes, billed apart from plain input; a caller that sums tokens or cost needs them.
+   */
+  usage: {
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens: number;
+    cacheWriteTokens: number;
+    costUsd: number;
+    modelTurns?: number;
+  };
 }
 
 /**
@@ -1224,6 +1234,7 @@ export class ClaudeAgentPort {
         inputTokens: session.usage.inputTokens,
         outputTokens: session.usage.outputTokens,
         cachedInputTokens: session.usage.cacheReadTokens,
+        cacheWriteTokens: session.usage.cacheWriteTokens,
         costUsd: session.usage.costUsd,
         ...(session.usage.modelTurns ? { modelTurns: session.usage.modelTurns } : {}),
       },
