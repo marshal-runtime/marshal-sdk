@@ -10,7 +10,7 @@ import {
   unavailableError,
   unsupportedError,
 } from "./jev/errors.js";
-import { buildChatRequest, defaultReasoningEffort, openAiErrorMessage, parseChatCompletion, toJevAnswers, userContent } from "./jev/openai.js";
+import { buildChatRequest, defaultReasoningEffort, isReasoningModel, openAiErrorMessage, parseChatCompletion, toJevAnswers, userContent } from "./jev/openai.js";
 import { isAbortError, postJsonWithRetry, type JevFetch } from "./jev/transport.js";
 import { validateAnswer } from "./jev/validation.js";
 import { modelCredential, type ModelEnv } from "./credentials.js";
@@ -156,7 +156,7 @@ export function createDecideService(config: DecideConfig = {}, deps: { fetch?: J
           { role: "user", content: userContent(JSON.stringify({ question: request.question, context: request.context ?? null }), images) },
         ],
         response_format: { type: "json_schema", json_schema: { name: "decision", strict: true, schema } },
-        ...(/^(gpt-5|o\d)/.test(chosen) ? (effort ? { reasoning_effort: effort } : {}) : { temperature: 0 }),
+        ...(isReasoningModel(chosen) ? (effort ? { reasoning_effort: effort } : {}) : { temperature: 0 }),
       },
       options,
     );

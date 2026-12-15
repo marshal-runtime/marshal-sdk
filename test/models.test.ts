@@ -68,7 +68,8 @@ test("decide on Jev: options become a choice question; the ranking comes back as
   const sent = body(fake.calls[0]!);
   assert.equal(fake.calls[0]!.url, "https://api.openai.com/v1/chat/completions");
   assert.equal(header(fake.calls[0]!, "authorization"), "Bearer sk-test-openai");
-  assert.equal(sent.model, "gpt-5-mini");
+  assert.equal(sent.model, "gpt-6-luna");
+  assert.equal(sent.temperature, undefined);
   assert.deepEqual(JSON.parse(sent.messages[1].content).state, { ci: "green" });
   assert.deepEqual(sent.response_format.json_schema.schema.properties.decision.properties.ranking.items.properties.option.enum, ["ship", "wait", "cancel"]);
 });

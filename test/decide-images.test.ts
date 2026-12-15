@@ -148,7 +148,9 @@ test("a schema answer (rung 2) takes the screenshot too, on chat completions eve
   assert.deepEqual(read.choice, { total: "49.90", currency: "EUR" });
   const sent = body(calls[0]!);
   assert.equal(calls[0]!.url, "https://api.openai.com/v1/chat/completions");
-  assert.equal(sent.model, "gpt-5-mini");
+  assert.equal(sent.model, "gpt-6-luna");
+  assert.equal(sent.temperature, undefined);
+  assert.equal(sent.reasoning_effort, "none");
   assert.deepEqual(sent.messages[1].content[1], { type: "image_url", image_url: { url: SHOT } });
 });
 
