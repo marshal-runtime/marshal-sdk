@@ -28,7 +28,7 @@ export const JEV_CLIENT_SERVICE_VERSION = "1.0.0" as const;
 export const JEV_CLIENT_SERVICE_TOKEN: symbol = Symbol.for(JEV_CLIENT_SERVICE_ID);
 
 /** OpenAI model used when a request omits `model` or names a legacy TypeSafe `jev-*` model. */
-export const DEFAULT_JEV_MODEL = "gpt-5-mini" as const;
+export const DEFAULT_JEV_MODEL = "gpt-6-luna" as const;
 export const DEFAULT_JEV_API_BASE_URL = "https://api.openai.com" as const;
 
 // ---------------------------------------------------------------------------
