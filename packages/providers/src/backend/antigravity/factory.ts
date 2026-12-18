@@ -1,6 +1,7 @@
 import path from "node:path";
 
 import type { RuntimeClientFactory } from "../runtime-contract";
+import type { AntigravitySpawnFunction } from "./bridge-process";
 import { AntigravityRuntimeClient } from "./client";
 import type { AntigravityProcessEnv } from "./constants";
 import {
@@ -18,6 +19,8 @@ export interface AntigravityClientFactoryOptions {
   /** An extra account: its own credentials and conversations, no launch-environment credentials. */
   accountId?: string;
   environment?: () => Promise<AntigravityPythonEnvironment>;
+  /** Runs the bridge process elsewhere (a cloud job); a local child process otherwise. */
+  spawnProcess?: AntigravitySpawnFunction;
 }
 
 const CREDENTIAL_ENV_NAMES = [
@@ -62,6 +65,7 @@ export function createAntigravityClientFactory(
       env,
       environment:
         options.environment ?? (() => ensureAntigravityEnvironment({ homeDir: sharedHome, env })),
+      ...(options.spawnProcess ? { spawnProcess: options.spawnProcess } : {}),
     });
   };
 }

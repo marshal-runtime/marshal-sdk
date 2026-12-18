@@ -10,3 +10,6 @@ export {
   type AntigravityClientFactoryOptions,
   type CodexClientFactoryOptions,
 } from "./providers.js";
+/** The Antigravity bridge's Python source, for a host that runs the bridge where the SDK did not write it (a cloud job: `python -I -c <source>`). */
+export { ANTIGRAVITY_BRIDGE_SOURCE } from "../packages/providers/src/backend/antigravity/bridge-source";
+export type { AntigravitySpawnFunction } from "../packages/providers/src/backend/antigravity/bridge-process";
