@@ -27,6 +27,8 @@ const entries = {
   "session-store": "src/session-store.ts",
   "session-server": "src/session-server.ts",
   "session-prompt": "src/session-prompt.ts",
+  // Codex and Antigravity turns on the session engine, for a host whose sessions are not all on Claude.
+  "engine-query": "src/engine-port.ts",
 };
 // Bundled, not a peer: the session prompt is the text of the SDK's own pin of the prompt package, whatever the host has.
 const bundled = ["@marshal/agent-runtime-prompt"];
