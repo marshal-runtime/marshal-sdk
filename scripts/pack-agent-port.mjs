@@ -35,6 +35,8 @@ const entries = {
   "session-store": "src/session-store.ts",
   "session-server": "src/session-server.ts",
   "session-prompt": "src/session-prompt.ts",
+  // Codex and Antigravity turns on the session engine, for a host whose sessions are not all on Claude.
+  "engine-query": "src/engine-port.ts",
 };
 // Built in its own pass (no shared chunks with the entries above). Allow-lists, not deny-lists: a new import that
 // reaches anything else fails here (and in test/bots-portable.test.ts), whatever it would have pulled in.
