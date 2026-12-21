@@ -47,6 +47,16 @@ export interface ToolContext {
   /** Fires when the model takes the call back, the person says stop, or the call ends. */
   readonly signal: AbortSignal;
   readonly call: LiveCall;
+  /** Rewrites the line the screen shows for this call of the tool ("Sent to Airflow monitor"). */
+  label(text: string): void;
+}
+
+/** Something the call can look at. `start` throws a reason the person can read. */
+export interface Eye {
+  start?(): Promise<void>;
+  /** A base64 JPEG of what is there now. */
+  frame(): Promise<string | null | undefined>;
+  stop?(): void;
 }
 
 export interface CallTool {
@@ -63,14 +73,17 @@ export interface LiveCallOptions {
   readonly audio: () => CallAudio;
   readonly socket?: (url: string, audio: CallAudio) => LiveSocket;
   readonly tools?: Readonly<Record<string, CallTool>>;
+  /** Runs every tool not in `tools` (a host whose tools live on a server). */
+  readonly otherTool?: (name: string, args: Record<string, unknown>, context: ToolContext) => Promise<Record<string, unknown>>;
   /** Hands on an interface. The call then also answers the tools in HANDS_TOOLS. */
   readonly hands?: HandsOptions & { readonly reflex?: boolean };
-  /** Pictures the call can look at, by name; each gives a base64 JPEG. */
-  readonly eyes?: Readonly<Record<string, () => Promise<string | null>>>;
+  /** What the call can look at, by name. The name is also the picture stream's. */
+  readonly eyes?: Readonly<Record<string, Eye>>;
   readonly drawNote?: DrawNote;
   readonly onEnd?: (state: CallState) => void;
   readonly onProblem?: (error: unknown) => void;
   readonly connectTimeoutMs?: number;
+  readonly frameEveryMs?: number;
   readonly retryDelay?: (failures: number) => Promise<void>;
 }
 
@@ -90,10 +103,10 @@ export const HANDS_TOOLS = [
       required: ["goal"],
     },
   },
-  { name: "stop", description: "Stops the hands at once.", parameters: { type: "object", properties: {} } },
-  { name: "look", description: "What is on their screen now: its title, text and controls with refs.", parameters: { type: "object", properties: {} } },
+  { name: "stop_hands", description: "Stops the hands at once.", parameters: { type: "object", properties: {} } },
+  { name: "read_screen", description: "What is on their screen now: its title, text and controls with refs.", parameters: { type: "object", properties: {} } },
   {
-    name: "point",
+    name: "point_at",
     description: "Shows them where something is: outlines controls by ref with a short label, or writes a line on their screen. An empty list clears it.",
     parameters: {
       type: "object",
@@ -131,6 +144,7 @@ export class LiveCall {
   private actionSeq = 0;
   private eyesRun = 0;
   private lastPicture: string | undefined;
+  private eye: Eye | undefined;
   private changeOkay = false;
 
   constructor(private readonly options: LiveCallOptions) {
@@ -216,16 +230,17 @@ export class LiveCall {
 
   /** Looks at one of the call's eyes, or stops looking (null). Resolves after the first picture, with the reason when there was none. */
   async lookAt(name: string | null): Promise<string | undefined> {
-    const eyesRun = ++this.eyesRun;
-    this.lastPicture = undefined;
+    this.closeEyes();
+    const eyesRun = this.eyesRun;
     const source = name ? this.options.eyes?.[name] : undefined;
     if (!name || !source) {
       this.set({ eyes: undefined, eyesProblem: undefined });
       return name ? `There is no ${name} to look at.` : undefined;
     }
+    this.eye = source;
     const once = async (): Promise<string | undefined> => {
       try {
-        const picture = await source();
+        const picture = await source.frame();
         if (eyesRun !== this.eyesRun) return undefined;
         if (!picture) return "No picture came.";
         // A line that just opened may refuse this one for coming too soon; the next is a second away.
@@ -235,22 +250,36 @@ export class LiveCall {
         return messageOf(error, "No picture came.");
       }
     };
-    const problem = await once();
+    let problem: string | undefined;
+    try {
+      await source.start?.();
+      problem = await once();
+    } catch (error) {
+      problem = messageOf(error, "It could not start.");
+    }
     if (eyesRun !== this.eyesRun) return undefined;
     if (problem) {
+      this.closeEyes();
       this.set({ eyes: undefined, eyesProblem: problem });
       return problem;
     }
     this.set({ eyes: name, eyesProblem: undefined });
     void (async () => {
       while (eyesRun === this.eyesRun && this.active) {
-        await sleep(FRAME_GAP_MS);
+        await sleep(this.options.frameEveryMs ?? FRAME_GAP_MS);
         if (eyesRun !== this.eyesRun) return;
         const trouble = await once();
         if (eyesRun === this.eyesRun && trouble !== this.current.eyesProblem) this.set({ eyesProblem: trouble });
       }
     })();
     return undefined;
+  }
+
+  private closeEyes(): void {
+    this.eyesRun += 1;
+    this.lastPicture = undefined;
+    this.eye?.stop?.();
+    this.eye = undefined;
   }
 
   private handsTools(hands: Hands): Record<string, CallTool> {
@@ -269,7 +298,7 @@ export class LiveCall {
           }
         },
       },
-      stop: {
+      stop_hands: {
         parallel: true,
         doing: () => "Stopping",
         run: async () => {
@@ -277,7 +306,7 @@ export class LiveCall {
           return { ok: true };
         },
       },
-      look: {
+      read_screen: {
         parallel: true,
         doing: () => "Looking",
         run: async (_args, { signal }) => {
@@ -285,7 +314,7 @@ export class LiveCall {
           return { ok: true, ...look };
         },
       },
-      point: {
+      point_at: {
         parallel: true,
         doing: () => "Pointing",
         run: async (args) => {
@@ -357,7 +386,7 @@ export class LiveCall {
 
   private finish(phase: "ended" | "failed", reason: string): void {
     this.run += 1;
-    this.eyesRun += 1;
+    this.closeEyes();
     this.stopWork();
     this.closeLine();
     this.hands?.options.driver.annotate?.([]);
@@ -420,7 +449,10 @@ export class LiveCall {
       const action = this.showAction(tool?.doing?.(call.args) ?? call.name.replaceAll("_", " "));
       let result: Record<string, unknown>;
       try {
-        result = !tool ? { ok: false, error: "There is no such tool." } : controller.signal.aborted ? { ok: false, state: "stopped" } : await tool.run(call.args, { signal: controller.signal, call: this });
+        const context: ToolContext = { signal: controller.signal, call: this, label: (text) => this.renameAction(action, text) };
+        if (controller.signal.aborted) result = { ok: false, state: "stopped" };
+        else if (tool) result = await tool.run(call.args, context);
+        else result = (await this.options.otherTool?.(call.name, call.args, context)) ?? { ok: false, error: "There is no such tool." };
       } catch (error) {
         result = { ok: false, error: messageOf(error, "The tool failed.") };
       }
@@ -457,6 +489,10 @@ export class LiveCall {
     const id = `a${++this.actionSeq}`;
     this.set({ actions: [...this.current.actions, { id, text, status }].slice(-ACTIONS_KEPT) });
     return id;
+  }
+
+  private renameAction(id: string, text: string): void {
+    this.set({ actions: this.current.actions.map((action) => (action.id === id ? { ...action, text } : action)) });
   }
 
   private settleAction(id: string, ok: boolean): void {
