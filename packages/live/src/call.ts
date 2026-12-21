@@ -144,6 +144,8 @@ export class LiveCall {
   private queue: Promise<unknown> = Promise.resolve();
   private readonly running = new Map<string, AbortController>();
   private answers: ToolResult[] = [];
+  /** The transcript the newest words came from: a new one is a new turn, which starts a new sentence. */
+  private wordsFrom = "";
   private agentTurnOpen = false;
   private actionSeq = 0;
   private eyesRun = 0;
@@ -489,7 +491,9 @@ export class LiveCall {
   private addWords(id: string, who: Side, text: string): void {
     const { lines } = this.current;
     const last = lines[lines.length - 1];
-    this.set({ lines: last?.who === who && !last.cut ? [...lines.slice(0, -1), { ...last, text: last.text + text }] : [...lines, { id, who, text: text.trimStart() }] });
+    const gap = id !== this.wordsFrom && last && !/\s$/.test(last.text) && !/^\s/.test(text) ? " " : "";
+    this.wordsFrom = id;
+    this.set({ lines: last?.who === who && !last.cut ? [...lines.slice(0, -1), { ...last, text: last.text + gap + text }] : [...lines, { id, who, text: text.trimStart() }] });
   }
 
   private showAction(text: string, status: CallAction["status"] = "running"): string {
