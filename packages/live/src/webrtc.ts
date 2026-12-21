@@ -55,7 +55,16 @@ export function createRtcSocket(url: string, audio: WebAudio): LiveSocket {
     peer = connection;
     const microphone = audio.microphone;
     const track = microphone?.getAudioTracks()[0];
-    outgoing = microphone && track ? connection.addTrack(track, microphone) : connection.addTransceiver("audio", { direction: "sendrecv" }).sender;
+    const sender = microphone && track ? connection.addTrack(track, microphone) : connection.addTransceiver("audio", { direction: "sendrecv" }).sender;
+    outgoing = sender;
+    // A line that connected without a microphone sends the one the person allows later, on the same line.
+    if (!track)
+      // oxlint-disable-next-line landmines/no-silent-catch, zygstinct/no-swallowed-catch -- the later microphone is a best effort: the line already talks without one
+      void audio.microphoneLater?.().then((later) => {
+        const allowed = later?.getAudioTracks()[0];
+        if (allowed && state !== 3) return sender.replaceTrack(allowed);
+        // oxlint-disable-next-line zygstinct/no-swallowed-catch -- same: a failed late microphone leaves the line as it was
+      }).catch(() => undefined);
     connection.addTransceiver("video", { direction: "recvonly" });
     // The server opens the channel that carries events; ours only has to be in the offer.
     connection.createDataChannel("events");

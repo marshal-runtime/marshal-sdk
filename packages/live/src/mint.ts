@@ -58,6 +58,7 @@ export async function mintLiveCall(gateway: LiveGateway, setup: LiveSetup, fetch
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
+    // oxlint-disable-next-line zygstinct/no-swallowed-catch -- the refusal is reported with its status either way; the body is only a hint for the message
     if (!response.ok) throw new LiveMintError(stage, response.status, (await response.text().catch(() => "")).slice(0, 300));
     return (await response.json()) as Record<string, unknown>;
   };

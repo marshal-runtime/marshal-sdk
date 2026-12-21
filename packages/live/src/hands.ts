@@ -75,6 +75,7 @@ export class Hands {
   /** One at a time: whoever holds this may look and press. */
   exclusive<T>(work: () => Promise<T>): Promise<T> {
     const next = this.lock.then(work, work);
+    // oxlint-disable-next-line zygstinct/no-swallowed-catch -- the failure goes to whoever awaits next (returned below); the lock only needs to open for the next piece of work
     this.lock = next.catch(() => undefined);
     return next;
   }
