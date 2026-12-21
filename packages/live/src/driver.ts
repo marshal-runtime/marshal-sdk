@@ -32,7 +32,13 @@ export type Step =
   /** value is the name of one of the run's values, or THEIR_WORDS; the text itself never reaches a decision. */
   | { readonly kind: "type"; readonly ref: string; readonly value: string }
   | { readonly kind: "submit"; readonly ref: string }
-  | { readonly kind: "scroll"; readonly direction: "up" | "down" };
+  | { readonly kind: "scroll"; readonly direction: "up" | "down" }
+  /**
+   * What else a hand does besides a press: rest on something that opens on hover, press twice or with the other button, carry one thing onto another
+   * (`toRef`), set a slider to a number (`value` is the name of one of the run's values, as for a type step), press a key (Escape). A driver
+   * that cannot do one answers that it cannot, and the next decision looks again.
+   */
+  | { readonly kind: "gesture"; readonly gesture: "hover" | "double_click" | "right_click" | "drag" | "set_value" | "key"; readonly ref?: string; readonly toRef?: string; readonly value?: string; readonly key?: string };
 
 /** The value of a type step whose text is in what the person is saying. */
 export const THEIR_WORDS = "their words";
@@ -56,7 +62,7 @@ export interface Driver {
 
 /** A step in the words a person would use, for the history a decision reads and the line on screen. */
 export function stepWords(step: Step, look: Look): string {
-  const name = "ref" in step ? (look.controls.find((control) => control.ref === step.ref)?.label ?? "it") : "";
+  const name = "ref" in step && step.ref ? (look.controls.find((control) => control.ref === step.ref)?.label ?? "it") : "";
   switch (step.kind) {
     case "click":
       return `clicked "${name}"`;
@@ -68,5 +74,7 @@ export function stepWords(step: Step, look: Look): string {
       return `pressed Enter in "${name}"`;
     case "scroll":
       return `scrolled ${step.direction}`;
+    case "gesture":
+      return `${{ hover: "rested on", double_click: "double-clicked", right_click: "right-clicked", drag: "dragged", set_value: "set", key: "pressed a key on" }[step.gesture]} "${name}"${step.gesture === "drag" ? ` onto "${look.controls.find((control) => control.ref === step.toRef)?.label ?? "the target"}"` : ""}${step.gesture === "set_value" ? ` to ${step.value}` : ""}${step.gesture === "key" ? ` (${step.key ?? "key"})` : ""}`;
   }
 }

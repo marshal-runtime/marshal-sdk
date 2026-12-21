@@ -168,7 +168,8 @@ export class Hands {
         continue;
       }
       unsure = 0;
-      const text = answer.step?.kind === "type" ? values.find((value) => value.name === (answer.step as { value: string }).value)?.text : undefined;
+      const named = answer.step?.kind === "type" || (answer.step?.kind === "gesture" && answer.step.gesture === "set_value") ? (answer.step as { value?: string }).value : undefined;
+      const text = named === undefined ? undefined : values.find((value) => value.name === named)?.text;
       const outcome = await this.perform(answer, look, words, "goal", text, signal);
       if (outcome === "stopped") return end("stopped");
       if (outcome === "needs_ok") return end("needs_ok", answer.step ? `Not done yet, it needs their yes: ${stepWords(answer.step, look)}` : undefined);
