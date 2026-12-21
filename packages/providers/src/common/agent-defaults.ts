@@ -10,8 +10,8 @@ export const APP_AGENT_DEFAULTS: {
   main: AgentModelDefault;
   subagents: AgentModelDefault;
 } = {
-  main: { model: "claude-opus-5-5", reasoningEffort: "medium" },
-  subagents: { model: "claude-sonnet-5-5", reasoningEffort: "high" },
+  main: { model: "claude-opus-5-6", reasoningEffort: "medium" },
+  subagents: { model: "claude-sonnet-5-6", reasoningEffort: "high" },
 };
 
 /** Compares model ids across catalogs that spell versions with dots or dashes. */

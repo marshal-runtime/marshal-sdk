@@ -61,7 +61,7 @@ import { hostToolOf, refusedHostTool, remoteEmbedderToolSet, remoteExecNote, rem
 
 const HARNESS_ID = "marshal-sdk";
 const SDK_VERSION = "0.0.1";
-const DEFAULT_MODEL = "claude-opus-5-5";
+const DEFAULT_MODEL = "claude-opus-5-6";
 const SESSIONS_DIRECTORY = "sessions";
 const AUTOMATIONS_DIRECTORY = "automations";
 const PRIVATE_DIRECTORY = "runtime-private";
