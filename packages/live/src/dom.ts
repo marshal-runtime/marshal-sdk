@@ -51,7 +51,7 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
     return (
       clean(element.getAttribute("aria-label")) ||
       clean(by?.split(/\s+/).map((id) => root.getElementById(id)?.textContent ?? "").join(" ")) ||
-      clean(Array.from(input.labels ?? []).map((label) => label.textContent ?? "").join(" ")) ||
+      clean(Array.from(input.labels ?? []).map((label) => (label.textContent ?? "").replace(element.textContent ?? "", "")).join(" ")) ||
       (element.matches("input,select,textarea") ? clean(input.placeholder) || clean(input.name) : clean(element.textContent)) ||
       clean(element.getAttribute("title")) ||
       clean(element.querySelector("img[alt]")?.getAttribute("alt"))
