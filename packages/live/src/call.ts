@@ -4,7 +4,7 @@
  */
 import { Hands, type HandsOptions, type HandsStep } from "./hands.js";
 import { FRAME_GAP_MS, openLine, type DrawNote, type Line, type LiveSocket } from "./line.js";
-import { Reflex } from "./reflex.js";
+import { Reflex, type ReflexOptions } from "./reflex.js";
 import type { Mark } from "./driver.js";
 import type { LiveEvent, LiveTicket, Side, ToolCall, ToolResult } from "./wire.js";
 
@@ -76,7 +76,7 @@ export interface LiveCallOptions {
   /** Runs every tool not in `tools` (a host whose tools live on a server). */
   readonly otherTool?: (name: string, args: Record<string, unknown>, context: ToolContext) => Promise<Record<string, unknown>>;
   /** Hands on an interface. The call then also answers the tools in HANDS_TOOLS. */
-  readonly hands?: HandsOptions & { readonly reflex?: boolean };
+  readonly hands?: HandsOptions & { /** false: only the model's own tool calls move the hands. minConfidence: higher where most talk is not about the screen. */ readonly reflex?: false | Pick<ReflexOptions, "minConfidence" | "onDecision"> };
   /** What the call can look at, by name. The name is also the picture stream's. */
   readonly eyes?: Readonly<Record<string, Eye>>;
   readonly drawNote?: DrawNote;
@@ -158,7 +158,8 @@ export class LiveCall {
           hands.onStep?.(step);
         },
       });
-      if (hands.reflex !== false) this.reflex = new Reflex({ hands: this.hands, ...(options.onProblem ? { onProblem: options.onProblem } : {}) });
+      hands.driver.onStop?.(() => this.stopWork());
+      if (hands.reflex !== false) this.reflex = new Reflex({ hands: this.hands, ...hands.reflex, ...(options.onProblem ? { onProblem: options.onProblem } : {}) });
     }
     this.tools = { ...(this.hands ? this.handsTools(this.hands) : {}), ...options.tools };
   }
@@ -212,7 +213,7 @@ export class LiveCall {
     if (!said || !this.line) return;
     this.set({ lines: [...this.current.lines, { id: `typed-${++this.actionSeq}`, who: "person", text: said }] });
     this.reflex?.begin();
-    this.reflex?.hear(said);
+    this.reflex?.hear(said, true);
     this.line.tell(`The person typed: ${said}`);
   }
 

@@ -53,7 +53,11 @@ export class Hands {
   private running: AbortController | undefined;
   private lock: Promise<unknown> = Promise.resolve();
   private personAt = -Infinity;
-  private steering: string[] = [];
+  /** What the person said since the goal started, by utterance: more words of one sentence replace its earlier ones. */
+  private readonly steering = new Map<number, string>();
+  private steers = 0;
+  /** The goal being carried out now, for words said meanwhile to be judged against. */
+  goal: string | undefined;
   /** Everything done on this call, for a decision to know what is already taken care of. */
   readonly history: HandsStep[] = [];
 
@@ -96,9 +100,10 @@ export class Hands {
   }
 
   /** A change of mind while a goal runs ("no, the other one"): the next decision reads it, and one already being made is dropped. */
-  steer(words: string): boolean {
+  steer(words: string, utterance = -1): boolean {
     if (!this.running) return false;
-    this.steering.push(words);
+    this.steering.set(utterance, words);
+    this.steers += 1;
     return true;
   }
 
@@ -118,12 +123,14 @@ export class Hands {
       signal?.addEventListener("abort", stop, { once: true });
       if (signal?.aborted) own.abort();
       this.running = own;
-      this.steering = [];
+      this.steering.clear();
+      this.goal = goal;
       try {
         return await this.loop(goal, values, own.signal);
       } finally {
         signal?.removeEventListener("abort", stop);
         this.running = undefined;
+        this.goal = undefined;
       }
     });
   }
@@ -141,8 +148,8 @@ export class Hands {
       if (signal.aborted) return end("stopped");
       if (this.now() - startedAt > MAX_MS) return end("budget");
       if (await this.yieldToPerson(signal)) look = await driver.look(signal);
-      const steered = this.steering.length;
-      const words = steered ? `${goal}. They have since said: ${this.steering.join(" ")}` : goal;
+      const steered = this.steers;
+      const words = this.steering.size ? `${goal}. They have since said: ${[...this.steering.values()].join(" ")}` : goal;
       let answer: StepAnswer;
       try {
         answer = await decide({ from: "goal", words, done: [...before, ...steps], values: values.map(({ name, about }) => ({ name, about })), look }, signal);
@@ -150,7 +157,7 @@ export class Hands {
         return signal.aborted ? end("stopped") : end("failed", error instanceof Error ? error.message : "The decision failed.");
       }
       // Decided before the change of mind, or before the person took over: decide again on what is there now.
-      if (steered !== this.steering.length || this.now() - this.personAt < PERSON_QUIET_MS) continue;
+      if (steered !== this.steers || this.now() - this.personAt < PERSON_QUIET_MS) continue;
       if (answer.next === "done") return end("done");
       if (answer.next === "theirs") return end("theirs");
       if (answer.next === "wait" || answer.confidence < MIN_CONFIDENCE) {

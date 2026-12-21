@@ -1,17 +1,17 @@
 <!doctype html><meta charset="utf-8"><title>Shop admin</title>
 <style>body{font:15px system-ui;margin:0;color:#1d2330}nav{display:flex;gap:8px;padding:14px 20px;border-bottom:1px solid #e3e6ec}button,select{font:inherit;padding:8px 14px;border:1px solid #cdd2dc;border-radius:8px;background:#fff}nav button[aria-current=page]{background:#1d2330;color:#fff}main{padding:20px}td,th{text-align:left;padding:8px 18px 8px 0}</style>
 <nav></nav><main></main><script>
-const S={view:"Home",filter:"All",size:"Medium",exported:false,placed:false};window.__log=[];
+const S={view:"Home",filter:"All",size:"Medium",exported:false,placed:false,q:""};window.__log=[];
 const mark=(w)=>window.__log.push({what:w,at:Date.now()});
 const orders=[["#1042","Dana Levi","Unpaid"],["#1041","Noam Bar","Paid"],["#1040","Maya Cohen","Unpaid"],["#1039","Eli Peretz","Paid"]];
 function draw(){
  document.querySelector("nav").innerHTML=["Home","Orders","Products","Customers","New order"].map(v=>`<button data-view="${v}" ${v===S.view?'aria-current="page"':""}>${v}</button>`).join("");
  const m=document.querySelector("main");
- if(S.view==="Orders")m.innerHTML=`<h1>Orders</h1><p>${["All","Paid","Unpaid"].map(f=>`<button data-filter="${f}" aria-selected="${f===S.filter}">${f}</button>`).join(" ")} <button data-export>Export to spreadsheet</button></p><table>${orders.filter(o=>S.filter==="All"||o[2]===S.filter).map(o=>`<tr><td>${o.join("<td>")}</tr>`).join("")}</table>${S.exported?"<p>Exported to orders.xlsx</p>":""}`;
+ if(S.view==="Orders")m.innerHTML=`<h1>Orders</h1><p>${["All","Paid","Unpaid"].map(f=>`<button data-filter="${f}" aria-selected="${f===S.filter}">${f}</button>`).join(" ")} <button data-export>Export to spreadsheet</button> <input placeholder="Search orders" value="${S.q}"></p><table>${orders.filter(o=>(S.filter==="All"||o[2]===S.filter)&&o.join(" ").toLowerCase().includes(S.q.toLowerCase())).map(o=>`<tr><td>${o.join("<td>")}</tr>`).join("")}</table>${S.exported?"<p>Exported to orders.xlsx</p>":""}`;
  else if(S.view==="New order")m.innerHTML=`<h1>New order</h1><p><label>Size <select>${["Small","Medium","Large"].map(s=>`<option ${s===S.size?"selected":""}>${s}</option>`).join("")}</select></label></p><button data-place>Place order</button>${S.placed?"<p>Order placed. Size "+S.size+"</p>":""}`;
  else m.innerHTML=`<h1>${S.view}</h1><p>Welcome to ${S.view.toLowerCase()}.</p>`;
 }
 document.addEventListener("click",e=>{const d=e.target.dataset||{};if(d.view){S.view=d.view;mark("view:"+d.view)}else if(d.filter){S.filter=d.filter;mark("filter:"+d.filter)}else if("export" in d){S.exported=true;mark("export")}else if("place" in d){S.placed=true;mark("placed:"+S.size)}else return;draw()});
-document.addEventListener("change",e=>{if(e.target.tagName==="SELECT"){S.size=e.target.value;mark("size:"+S.size)}});
-window.__go=(v)=>{Object.assign(S,{view:v,filter:"All",size:"Medium",exported:false,placed:false});window.__log=[];draw()};draw();
+document.addEventListener("change",e=>{if(e.target.tagName==="SELECT"){S.size=e.target.value;mark("size:"+S.size)}else if(e.target.tagName==="INPUT"){S.q=e.target.value;mark("search:"+S.q);draw()}});
+window.__go=(v)=>{Object.assign(S,{view:v,filter:"All",size:"Medium",exported:false,placed:false,q:""});window.__log=[];draw()};draw();
 </script>

@@ -18,6 +18,10 @@ const BUTTON_INPUTS = new Set(["button", "submit", "reset", "checkbox", "radio",
 const LAYER_ID = "marshal-live-layer";
 const MAX_CONTROLS = 120;
 const QUIET_MS = 60;
+const STOP_WITHIN_MS = 1_000;
+/** What is open on top of the page: listed first, since a menu or dialog is added at the very end of it. */
+const ON_TOP = 'dialog[open],[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"],[popover]';
+const HIDDEN = '[aria-hidden="true"],[inert]';
 
 const clean = (value: string | null | undefined, max = 90): string => (value ?? "").replace(/\s+/g, " ").trim().slice(0, max);
 
@@ -78,6 +82,17 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
   };
   const ignored = (element: Element) => Boolean(element.closest(`#${LAYER_ID}`)) || options.ignore?.(element) === true;
 
+  /** The dialog that holds the page while it is open. */
+  const modal = (): Element | undefined => [...root.querySelectorAll('dialog:modal,[aria-modal="true"]')].filter((element) => visible(element) && !ignored(element)).at(-1);
+  /** What scrolls where the person is looking: the pane under the middle of the screen, or the page itself. */
+  const pane = (): Element => {
+    for (let at = root.elementFromPoint(view.innerWidth / 2, view.innerHeight / 2); at; at = at.parentElement) {
+      const flow = view.getComputedStyle(at).overflowY;
+      if (at.scrollHeight > at.clientHeight + 4 && (flow === "auto" || flow === "scroll")) return at;
+    }
+    return root.scrollingElement ?? root.documentElement;
+  };
+
   /** Quiet for QUIET_MS, or the cap: an app that never stops changing (a ticking clock) must not hold the hands. */
   const settle = (cap = options.settleMs ?? 600): Promise<void> =>
     new Promise((resolve) => {
@@ -133,18 +148,22 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
   return {
     async look(): Promise<Look> {
       const controls: Control[] = [];
-      for (const element of root.querySelectorAll(INTERACTIVE)) {
+      const within = modal();
+      const found = [...(within ?? root).querySelectorAll(INTERACTIVE)];
+      const top = within ? [] : found.filter((element) => element.closest(ON_TOP));
+      for (const element of new Set([...top, ...found])) {
         if (controls.length >= MAX_CONTROLS) break;
-        if (ignored(element) || (element as HTMLInputElement).disabled || element.getAttribute("aria-disabled") === "true" || !visible(element)) continue;
+        if (ignored(element) || element.closest(HIDDEN) || (element as HTMLInputElement).disabled || element.getAttribute("aria-disabled") === "true" || !visible(element)) continue;
         const control = describe(element);
         if (control.label || control.value) controls.push(control);
       }
-      return { url: view.location.href, title: root.title, text: clean(root.body?.innerText, 4_000), controls };
+      return { url: view.location.href, title: root.title, text: clean(((within as HTMLElement | undefined) ?? root.body)?.innerText, 4_000), controls };
     },
     async act(step: Step, text, signal) {
       if (signal?.aborted) return { ok: false, error: "Stopped." };
       if (step.kind === "scroll") {
-        view.scrollBy({ top: (step.direction === "down" ? 0.8 : -0.8) * view.innerHeight, behavior: "instant" });
+        const held = pane();
+        held.scrollBy({ top: (step.direction === "down" ? 0.8 : -0.8) * held.clientHeight, behavior: "instant" });
         await settle();
         return { ok: true };
       }
@@ -199,6 +218,16 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
           if (mark.label) tag(mark.x + 18, mark.y - 12, mark.label);
         } else if (mark.kind === "text") tag(box?.left ?? 24, box ? box.bottom + 10 : 24, mark.text);
       }
+    },
+    onStop(listener) {
+      let last = -Infinity;
+      const pressed = (event: KeyboardEvent) => {
+        if (!event.isTrusted || event.key !== "Escape" || event.repeat) return;
+        if (event.timeStamp - last <= STOP_WITHIN_MS) listener();
+        last = event.timeStamp;
+      };
+      view.addEventListener("keydown", pressed, { capture: true });
+      return () => view.removeEventListener("keydown", pressed, { capture: true });
     },
     onPersonInput(listener) {
       const heard = (event: Event) => {

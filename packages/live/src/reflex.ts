@@ -4,9 +4,13 @@
  * every new piece of what the person says goes, with the screen as it is, to one fast decision, and a step that is already clear is done at once. The
  * voice model keeps the talk; when its own tool call comes, the hands see the step in their history and answer that it is done.
  *
- * A step that submits, sends, buys, deletes or publishes is never done on half a sentence: it waits for the end of the words and the host's gate.
+ * A step that submits, sends, buys, deletes or publishes is never done on half a sentence: it waits for the end of the words and the host's gate. So does
+ * writing what they say, which is not all said yet.
+ *
+ * While the hands carry out a goal, the words are judged against it instead: they stop it, steer it, or have nothing to do with it.
  */
 import type { StepAnswer } from "./decide.js";
+import { THEIR_WORDS } from "./driver.js";
 import { CHANGES_FROM, type Hands } from "./hands.js";
 
 export interface ReflexOptions {
@@ -28,6 +32,9 @@ export class Reflex {
   private words = "";
   private done: string[] = [];
   private version = 0;
+  private utterance = 0;
+  /** These words went to a goal under way; they ask for nothing more of their own. */
+  private spent = false;
   private finished = false;
   private busy = false;
   private deciding: AbortController | undefined;
@@ -39,7 +46,7 @@ export class Reflex {
   constructor(private readonly options: ReflexOptions) {}
 
   /** Another piece of what the person is saying. */
-  hear(piece: string): void {
+  hear(piece: string, complete = false): void {
     if (this.off || !piece) return;
     if (this.finished) this.begin();
     this.words += piece;
@@ -47,7 +54,8 @@ export class Reflex {
     // A decision under way is left to finish: a step that was clear from fewer words is still what they asked for, and dropping it on every new word
     // would mean nothing is done until they stop talking.
     clearTimeout(this.endTimer);
-    this.endTimer = setTimeout(() => {
+    this.finished = complete;
+    if (!complete) this.endTimer = setTimeout(() => {
       this.finished = true;
       this.version += 1;
       void this.pump();
@@ -59,6 +67,8 @@ export class Reflex {
   begin(): void {
     clearTimeout(this.endTimer);
     this.words = "";
+    this.utterance += 1;
+    this.spent = false;
     this.held = undefined;
     this.done = [];
     this.finished = false;
@@ -81,6 +91,11 @@ export class Reflex {
         seen = this.version;
         const words = this.words;
         const finished = this.finished;
+        if (hands.goal !== undefined) {
+          await this.during(hands.goal, words, finished);
+          continue;
+        }
+        if (this.spent) return;
         const acted = await hands.exclusive(async () => {
           if (await hands.yieldToPerson()) return false;
           const look = await hands.options.driver.look();
@@ -99,11 +114,12 @@ export class Reflex {
           }
           this.options.onDecision?.(answer, words, finished);
           if (answer.next !== "act" || !answer.step || answer.confidence < (this.options.minConfidence ?? MIN_CONFIDENCE)) return false;
-          if (answer.changes >= CHANGES_FROM && !finished) {
+          const dictated = answer.step.kind === "type" && answer.step.value === THEIR_WORDS;
+          if (!finished && (dictated || answer.changes >= CHANGES_FROM)) {
             this.held = { words, screen, answer };
             return false;
           }
-          const outcome = await hands.perform(answer, look, words, "heard", undefined, deciding.signal);
+          const outcome = await hands.perform(answer, look, words, "heard", answer.text, deciding.signal);
           if (outcome !== "acted") return false;
           this.done.push(hands.history[hands.history.length - 1]?.did ?? "");
           return true;
@@ -114,5 +130,24 @@ export class Reflex {
     } finally {
       this.busy = false;
     }
+  }
+
+  /** The person talks while the hands work: a stop or a correction reaches the work before its next press. */
+  private async during(goal: string, words: string, finished: boolean): Promise<void> {
+    const { hands } = this.options;
+    const { utterance } = this;
+    let answer: StepAnswer;
+    try {
+      answer = await hands.options.decide({ from: "during", goal, words, finished, done: hands.history.slice(-6).map((step) => step.did), values: [], look: { url: "", title: "", text: "", controls: [] } });
+    } catch (error) {
+      this.options.onProblem?.(error);
+      return;
+    }
+    this.options.onDecision?.(answer, words, finished);
+    if (this.off || hands.goal !== goal || answer.confidence < (this.options.minConfidence ?? MIN_CONFIDENCE)) return;
+    if (answer.next === "stop") hands.stop();
+    else if (answer.next === "steer") hands.steer(words, utterance);
+    else return;
+    if (utterance === this.utterance) this.spent = true;
   }
 }

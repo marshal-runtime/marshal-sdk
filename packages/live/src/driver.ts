@@ -29,10 +29,13 @@ export interface Look {
 export type Step =
   | { readonly kind: "click"; readonly ref: string }
   | { readonly kind: "select"; readonly ref: string; readonly option: string }
-  /** value is the name of one of the run's values; the text itself never reaches a decision. */
+  /** value is the name of one of the run's values, or THEIR_WORDS; the text itself never reaches a decision. */
   | { readonly kind: "type"; readonly ref: string; readonly value: string }
   | { readonly kind: "submit"; readonly ref: string }
   | { readonly kind: "scroll"; readonly direction: "up" | "down" };
+
+/** The value of a type step whose text is in what the person is saying. */
+export const THEIR_WORDS = "their words";
 
 export type Mark =
   | { readonly kind: "outline"; readonly ref: string; readonly label?: string }
@@ -47,6 +50,8 @@ export interface Driver {
   annotate?(marks: readonly Mark[]): void;
   /** Called when the person uses the mouse or keyboard themselves. Returns how to stop listening. */
   onPersonInput?(listener: () => void): () => void;
+  /** Called when the person asks for everything to stop without a word (Esc twice within a second). */
+  onStop?(listener: () => void): () => void;
 }
 
 /** A step in the words a person would use, for the history a decision reads and the line on screen. */
