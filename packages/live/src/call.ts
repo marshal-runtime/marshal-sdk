@@ -46,6 +46,8 @@ export interface CallAudio {
 }
 
 export interface ToolContext {
+  /** Every tool the model asked for in the same breath, this one included. */
+  readonly batch: readonly string[];
   /** Fires when the model takes the call back, the person says stop, or the call ends. */
   readonly signal: AbortSignal;
   readonly call: LiveCall;
@@ -86,6 +88,8 @@ export interface LiveCallOptions {
   readonly drawNote?: DrawNote;
   readonly onEnd?: (state: CallState) => void;
   readonly onProblem?: (error: unknown) => void;
+  /** Everything that comes over the line, before the call acts on it: for a trace or a host with its own screen. */
+  readonly onEvent?: (event: LiveEvent) => void;
   /** false: a dropped line ends the call (a host whose ticket can't carry the talk on). */
   readonly reopen?: boolean;
   readonly connectTimeoutMs?: number;
@@ -145,6 +149,8 @@ export class LiveCall {
   private lineRun = 0;
   private queue: Promise<unknown> = Promise.resolve();
   private readonly running = new Map<string, AbortController>();
+  /** Calls the model took back: their work stops and nothing is answered. */
+  private readonly takenBack = new Set<string>();
   private answers: ToolResult[] = [];
   /** The transcript the newest words came from: a new one is a new turn, which starts a new sentence. */
   private wordsFrom = "";
@@ -369,6 +375,7 @@ export class LiveCall {
     this.agentTurnOpen = false;
     for (const controller of this.running.values()) controller.abort();
     this.running.clear();
+    this.takenBack.clear();
   }
 
   private async reopen(): Promise<void> {
@@ -407,6 +414,7 @@ export class LiveCall {
   }
 
   private onEvent(event: LiveEvent): void {
+    this.options.onEvent?.(event);
     switch (event.type) {
       case "audio":
         this.agentTurnOpen = true;
@@ -429,10 +437,14 @@ export class LiveCall {
         this.addWords(event.id, event.who, event.text);
         return;
       case "tool_calls":
-        for (const call of event.calls) this.startTool(call);
+        this.startTools(event.calls);
         return;
       case "tool_cancel":
-        for (const id of event.ids) this.running.get(id)?.abort();
+        for (const id of event.ids) {
+          if (!this.running.has(id)) continue;
+          this.takenBack.add(id);
+          this.running.get(id)?.abort();
+        }
         return;
       case "turn_complete":
         this.agentTurnOpen = false;
@@ -450,7 +462,25 @@ export class LiveCall {
     }
   }
 
-  private startTool(call: ToolCall): void {
+  /**
+   * Interactions takes each answer as it comes. Bidi says a sentence again when an answer lands mid-turn, or once per answer when several come apart, so there
+   * the answers to one breath go together, after the spoken turn.
+   */
+  private startTools(calls: readonly ToolCall[]): void {
+    const batch = calls.map(({ name }) => name);
+    const answers: ToolResult[] = [];
+    let left = calls.length;
+    for (const call of calls)
+      this.startTool(call, batch, (answer) => {
+        if (answer) answers.push(answer);
+        left -= 1;
+        if (left > 0 && this.ticket?.protocol === "bidi") return;
+        this.answers.push(...answers.splice(0));
+        this.flushAnswers();
+      });
+  }
+
+  private startTool(call: ToolCall, batch: readonly string[], answered: (answer: ToolResult | undefined) => void): void {
     const controller = new AbortController();
     this.running.set(call.id, controller);
     const lineRun = this.lineRun;
@@ -461,7 +491,7 @@ export class LiveCall {
       let result: Record<string, unknown>;
       let picture: string | undefined;
       try {
-        const context: ToolContext = { signal: controller.signal, call: this, label: (text) => this.renameAction(action, text), show: (jpeg) => void (picture = jpeg) };
+        const context: ToolContext = { batch, signal: controller.signal, call: this, label: (text) => this.renameAction(action, text), show: (jpeg) => void (picture = jpeg) };
         if (controller.signal.aborted) result = { ok: false, state: "stopped" };
         else if (tool) result = await tool.run(call.args, context);
         else result = (await this.options.otherTool?.(call.name, call.args, context)) ?? { ok: false, error: "There is no such tool." };
@@ -471,20 +501,15 @@ export class LiveCall {
       this.settleAction(action, result.ok !== false && result.success !== false);
       this.running.delete(call.id);
       if (lineRun !== this.lineRun) return;
-      this.answers.push({ id: call.id, name: call.name, result, ...(picture ? { picture } : {}) });
-      this.flushAnswers();
+      answered(this.takenBack.delete(call.id) ? undefined : { id: call.id, name: call.name, result, ...(picture ? { picture } : {}) });
     };
     if (tool?.parallel) void work();
     else this.queue = this.queue.then(work, work);
   }
 
-  /**
-   * Interactions takes each answer as it comes. Bidi says a sentence again when an answer lands mid-turn, or once per answer when several come apart, so there
-   * they wait for the end of the spoken turn and go together.
-   */
   private flushAnswers(): void {
     if (!this.answers.length || !this.line) return;
-    if (this.ticket?.protocol === "bidi" && (this.running.size > 0 || this.agentTurnOpen)) return;
+    if (this.ticket?.protocol === "bidi" && this.agentTurnOpen) return;
     const answers = this.answers;
     this.answers = [];
     this.line.results(answers);

@@ -107,6 +107,11 @@ export class Hands {
     return true;
   }
 
+  /** What the person changed about the goal under way, in their words. */
+  get corrections(): readonly string[] {
+    return [...this.steering.values()];
+  }
+
   stop(): void {
     this.running?.abort();
   }
@@ -117,6 +122,14 @@ export class Hands {
   }
 
   run(goal: string, values: readonly HandsValue[] = [], signal?: AbortSignal): Promise<HandsResult> {
+    return this.hold(goal, (own) => this.loop(goal, values, own), signal);
+  }
+
+  /**
+   * Keeps the hands for one goal while `work` carries it out: this loop, or a host's own engine. The person's words are judged against the goal meanwhile, and a
+   * stop or an outside abort reaches `work` through its signal. An engine that can't take a correction reads `corrections` when it is done.
+   */
+  hold<T>(goal: string, work: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
     return this.exclusive(async () => {
       const own = new AbortController();
       const stop = () => own.abort();
@@ -126,7 +139,7 @@ export class Hands {
       this.steering.clear();
       this.goal = goal;
       try {
-        return await this.loop(goal, values, own.signal);
+        return await work(own.signal);
       } finally {
         signal?.removeEventListener("abort", stop);
         this.running = undefined;
