@@ -14,6 +14,8 @@ export interface CallLine {
   readonly id: string;
   readonly who: Side;
   readonly text: string;
+  /** The person cut the agent off here. What it says next is a new line, often the same sentence whole. */
+  readonly cut?: true;
 }
 
 export interface CallAction {
@@ -82,6 +84,8 @@ export interface LiveCallOptions {
   readonly drawNote?: DrawNote;
   readonly onEnd?: (state: CallState) => void;
   readonly onProblem?: (error: unknown) => void;
+  /** false: a dropped line ends the call (a host whose ticket can't carry the talk on). */
+  readonly reopen?: boolean;
   readonly connectTimeoutMs?: number;
   readonly frameEveryMs?: number;
   readonly retryDelay?: (failures: number) => Promise<void>;
@@ -365,6 +369,7 @@ export class LiveCall {
 
   private async reopen(): Promise<void> {
     if (this.current.phase !== "live") return;
+    if (this.options.reopen === false) return this.finish("ended", "The call dropped.");
     const run = this.run;
     this.set({ phase: "reconnecting", speaking: false });
     this.closeLine();
@@ -411,7 +416,7 @@ export class LiveCall {
       case "interrupted":
         this.agentTurnOpen = false;
         this.audio?.flush();
-        this.set({ speaking: false });
+        this.set({ speaking: false, lines: this.current.lines.map((line, index, all) => (index === all.length - 1 && line.who === "agent" ? { ...line, cut: true as const } : line)) });
         this.flushAnswers();
         return;
       case "transcript":
@@ -430,7 +435,8 @@ export class LiveCall {
         this.flushAnswers();
         return;
       case "moving":
-        void this.reopen();
+        // Without a way to carry the talk on, the line is used until it closes.
+        if (this.options.reopen !== false) void this.reopen();
         return;
       case "error":
         this.options.onProblem?.(new Error(event.message));
@@ -483,7 +489,7 @@ export class LiveCall {
   private addWords(id: string, who: Side, text: string): void {
     const { lines } = this.current;
     const last = lines[lines.length - 1];
-    this.set({ lines: last?.who === who ? [...lines.slice(0, -1), { ...last, text: last.text + text }] : [...lines, { id, who, text: text.trimStart() }] });
+    this.set({ lines: last?.who === who && !last.cut ? [...lines.slice(0, -1), { ...last, text: last.text + text }] : [...lines, { id, who, text: text.trimStart() }] });
   }
 
   private showAction(text: string, status: CallAction["status"] = "running"): string {
