@@ -6,7 +6,7 @@ every run starts (see "Agents" below). Write it once with the CLI; `exec`, `agen
 it up from `--manifest`, `$MARSHAL_SDK_MANIFEST`, or the current folder.
 
 ```sh
-marshal-sdk init --model claude-opus-5-5 --effort high --kit memory,sessions \
+marshal-sdk init --model claude-opus-5-6 --effort high --kit memory,sessions \
   --org https://<org discovery url> --allow @zyg/page-studio --profile zyg --no-default zygTools
 marshal-sdk extensions add ./vendor/page-studio              # a built package folder
 marshal-sdk extensions add ./vendor/brand-tools-1.2.0.tgz    # a packed extension (sha256 recorded)
@@ -24,7 +24,7 @@ marshal-sdk exec --workspace ws --state state --capability pagestudio.pages
 {
   "version": 1,
   "profile": "zyg",
-  "model": "claude-opus-5-5",
+  "model": "claude-opus-5-6",
   "reasoningEffort": "high",
   "kit": ["memory", "sessions"],
   "org": { "discovery": "https://<org discovery url>", "profile": { "allow": ["*"], "deny": ["@zyg/legacy-tools"] } },
@@ -179,7 +179,7 @@ any problem:
 { "ok": true, "manifest": "/srv/marshal-sdk.json",
   "extensions": [{ "identity": "@zyg/page-studio", "version": "0.2.0", "source": "url", "from": "gs://…", "origin": "listed" }],
   "brain": { "index": "zyg", "url": "https://…", "auth": "service", "reachable": true },
-  "model": "claude-opus-5-5", "effort": "xhigh", "problems": [], "warnings": [] }
+  "model": "claude-opus-5-6", "effort": "xhigh", "problems": [], "warnings": [] }
 ```
 
 Python's `marshal_sdk.init(path)` runs it once at a service's start and raises `MarshalInitError` with the problems.
