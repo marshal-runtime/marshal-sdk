@@ -56,6 +56,8 @@ export class Hands {
   /** What the person said since the goal started, by utterance: more words of one sentence replace its earlier ones. */
   private readonly steering = new Map<number, string>();
   private steers = 0;
+  /** A held engine's current try, ended by a change of mind. */
+  private attempt: AbortController | undefined;
   /** The goal being carried out now, for words said meanwhile to be judged against. */
   goal: string | undefined;
   /** Everything done on this call, for a decision to know what is already taken care of. */
@@ -104,12 +106,12 @@ export class Hands {
     if (!this.running) return false;
     this.steering.set(utterance, words);
     this.steers += 1;
+    this.attempt?.abort();
     return true;
   }
 
-  /** What the person changed about the goal under way, in their words. */
-  get corrections(): readonly string[] {
-    return [...this.steering.values()];
+  private wordsNow(goal: string): string {
+    return this.steering.size ? `${goal}. They have since said: ${[...this.steering.values()].join(" ")}` : goal;
   }
 
   stop(): void {
@@ -122,14 +124,38 @@ export class Hands {
   }
 
   run(goal: string, values: readonly HandsValue[] = [], signal?: AbortSignal): Promise<HandsResult> {
-    return this.hold(goal, (own) => this.loop(goal, values, own), signal);
+    return this.own(goal, (own) => this.loop(goal, values, own), signal);
   }
 
   /**
-   * Keeps the hands for one goal while `work` carries it out: this loop, or a host's own engine. The person's words are judged against the goal meanwhile, and a
-   * stop or an outside abort reaches `work` through its signal. An engine that can't take a correction reads `corrections` when it is done.
+   * Keeps the hands for one goal while a host's own engine carries it out, so the two never press at once. The person's words are judged against the goal
+   * meanwhile: a stop ends `work` through its signal, and a change of mind ends it and starts it again with what they said added to `words`.
    */
-  hold<T>(goal: string, work: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
+  hold<T>(goal: string, work: (words: string, signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    return this.own(
+      goal,
+      async (own) => {
+        for (;;) {
+          const attempt = new AbortController();
+          const stop = () => attempt.abort();
+          own.addEventListener("abort", stop, { once: true });
+          if (own.aborted) stop();
+          this.attempt = attempt;
+          const steered = this.steers;
+          try {
+            const result = await work(this.wordsNow(goal), attempt.signal);
+            if (own.aborted || steered === this.steers) return result;
+          } finally {
+            this.attempt = undefined;
+            own.removeEventListener("abort", stop);
+          }
+        }
+      },
+      signal,
+    );
+  }
+
+  private own<T>(goal: string, work: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
     return this.exclusive(async () => {
       const own = new AbortController();
       const stop = () => own.abort();
@@ -162,7 +188,7 @@ export class Hands {
       if (this.now() - startedAt > MAX_MS) return end("budget");
       if (await this.yieldToPerson(signal)) look = await driver.look(signal);
       const steered = this.steers;
-      const words = this.steering.size ? `${goal}. They have since said: ${[...this.steering.values()].join(" ")}` : goal;
+      const words = this.wordsNow(goal);
       let answer: StepAnswer;
       try {
         answer = await decide({ from: "goal", words, done: [...before, ...steps], values: values.map(({ name, about }) => ({ name, about })), look }, signal);
