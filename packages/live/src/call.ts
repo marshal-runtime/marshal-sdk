@@ -441,7 +441,9 @@ export class LiveCall {
       case "error":
         this.options.onProblem?.(new Error(event.message));
         return;
-      default:
+      case "ready":
+      case "transcript_end":
+      case "resume_handle":
         return;
     }
   }
