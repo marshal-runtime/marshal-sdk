@@ -26,7 +26,9 @@ export interface ReflexOptions {
 
 const MIN_CONFIDENCE = 0.6;
 const FINISHED_AFTER_MS = 650;
-const MAX_STEPS = 6;
+/** Words this soon after a pause go on with the same request: people stop to breathe, and a transcript stalls, in the middle of a sentence. */
+const SAME_TALK_MS = 4_000;
+const MAX_STEPS = 12;
 
 export class Reflex {
   private words = "";
@@ -36,6 +38,7 @@ export class Reflex {
   /** These words went to a goal under way; they ask for nothing more of their own. */
   private spent = false;
   private finished = false;
+  private heardAt = -Infinity;
   private busy = false;
   private deciding: AbortController | undefined;
   private endTimer: ReturnType<typeof setTimeout> | undefined;
@@ -48,7 +51,10 @@ export class Reflex {
   /** Another piece of what the person is saying. */
   hear(piece: string, complete = false): void {
     if (this.off || !piece) return;
-    if (this.finished) this.begin();
+    const now = Date.now();
+    if (this.finished && (this.spent || now - this.heardAt > SAME_TALK_MS)) this.begin();
+    else if (this.finished) this.words += " ";
+    this.heardAt = now;
     this.words += piece;
     this.version += 1;
     // A decision under way is left to finish: a step that was clear from fewer words is still what they asked for, and dropping it on every new word
