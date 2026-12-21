@@ -19,6 +19,8 @@ export interface ToolResult {
   readonly id: string;
   readonly name: string;
   readonly result: Record<string, unknown>;
+  /** What the screen shows after the tool ran, base64 JPEG. */
+  readonly picture?: string;
 }
 
 export type LiveEvent =
@@ -155,7 +157,7 @@ function bidiWire(ticket: LiveTicket): Wire {
     frame: (data) => ({ realtimeInput: { video: { data, mimeType: "image/jpeg" } } }),
     say: (words, turn) => ({ clientContent: { turns: [{ role: "user", parts: [{ text: words }] }], turnComplete: turn } }),
     // One message for all of them: an answer each made the model take a turn per answer and repeat itself.
-    results: (results) => (results.length ? [{ toolResponse: { functionResponses: results.map(({ id, name, result }) => ({ id, name, response: result })) } }] : []),
+    results: (results) => (results.length ? [{ toolResponse: { functionResponses: results.map(({ id, name, result, picture }) => ({ id, name, response: result, ...(picture ? { parts: [{ inlineData: { data: picture, mimeType: "image/jpeg" } }] } : {}) })) } }] : []),
     parse(message) {
       if (!isRecord(message)) return [];
       const out: LiveEvent[] = [];

@@ -1,5 +1,5 @@
 /** The page half of bench/talk.ts: a whole LiveCall in the browser, with recorded speech in place of the microphone. */
-import { createDomDriver, LiveCall, type LiveTicket, type StepAnswer, type StepQuestion } from "../src/index.js";
+import { createDomDriver, drawNoteCard, LiveCall, type LiveTicket, type StepAnswer, type StepQuestion } from "../src/index.js";
 declare global {
   interface Window {
     benchDecide(question: StepQuestion): Promise<StepAnswer>;
@@ -33,6 +33,7 @@ window.benchCall = async (speech, { reflex, tailMs, typed }) => {
         onDecision: (answer, words, finished) => note(`decided ${answer.next} ${answer.step ? JSON.stringify(answer.step) : ""} p=${answer.confidence.toFixed(2)} changes=${answer.changes.toFixed(2)} ${answer.ms}ms on "${words.trim()}"${finished ? " (finished)" : ""}`),
       },
     },
+    drawNote: drawNoteCard,
     onProblem: (error) => note(`problem ${String(error)}`),
   });
   await call.start();

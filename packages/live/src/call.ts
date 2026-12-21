@@ -51,6 +51,8 @@ export interface ToolContext {
   readonly call: LiveCall;
   /** Rewrites the line the screen shows for this call of the tool ("Sent to Airflow monitor"). */
   label(text: string): void;
+  /** Sends a picture of the screen (base64 JPEG) with this answer. */
+  show(jpeg: string): void;
 }
 
 /** Something the call can look at. `start` throws a reason the person can read. */
@@ -101,7 +103,7 @@ export const HANDS_TOOLS = [
       type: "object",
       properties: {
         goal: { type: "string", description: "What they asked for, in plain words" },
-        values: { type: "array", description: "Words to write, if any", items: { type: "object", properties: { name: { type: "string" }, about: { type: "string" }, text: { type: "string" } }, required: ["name", "about", "text"] } },
+        values: { type: "array", description: "Words to write that are not in the goal, if any", items: { type: "object", properties: { name: { type: "string" }, about: { type: "string" }, text: { type: "string" } }, required: ["name", "about", "text"] } },
         their_yes: { type: "boolean", description: "They just said yes to the step that was waiting" },
       },
       required: ["goal"],
@@ -457,8 +459,9 @@ export class LiveCall {
       if (lineRun !== this.lineRun) return;
       const action = this.showAction(tool?.doing?.(call.args) ?? call.name.replaceAll("_", " "));
       let result: Record<string, unknown>;
+      let picture: string | undefined;
       try {
-        const context: ToolContext = { signal: controller.signal, call: this, label: (text) => this.renameAction(action, text) };
+        const context: ToolContext = { signal: controller.signal, call: this, label: (text) => this.renameAction(action, text), show: (jpeg) => void (picture = jpeg) };
         if (controller.signal.aborted) result = { ok: false, state: "stopped" };
         else if (tool) result = await tool.run(call.args, context);
         else result = (await this.options.otherTool?.(call.name, call.args, context)) ?? { ok: false, error: "There is no such tool." };
@@ -468,7 +471,7 @@ export class LiveCall {
       this.settleAction(action, result.ok !== false && result.success !== false);
       this.running.delete(call.id);
       if (lineRun !== this.lineRun) return;
-      this.answers.push({ id: call.id, name: call.name, result });
+      this.answers.push({ id: call.id, name: call.name, result, ...(picture ? { picture } : {}) });
       this.flushAnswers();
     };
     if (tool?.parallel) void work();

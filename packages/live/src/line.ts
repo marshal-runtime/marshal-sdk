@@ -125,6 +125,8 @@ export function openLine(options: LineOptions): Promise<Line> {
       if (!results.length) return;
       const told = unshown;
       unshown = [];
+      // Where an answer can't carry a picture, it goes up just before the answer that speaks of it.
+      if (!wire.takesText) for (const { picture } of results) if (picture) frame(picture, "screen");
       const [first, ...rest] = results as [ToolResult, ...ToolResult[]];
       for (const message of wire.results(told.length ? [{ ...first, result: { ...first.result, while_we_talked: told } }, ...rest] : results)) send(message);
     },

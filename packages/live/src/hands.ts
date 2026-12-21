@@ -4,7 +4,7 @@
  * keyboard always come first, and a stop or a change of mind takes effect before the next press.
  */
 import type { DecideStep, StepAnswer } from "./decide.js";
-import { stepWords, type Driver, type Look, type Step } from "./driver.js";
+import { stepWords, THEIR_WORDS, type Driver, type Look, type Step } from "./driver.js";
 
 export interface HandsValue {
   readonly name: string;
@@ -168,7 +168,8 @@ export class Hands {
         continue;
       }
       unsure = 0;
-      const text = answer.step?.kind === "type" ? values.find((value) => value.name === (answer.step as { value: string }).value)?.text : undefined;
+      const { step } = answer;
+      const text = step?.kind !== "type" ? undefined : step.value === THEIR_WORDS ? answer.text : values.find((value) => value.name === step.value)?.text;
       const outcome = await this.perform(answer, look, words, "goal", text, signal);
       if (outcome === "stopped") return end("stopped");
       if (outcome === "needs_ok") return end("needs_ok", answer.step ? `Not done yet, it needs their yes: ${stepWords(answer.step, look)}` : undefined);

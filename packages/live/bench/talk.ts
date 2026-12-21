@@ -9,6 +9,7 @@ import { createRequire } from "node:module";
 import { HANDS_TOOLS } from "../src/call.js";
 import { createStepDecider, type StepQuestion } from "../src/decide.js";
 import { mintLiveCall } from "../src/mint.js";
+import { NOTE_INSTRUCTIONS } from "../src/note-card.js";
 
 const [, , out = "", reps = "2", pkg = ""] = process.argv;
 const { chromium } = createRequire("/Users/omer/marshal/marshal/package.json")("playwright-core");
@@ -54,7 +55,7 @@ for (let rep = 1; rep <= Number(reps); rep += 1)
         const page = await browser.newPage({ viewport: { width: 1100, height: 700 } });
         try {
           await page.exposeFunction("benchDecide", (question: StepQuestion) => decide(question));
-          await page.exposeFunction("benchTicket", () => mintLiveCall(gateway, { model, instructions, tools: HANDS_TOOLS }));
+          await page.exposeFunction("benchTicket", () => mintLiveCall(gateway, { model, instructions: `${instructions}\n${NOTE_INSTRUCTIONS}`, tools: HANDS_TOOLS }));
           await page.goto(`file://${pkg}/bench/shop.html`);
           await page.evaluate((view: string) => (window as unknown as { __go(view: string): void }).__go(view), scene.view);
           await page.addScriptTag({ path: `${out}/page.js` });
