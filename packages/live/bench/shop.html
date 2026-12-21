@@ -12,6 +12,7 @@ function draw(){
  else m.innerHTML=`<h1>${S.view}</h1><p>Welcome to ${S.view.toLowerCase()}.</p>`;
 }
 document.addEventListener("click",e=>{const d=e.target.dataset||{};if(d.view){S.view=d.view;mark("view:"+d.view)}else if(d.filter){S.filter=d.filter;mark("filter:"+d.filter)}else if("export" in d){S.exported=true;mark("export")}else if("place" in d){S.placed=true;mark("placed:"+S.size)}else return;draw()});
-document.addEventListener("change",e=>{if(e.target.tagName==="SELECT"){S.size=e.target.value;mark("size:"+S.size)}else if(e.target.tagName==="INPUT"){S.q=e.target.value;mark("search:"+S.q);draw()}});
+document.addEventListener("change",e=>{if(e.target.tagName==="SELECT"){S.size=e.target.value;mark("size:"+S.size)}else if(e.target.tagName==="INPUT"){found(e.target.value);draw()}});
+const found=(q)=>{if(q!==S.q){S.q=q;mark("search:"+q)}};let typing;document.addEventListener("input",e=>{if(e.target.tagName!=="INPUT")return;clearTimeout(typing);typing=setTimeout(()=>found(e.target.value),200)});
 window.__go=(v)=>{Object.assign(S,{view:v,filter:"All",size:"Medium",exported:false,placed:false,q:""});window.__log=[];draw()};draw();
 </script>

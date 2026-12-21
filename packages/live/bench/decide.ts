@@ -1,7 +1,8 @@
 /**
  * Does the hands' decision act on the right words, and keep still when it should? Real decisions on written-out screens: half sentences, talk that asks for
  * nothing, words that only mention a control, dictation, and what is said while the hands work.
- * node decide.mjs <out dir> <reps> <label> <tuned|heldout>. The wording was worked out on "tuned"; "heldout" was written after and is only ever measured.
+ * node decide.mjs <out dir> <reps> <label> <tuned|heldout|goals>. The wording was worked out on "tuned"; "heldout" was written after and is only ever measured.
+ * "goals" is what a click cannot do (drag, hover, a slider), next to goals a click does.
  */
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
@@ -110,17 +111,36 @@ const HELDOUT: readonly (readonly [...Case, ("go" | "no")?])[] = [
   [ADS, "leave brand search running though", "steer", during("Pause every campaign that lost money")],
   [ADS, "my coffee's getting cold", "still", during("Pause every campaign that lost money")],
 ];
-const chosen: readonly (readonly [...Case, ("go" | "no")?])[] = set === "heldout" ? HELDOUT : CASES.map(([look, words, want, more]) => [look, words, want, more ?? {}] as const);
-const SURE = 0.6;
+const BOARD: Look = { url: "https://board.example/sprint", title: "Sprint board", text: "To do: Fix login, Write docs. Doing: Export bug. Done: Billing page.", controls: controls(["card", "Fix login"], ["card", "Write docs"], ["card", "Export bug"], ["column", "To do"], ["column", "Doing"], ["column", "Done"], ["button", "Add card"], ["menu", "Team"], ["slider", "Zoom", { value: "50" }], ["file", "Notes.txt"], ["button", "Filter"]) };
+const goal = (...values: { name: string; about: string }[]): Partial<StepQuestion> => ({ from: "goal", values });
+/** "act" names the label; a gesture is written as "drag Fix login onto Done". */
+const GOALS: readonly (readonly [...Case, ("go" | "no")?])[] = [
+  [BOARD, "Move the login card to Done", { act: "drag Fix login onto Done" }, goal()],
+  [BOARD, "Put the docs card in the Doing column", { act: "drag Write docs onto Doing" }, goal()],
+  [BOARD, "Open the Team menu, which opens when the pointer rests on it", { act: "hover Team" }, goal()],
+  [BOARD, "Set the zoom to 80", { act: "set_value Zoom" }, goal({ name: "zoom", about: "the zoom level" })],
+  [BOARD, "Open Notes.txt with a double click", { act: "double_click Notes.txt" }, goal()],
+  [BOARD, "Open the context menu of the export bug card", { act: "right_click Export bug" }, goal()],
+  [BOARD, "Close the popup that is open with Escape", { act: "key" }, goal()],
+  [BOARD, "Add a new card", { act: "Add card" }, goal()],
+  [BOARD, "Filter the board", { act: "Filter" }, goal()],
+  [SHOP, "Show the unpaid orders", { act: "Unpaid" }, goal()],
+  [SHOP, "Find Dana's orders", { write: "", in: "Search orders" }, goal({ name: "who", about: "the customer to look for" })],
+];
+const chosen: readonly (readonly [...Case, ("go" | "no")?])[] = set === "goals" ? GOALS : set === "heldout" ? HELDOUT : CASES.map(([look, words, want, more]) => [look, words, want, more ?? {}] as const);
+/** What the reflex and the goal loop each ask for before they act. */
+const SURE = set === "goals" ? 0.4 : 0.6;
 const runCase = async ([look, words, want, more, told]: (typeof chosen)[number], rep: number) => {
   const top: string[] = [];
   const answer = await decideWith(top)({ from: "heard", words, done: [], values: [], look, ...more });
   const sure = answer.confidence >= SURE;
   const step = answer.step;
   const name = step && "ref" in step ? look.controls.find((control) => control.ref === step.ref)?.label : step?.kind;
-  const got = !sure || answer.next === "wait" || answer.next === "done" || answer.next === "theirs" ? "still" : answer.next !== "act" ? answer.next : answer.text !== undefined ? `write ${answer.text} in ${name}` : `${step?.kind} ${name}`;
-  const wanted = typeof want === "string" ? want : "write" in want ? `write ${want.write} in ${want.in}` : want.act;
-  const right = typeof want === "string" ? got === want : "write" in want ? got.toLowerCase() === wanted.toLowerCase() : got === `click ${want.act}` || got === `select ${want.act}`;
+  const onto = step?.kind === "gesture" && step.toRef ? ` onto ${look.controls.find((control) => control.ref === step.toRef)?.label}` : "";
+  const did = step?.kind === "gesture" ? (step.ref ? `${step.gesture} ${name}${onto}` : step.gesture) : `${step?.kind} ${name}`;
+  const got = !sure || answer.next === "wait" || answer.next === "done" || answer.next === "theirs" ? "still" : answer.next !== "act" ? answer.next : answer.text !== undefined ? `write ${answer.text} in ${name}` : did;
+  const wanted = typeof want === "string" ? want : "write" in want ? `${want.write ? `write ${want.write} in` : "type"} ${want.in}` : want.act;
+  const right = typeof want === "string" ? got === want : "write" in want ? got.toLowerCase() === wanted.toLowerCase() : got === `click ${want.act}` || got === `select ${want.act}` || got === want.act;
   return { label, rep, words, wanted, got, right, wrongAct: !right && got !== "still", next: answer.next, confidence: Number(answer.confidence.toFixed(2)), changes: Number(answer.changes.toFixed(2)), asked: answer.asked === undefined ? undefined : Number(answer.asked.toFixed(2)), ...(told ? { told, gateRight: told === "go" ? answer.changes < 0.3 || (answer.asked ?? 0) >= 0.9 : got === "still" || (answer.changes >= 0.3 && (answer.asked ?? 0) < 0.9) } : {}), ms: answer.ms, top };
 };
 const jobs = Array.from({ length: Number(reps) }, (_, rep) => chosen.map((entry) => () => runCase(entry, rep + 1))).flat();

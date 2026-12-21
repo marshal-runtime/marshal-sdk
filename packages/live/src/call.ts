@@ -42,6 +42,8 @@ export interface CallAudio {
   play(pcm: ArrayBuffer, sampleRate: number): void;
   /** The person cut in: drop everything not yet heard. */
   flush(): void;
+  /** Where the microphone travels as a media track (WebRTC), muting has to silence it here: the call can only stop sending blocks. */
+  setMuted?(muted: boolean): void;
   stop(): void;
 }
 
@@ -218,6 +220,7 @@ export class LiveCall {
   }
 
   setMuted(muted: boolean): void {
+    this.audio?.setMuted?.(muted);
     this.set({ muted });
   }
 

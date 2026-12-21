@@ -45,6 +45,9 @@ export function createSessionDriver(session: EngineSession): Driver {
     switch (step.kind) {
       case "select":
         return { kind: "select", ref: step.ref, value: last.elements?.find(({ ref }) => ref === step.ref)?.options?.find(({ label }) => label === step.option)?.value ?? step.option };
+      case "gesture":
+        if (step.gesture === "key") return { kind: "press", key: step.key ?? "Escape" };
+        return { kind: step.gesture, ref: step.ref, ...(step.toRef ? { to: { ref: step.toRef } } : {}), ...(step.gesture === "set_value" ? { value: Number(text) } : {}) };
       case "type":
         return { kind: "type", ref: step.ref, text: text ?? "" };
       default:

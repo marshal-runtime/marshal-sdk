@@ -22,6 +22,8 @@ export interface WebAudio extends CallAudio {
 export interface WebAudioOptions {
   /** Pages that forbid blob: scripts (an extension's) give the address of a file holding micTapSource. */
   readonly tapUrl?: string;
+  /** A host that picks the microphone itself (not a phone's Continuity mic, say) opens it here; the default is the system's, echo-cancelled. */
+  readonly microphone?: () => Promise<MediaStream>;
 }
 
 export const micTapSource = TAP;
@@ -80,7 +82,7 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
       mic = new AudioContext();
       player = new AudioContext();
       await Promise.all([mic.resume(), player.resume()]);
-      microphone = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+      microphone = await (options.microphone?.() ?? navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } }));
       if (stopped) return release();
       const url = options.tapUrl ?? URL.createObjectURL(new Blob([TAP], { type: "text/javascript" }));
       try {
@@ -148,6 +150,10 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
       };
     },
     flush,
+    setMuted(muted) {
+      // A line that carries the microphone as a media track hears whatever the track carries, so the track itself goes quiet.
+      for (const track of microphone?.getAudioTracks() ?? []) track.enabled = !muted;
+    },
     stop() {
       if (stopped) return;
       stopped = true;

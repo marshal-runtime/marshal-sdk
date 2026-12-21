@@ -167,7 +167,7 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
         await settle();
         return { ok: true };
       }
-      const element = refs.get(step.ref);
+      const element = step.ref ? refs.get(step.ref) : undefined;
       if (!element?.isConnected) return { ok: false, error: "That is no longer on the page." };
       showPointer(element);
       const target = element as HTMLElement;
@@ -181,6 +181,11 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
         select.value = option.value;
         select.dispatchEvent(new view.Event("input", { bubbles: true }));
         select.dispatchEvent(new view.Event("change", { bubbles: true }));
+      } else if (step.kind === "gesture") {
+        const events: Record<string, string[]> = { hover: ["pointerover", "mouseover", "pointerenter", "mouseenter", "mousemove"], double_click: ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick"], right_click: ["pointerdown", "mousedown", "contextmenu"] };
+        const sequence = events[step.gesture];
+        if (!sequence) return { ok: false, error: `This page cannot ${step.gesture.replace("_", " ")}.` };
+        for (const type of sequence) target.dispatchEvent(new (type.startsWith("pointer") ? view.PointerEvent : view.MouseEvent)(type, { bubbles: true, cancelable: true, button: step.gesture === "right_click" ? 2 : 0, detail: type === "dblclick" ? 2 : 1 }));
       } else if (step.kind === "type") {
         if (describe(element).secret) return { ok: false, error: "That field is the person's to fill." };
         if (text === undefined) return { ok: false, error: "There were no words to write." };

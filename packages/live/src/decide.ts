@@ -2,7 +2,7 @@
  * The one decision behind both ways the hands work: carrying out a goal the voice model handed over, and acting on the person's words while they are
  * still being said. One request to a fast choice model; the answer is typed, never read out of text. Runs where the key is.
  */
-import { THEIR_WORDS, type Look, type Step } from "./driver.js";
+import { GESTURES, THEIR_WORDS, type Look, type Step } from "./driver.js";
 
 export interface StepQuestion {
   /** goal: words of the voice model. heard: the person's own words so far. during: the person's words while the hands carry out `goal`. */
@@ -66,6 +66,16 @@ const ASKS = "Are the person's words a request to do something on this screen no
 
 const ASKED = "Did the person just give an order that changes something: send it, place it, pay it, delete it, publish it, turn it on or off, or the like? Yes when their words tell you to do it, however short they are. No when they mention it, ask about it, plan it, wonder aloud, or say not to.";
 
+const GESTURE = "The next step toward the goal needs more than a click: which gesture, on which control, and for a drag onto which control?";
+const GESTURE_IS: Record<(typeof GESTURES)[number], string> = {
+  hover: "rest the pointer on it, for a menu or a note that opens that way",
+  double_click: "press it twice",
+  right_click: "press it with the other button",
+  drag: "carry it onto another control",
+  set_value: "set a slider to a number",
+  key: "press Escape, to close what is open",
+};
+
 interface Offer {
   readonly value: string;
   readonly description: string;
@@ -107,6 +117,32 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
     return response.json();
   };
   const model = endpoint.model ?? "gpt-6-luna";
+  type Picked = { value: string; probability: number };
+  /** Which gesture and where: asked only once a decision says a press will not do. */
+  const gestureOf = async (state: string, { values, look }: StepQuestion, signal: AbortSignal | undefined): Promise<{ step: Step; confidence: number } | undefined> => {
+    const controls = look.controls.slice(0, MAX_CONTROLS).map((control) => ({ value: control.ref, description: `${control.role} "${control.label}"` }));
+    const body = (await post(endpoint.url, {
+      model,
+      input: state,
+      questions: [
+        { type: "choice", name: "gesture", instructions: GESTURE, choices: GESTURES.map((value) => ({ value, description: GESTURE_IS[value] })) },
+        { type: "choice", name: "on", instructions: `${GESTURE} Name the control it starts on.`, choices: controls },
+        { type: "choice", name: "onto", instructions: "Something on the screen is carried to another place, toward the goal. Which control is the place it is put down on, not the thing being carried?", choices: controls },
+        ...(values.length > 1 ? [{ type: "choice", name: "value", instructions: "Which of these is the number a slider is to be set to?", choices: values.map(({ name, about }) => ({ value: name, description: about })) }] : []),
+      ],
+    }, signal)) as { answers?: { name?: string; probabilities?: Picked[] }[] };
+    const pick = (name: string, except?: string): Picked | undefined => body.answers?.find((entry) => entry.name === name)?.probabilities?.filter((entry) => entry.value !== except).reduce<Picked | undefined>((top, entry) => (top && top.probability >= entry.probability ? top : entry), undefined);
+    const on = pick("on");
+    const [gesture, onto, value] = [pick("gesture"), pick("onto", on?.value), values.length === 1 ? values[0]?.name : pick("value")?.value];
+    const kind = GESTURES.find((entry) => entry === gesture?.value);
+    if (!gesture || !kind) return undefined;
+    if (kind === "key") return { step: { kind: "gesture", gesture: kind, key: "Escape" }, confidence: gesture.probability };
+    if (!on || (kind === "drag" && !onto) || (kind === "set_value" && !value)) return undefined;
+    return {
+      step: { kind: "gesture", gesture: kind, ref: on.value, ...(kind === "drag" && onto ? { toRef: onto.value } : {}), ...(kind === "set_value" && value ? { value } : {}) },
+      confidence: Math.min(gesture.probability, on.probability, kind === "drag" ? (onto?.probability ?? 0) : 1),
+    };
+  };
   const ask = async (input: unknown, questions: readonly unknown[], signal: AbortSignal | undefined) => {
     const body = (await post(endpoint.url, { model, input, questions }, signal)) as { answers?: { name?: string; probability?: number; probabilities?: { value?: string; probability?: number }[] }[] };
     const answer = (name: string) => body.answers?.find((entry) => entry.name === name);
@@ -151,6 +187,7 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
           instructions: question.from === "heard" ? HEARD : GOAL,
           choices: [
             ...offers.map(({ value, description }) => ({ value, description })),
+            ...(question.from === "goal" && look.controls.length > 1 ? [{ value: "gesture", description: "what no single click, writing or scrolling does: carry something to another place (drag), rest the pointer on it, press twice or with the other button, move a slider, press Escape" }] : []),
             { value: "wait", description: question.from === "heard" ? "the next step is not clear from the words yet" : "the page is still loading" },
             { value: "done", description: question.from === "heard" ? "nothing asked for is left to do here, or they are only talking" : "nothing asked for is left to do" },
             { value: "theirs", description: "only the person can do the next step" },
@@ -161,6 +198,10 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
       ],
       signal,
     );
+    if (best.value === "gesture") {
+      const gesture = await gestureOf(state, question, signal);
+      return { next: gesture ? "act" : "wait", ...(gesture ?? { confidence: 0 }), changes: changes ?? 1, ms: Date.now() - started };
+    }
     const offer = offers.find((entry) => entry.value === best.value);
     const step = offer?.step;
     // Heard words raise two questions with their own doubts: is something asked for at all, and if so which step. One share over everything mixes them up.
