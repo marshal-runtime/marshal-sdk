@@ -54,7 +54,14 @@ export function createRtcSocket(url: string, audio: WebAudio): LiveSocket {
     peer = connection;
     const microphone = audio.microphone;
     if (microphone) for (const track of microphone.getAudioTracks()) connection.addTrack(track, microphone);
-    else connection.addTransceiver("audio", { direction: "sendrecv" });
+    else {
+      const { sender } = connection.addTransceiver("audio", { direction: "sendrecv" });
+      // A line that connected without a microphone sends the one the person allows later, on the same line.
+      void audio.microphoneLater?.().then((later) => {
+        const track = later?.getAudioTracks()[0];
+        if (track && state !== 3) return sender.replaceTrack(track);
+      }).catch(() => undefined);
+    }
     connection.addTransceiver("video", { direction: "recvonly" });
     // The server opens the channel that carries events; ours only has to be in the offer.
     connection.createDataChannel("events");

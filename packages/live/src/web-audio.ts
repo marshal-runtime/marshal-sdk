@@ -13,6 +13,8 @@ const TAP = `class Tap extends AudioWorkletProcessor{process(i){const c=i[0]&&i[
 export interface WebAudio extends CallAudio {
   /** The open microphone, for a line that carries it as a media track. */
   readonly microphone: MediaStream | undefined;
+  /** For a line that connected before there was a microphone: resolves with it once the person allows one; undefined when none is coming. */
+  microphoneLater?(): Promise<MediaStream | undefined>;
   /** Plays a voice that arrives as a media track, and reports its loudness; returns how to stop it. */
   playTrack(track: MediaStreamTrack, onLevel: (rms: number) => void): () => void;
 }
