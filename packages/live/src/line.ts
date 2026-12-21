@@ -2,6 +2,7 @@
  * One open line to a Live model: the socket, what keeps it alive, how often a picture may go up, and how words reach a model that takes no text.
  * A call (call.ts) opens a new line when one drops.
  */
+import { cueSound } from "./cue.js";
 import { base64FromBytes, createSpeechGate } from "./pcm.js";
 import { createWire, type LiveEvent, type LiveTicket, type ToolResult } from "./wire.js";
 
@@ -11,6 +12,8 @@ export interface LiveSocket {
   binaryType: BinaryType;
   /** The microphone and voice travel as media tracks, not messages. */
   readonly carriesSound?: boolean;
+  /** With carriesSound: plays 16 kHz sound into the call in place of the microphone. */
+  play?(sound: Int16Array): void;
   send(data: string): void;
   close(code?: number): void;
   onopen: ((event: Event) => void) | null;
@@ -38,8 +41,11 @@ export interface Line {
   audio(pcm: Int16Array): void;
   /** Sends a picture unless the stream's last one was under a second ago. Says whether it went. */
   frame(base64Jpeg: string, stream?: string): boolean;
-  /** Tells the model something mid-call: as text where it takes text, else drawn on its own picture stream, else with the next tool answer. */
-  tell(words: string, options?: { turn?: boolean }): void;
+  /**
+   * Tells the model something mid-call: as text where it takes text, else drawn on its own picture stream, else with the next tool answer. turn: it should act on it,
+   * when nobody is talking. now: without waiting for that.
+   */
+  tell(words: string, options?: { turn?: boolean; now?: boolean }): void;
   results(results: readonly ToolResult[]): void;
   close(): void;
 }
@@ -54,6 +60,13 @@ const SILENCE = new Uint8Array(3_200);
 const NOTE_STREAM = "notes";
 /** A note's picture is repeated so the model reliably reads it, then never again: an old note must not come back later in the call. */
 const NOTE_REPEATS = 2;
+/** The cue waits for this much quiet from both sides, but not for ever. */
+const CUE_QUIET_MS = 700;
+const CUE_WAIT_MS = 12_000;
+const CUE_BLOCK = 640;
+const CUE_BLOCK_MS = 40;
+/** The model writes the cue down as the person's words; they are not. */
+const CUE_HEARD_LATE_MS = 1_500;
 
 export function openLine(options: LineOptions): Promise<Line> {
   const now = options.now ?? Date.now;
@@ -69,7 +82,14 @@ export function openLine(options: LineOptions): Promise<Line> {
   let lastAudioAt = now();
   let keepAlive: ReturnType<typeof setInterval> | undefined;
   let noteTimer: ReturnType<typeof setTimeout> | undefined;
-  const notes: { jpeg: string; left: number }[] = [];
+  const notes: { jpeg: string; left: number; cue?: "now" | "quiet" | undefined; since: number }[] = [];
+  const mic = createSpeechGate(now);
+  let personAt = -Infinity;
+  let agentAt = -Infinity;
+  let cueTimer: ReturnType<typeof setInterval> | undefined;
+  let cueUntil = -Infinity;
+  const theirs = new Set<string>();
+  const cues = new Set<string>();
   let unshown: string[] = [];
 
   const send = (message: Record<string, unknown> | null): boolean => {
@@ -88,34 +108,63 @@ export function openLine(options: LineOptions): Promise<Line> {
     lastFrameAt.set(stream, at);
     return true;
   };
+  const playCue = () => {
+    const sound = cueSound();
+    cueUntil = now() + (sound.length / CUE_BLOCK) * CUE_BLOCK_MS + CUE_HEARD_LATE_MS;
+    if (socket.carriesSound) return socket.play?.(sound);
+    let at = 0;
+    clearInterval(cueTimer);
+    cueTimer = setInterval(() => {
+      send(wire.audio(base64FromBytes(sound.subarray(at, at + CUE_BLOCK))));
+      lastAudioAt = now();
+      at += CUE_BLOCK;
+      if (at < sound.length) return;
+      clearInterval(cueTimer);
+      cueTimer = undefined;
+    }, CUE_BLOCK_MS);
+  };
   const pumpNotes = () => {
     clearTimeout(noteTimer);
     const next = notes[0];
     if (!next || closed) return;
-    if (frame(next.jpeg, NOTE_STREAM) && --next.left <= 0) notes.shift();
+    // Said over somebody's words, the cue is lost in them or cuts them off.
+    const waits = next.cue === "quiet" && now() - next.since < CUE_WAIT_MS && now() - Math.max(personAt, agentAt) < CUE_QUIET_MS;
+    if (!waits && cueTimer === undefined && frame(next.jpeg, NOTE_STREAM)) {
+      if (next.cue) playCue();
+      next.cue = undefined;
+      if (--next.left <= 0) notes.shift();
+    }
     if (notes.length) noteTimer = setTimeout(pumpNotes, FRAME_GAP_MS / 4);
   };
   const stop = () => {
     closed = true;
     clearInterval(keepAlive);
     clearTimeout(noteTimer);
+    clearInterval(cueTimer);
+  };
+  /** The cue comes back as if the person had said it. */
+  const isCue = (event: LiveEvent): boolean => {
+    if ((event.type !== "transcript" && event.type !== "transcript_end") || event.who !== "person") return false;
+    if (!theirs.has(event.id) && !cues.has(event.id)) (now() < cueUntil ? cues : theirs).add(event.id);
+    return cues.has(event.id);
   };
 
   const line: Line = {
     takesText: wire.takesText,
     audio(pcm) {
-      if (socket.carriesSound) return;
+      if (mic(pcm)) personAt = now();
+      if (socket.carriesSound || cueTimer !== undefined) return;
       if (send(wire.audio(base64FromBytes(pcm)))) lastAudioAt = now();
     },
     frame: (jpeg, stream = "screen") => frame(jpeg, stream),
-    tell(words, { turn = true } = {}) {
+    tell(words, { turn = true, now: atOnce = false } = {}) {
       if (wire.takesText) return void send(wire.say(words, turn));
       const keep = () => void (unshown = [...unshown, words].slice(-6));
       if (!options.drawNote) return keep();
       void Promise.resolve(options.drawNote(turn ? words : `Context only, don't speak about it.\n${words}`)).then(
         (jpeg) => {
           if (!jpeg) return keep();
-          notes.push({ jpeg, left: NOTE_REPEATS });
+          notes.push({ jpeg, left: NOTE_REPEATS, since: now(), ...(turn ? { cue: atOnce ? "now" : "quiet" } : {}) });
           pumpNotes();
         },
         keep,
@@ -188,13 +237,15 @@ export function openLine(options: LineOptions): Promise<Line> {
         }
         if (event.type === "audio") {
           const loud = speech(event.pcm);
+          if (loud) agentAt = now();
           if (loud !== speaking) {
             speaking = loud;
             options.onEvent({ type: "remote_voice", speaking });
           }
           if (!loud) continue;
         }
-        options.onEvent(event);
+        if (event.type === "remote_voice" && event.speaking) agentAt = now();
+        if (!isCue(event)) options.onEvent(event);
       }
     };
   });

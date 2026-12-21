@@ -22,6 +22,7 @@ export function createRtcSocket(url: string, audio: WebAudio): LiveSocket {
   let channel: RTCDataChannel | undefined;
   let stopVoice: (() => void) | undefined;
   let state = 0;
+  let outgoing: RTCRtpSender | undefined;
 
   const deliver = (data: string) => socket.onmessage?.({ data } as MessageEvent);
   const post = (raw: string) => {
@@ -53,13 +54,13 @@ export function createRtcSocket(url: string, audio: WebAudio): LiveSocket {
     const connection = new RTCPeerConnection();
     peer = connection;
     const microphone = audio.microphone;
-    if (microphone) for (const track of microphone.getAudioTracks()) connection.addTrack(track, microphone);
-    else connection.addTransceiver("audio", { direction: "sendrecv" });
+    const track = microphone?.getAudioTracks()[0];
+    outgoing = microphone && track ? connection.addTrack(track, microphone) : connection.addTransceiver("audio", { direction: "sendrecv" }).sender;
     connection.addTransceiver("video", { direction: "recvonly" });
     // The server opens the channel that carries events; ours only has to be in the offer.
     connection.createDataChannel("events");
-    connection.ontrack = ({ track }) => {
-      if (track.kind === "audio") voice(track);
+    connection.ontrack = ({ track: arrived }) => {
+      if (arrived.kind === "audio") voice(arrived);
     };
     connection.onconnectionstatechange = () => {
       if (connection.connectionState === "failed" || connection.connectionState === "closed") end(1006, `webrtc ${connection.connectionState}`);
@@ -111,6 +112,23 @@ export function createRtcSocket(url: string, audio: WebAudio): LiveSocket {
       // The first message says which interaction to join, and starts the negotiation.
       if (message.event_type === "interaction.connect") void start(message.id ?? "").catch((error: unknown) => end(1011, error instanceof Error ? error.name : "webrtc failed"));
       else post(raw);
+    },
+    play(sound) {
+      const sender = outgoing;
+      if (!sender) return;
+      const microphone = sender.track;
+      const context = new AudioContext();
+      const clip = context.createBuffer(1, sound.length, 16_000);
+      clip.getChannelData(0).set(Float32Array.from(sound, (sample) => sample / 32_768));
+      const node = context.createBufferSource();
+      const out = context.createMediaStreamDestination();
+      node.buffer = clip;
+      node.connect(out);
+      node.onended = () => {
+        if (state !== 3) void sender.replaceTrack(microphone);
+        void context.close();
+      };
+      void sender.replaceTrack(out.stream.getAudioTracks()[0] ?? null).then(() => node.start());
     },
     close: (code = 1000) => end(code, "closed here"),
   };

@@ -228,7 +228,7 @@ export class LiveCall {
     this.set({ lines: [...this.current.lines, { id: `typed-${++this.actionSeq}`, who: "person", text: said }] });
     this.reflex?.begin();
     this.reflex?.hear(said, true);
-    this.line.tell(`The person typed: ${said}`);
+    this.line.tell(`The person typed: ${said}`, { now: true });
   }
 
   /** Something the model should know: news it should act on, or quiet context. */
