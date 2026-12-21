@@ -6,11 +6,12 @@ const EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh"];
 
 /**
  * Gemini text models the Antigravity harness runs (Vertex publisher models,
- * checked 2026-11-20). Any other model id a person types is passed through.
+ * checked 2026-12-21). Any other model id a person types is passed through.
  */
 const MODELS: readonly { id: string; name: string; featured?: boolean; contextWindow?: number }[] =
   [
     { id: ANTIGRAVITY_DEFAULT_MODEL_ID, name: "Gemini 4 Hydrogen", featured: true },
+    { id: "gemini-helium", name: "Gemini Helium", featured: true },
     { id: "gemini-4-argon", name: "Gemini 4 Argon", featured: true },
     { id: "gemini-4-carbon", name: "Gemini 4 Carbon" },
     { id: "gemini-4-neon", name: "Gemini 4 Neon" },
