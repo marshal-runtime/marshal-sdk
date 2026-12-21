@@ -25,6 +25,8 @@ export interface ReflexOptions {
 }
 
 const MIN_CONFIDENCE = 0.6;
+/** For a step that changes something: whether they ordered a change says nothing about which button is the right one. */
+const MIN_CONFIDENCE_CHANGES = 0.85;
 const FINISHED_AFTER_MS = 650;
 /** Words this soon after a pause go on with the same request: people stop to breathe, and a transcript stalls, in the middle of a sentence. */
 const SAME_TALK_MS = 4_000;
@@ -125,6 +127,7 @@ export class Reflex {
             this.held = { words, screen, answer };
             return false;
           }
+          if (answer.changes >= CHANGES_FROM && answer.confidence < MIN_CONFIDENCE_CHANGES) return false;
           const outcome = await hands.perform(answer, look, words, "heard", answer.text, deciding.signal);
           if (outcome !== "acted") return false;
           this.done.push(hands.history[hands.history.length - 1]?.did ?? "");

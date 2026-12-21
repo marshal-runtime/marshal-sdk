@@ -29,6 +29,8 @@ export interface StepAnswer {
   readonly confidence: number;
   /** Chance that the next step submits, sends, buys, deletes or publishes. */
   readonly changes: number;
+  /** heard only: chance that the person themselves told the hands to make that very change now. A host's gate may go on it. */
+  readonly asked?: number;
   readonly ms: number;
 }
 
@@ -61,6 +63,8 @@ const GOAL = "You are the hands of an assistant that works on a person's screen.
 const CHANGES = "Would the next step still to be done submit a form, place an order, send, pay, delete, publish, or change something that is hard to undo? Opening, searching, filtering, sorting, scrolling, writing in a field, and choosing an option in a form not yet submitted do not count.";
 
 const ASKS = "Are the person's words a request to do something on this screen now, or their answer to what the screen asks them? No when they talk about something, ask the assistant a question, or give the assistant work to do elsewhere.";
+
+const ASKED = "Did the person just give an order that changes something: send it, place it, pay it, delete it, publish it, turn it on or off, or the like? Yes when their words tell you to do it, however short they are. No when they mention it, ask about it, plan it, wonder aloud, or say not to.";
 
 interface Offer {
   readonly value: string;
@@ -111,6 +115,7 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
       asks: answer("asks")?.probability,
       best: chances.reduce((top, entry) => ((entry.probability ?? 0) > (top.probability ?? 0) ? entry : top), { value: "wait", probability: 0 }),
       changes: answer("changes")?.probability,
+      asked: answer("asked")?.probability,
     };
   };
   const write = async (words: string, field: string, screen: string, signal: AbortSignal | undefined): Promise<string> => {
@@ -136,7 +141,7 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
       `Controls:\n${look.controls.slice(0, MAX_CONTROLS).map(describeControl).join("\n")}`,
       `Text on screen:\n${look.text.slice(0, TEXT_MAX)}`,
     ].join("\n\n");
-    const { best, chances, changes, asks } = await ask(
+    const { best, chances, changes, asks, asked } = await ask(
       look.picture ? [{ role: "user", content: [{ type: "input_text", text: state }, { type: "input_image", image_url: `data:image/jpeg;base64,${look.picture}` }] }] : state,
       [
         {
@@ -151,7 +156,7 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
           ],
         },
         { type: "predicate", name: "changes", instructions: CHANGES },
-        ...(question.from === "heard" ? [{ type: "predicate", name: "asks", instructions: ASKS }] : []),
+        ...(question.from === "heard" ? [{ type: "predicate", name: "asks", instructions: ASKS }, { type: "predicate", name: "asked", instructions: ASKED }] : []),
       ],
       signal,
     );
@@ -169,6 +174,7 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
       confidence,
       // The question is about the request as a whole, so it says yes for a choice made on the way to a submit. Choosing in a list and scrolling submit nothing.
       changes: step && (step.kind === "select" || step.kind === "scroll" || step.kind === "type") ? 0 : (changes ?? 1),
+      ...(asked === undefined ? {} : { asked }),
       ms: Date.now() - started,
     };
   };

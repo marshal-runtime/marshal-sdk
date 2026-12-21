@@ -166,7 +166,7 @@ export class LiveCall {
     if (hands) {
       this.hands = new Hands({
         ...hands,
-        allowChange: async (step, look, goal) => this.changeOkay || (await (hands.allowChange?.(step, look, goal) ?? false)),
+        allowChange: async (step, look, goal, asked) => this.changeOkay || (await (hands.allowChange?.(step, look, goal, asked) ?? false)),
         onStep: (step) => {
           this.showStep(step);
           hands.onStep?.(step);

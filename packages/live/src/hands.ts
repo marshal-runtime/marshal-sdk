@@ -30,9 +30,9 @@ export interface HandsOptions {
   readonly decide: DecideStep;
   /**
    * Asked before a step that may submit, send, buy, delete or publish. Defaults to refusing, so a host that forgets it gets hands that ask.
-   * `words` is what the step is for.
+   * `words` is what the step is for; `asked` the chance that the person's own words asked for this very change (0 for a goal of the voice model's).
    */
-  readonly allowChange?: (step: Step, look: Look, words: string) => boolean | Promise<boolean>;
+  readonly allowChange?: (step: Step, look: Look, words: string, asked: number) => boolean | Promise<boolean>;
   readonly onStep?: (step: HandsStep) => void;
   readonly now?: () => number;
 }
@@ -42,6 +42,8 @@ const MAX_MS = 60_000;
 const MIN_CONFIDENCE = 0.3;
 /** At or above this chance that a step changes something, the gate is asked. */
 export const CHANGES_FROM = 0.3;
+/** For allowChange: a change goes ahead when the person's own finished words clearly asked for it, and otherwise waits for their yes. */
+export const whenTheyAsked = (_step: Step, _look: Look, _words: string, asked: number): boolean => asked >= 0.9;
 /** How long the hands stay off after the person's own last input. */
 const PERSON_QUIET_MS = 1_200;
 
@@ -91,7 +93,7 @@ export class Hands {
   async perform(answer: StepAnswer, look: Look, words: string, by: HandsStep["by"], text?: string, signal?: AbortSignal): Promise<"acted" | "needs_ok" | "stopped" | { error: string }> {
     const { step } = answer;
     if (!step) return { error: "There was no step to do." };
-    if (answer.changes >= CHANGES_FROM && !(await (this.options.allowChange?.(step, look, words) ?? false))) return "needs_ok";
+    if (answer.changes >= CHANGES_FROM && !(await (this.options.allowChange?.(step, look, words, by === "heard" ? (answer.asked ?? 0) : 0) ?? false))) return "needs_ok";
     if (signal?.aborted) return "stopped";
     const outcome = await this.options.driver.act(step, text, signal);
     if (!outcome.ok) return { error: outcome.error ?? "The press did not go through." };
