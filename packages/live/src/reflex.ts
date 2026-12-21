@@ -33,6 +33,8 @@ export class Reflex {
   private deciding: AbortController | undefined;
   private endTimer: ReturnType<typeof setTimeout> | undefined;
   private off = false;
+  /** A step that only waited for the end of the words: done without deciding again when no word was added and the screen is the same. */
+  private held: { words: string; screen: string; answer: StepAnswer } | undefined;
 
   constructor(private readonly options: ReflexOptions) {}
 
@@ -57,6 +59,7 @@ export class Reflex {
   begin(): void {
     clearTimeout(this.endTimer);
     this.words = "";
+    this.held = undefined;
     this.done = [];
     this.finished = false;
     this.version += 1;
@@ -84,16 +87,22 @@ export class Reflex {
           const deciding = new AbortController();
           this.deciding = deciding;
           if (seen !== this.version) return false;
+          const screen = JSON.stringify([look.url, look.controls]);
+          const held = finished && this.held?.words === words && this.held.screen === screen ? this.held.answer : undefined;
+          this.held = undefined;
           let answer: StepAnswer;
           try {
-            answer = await hands.options.decide({ from: "heard", words, finished, done: this.done, values: [], look }, deciding.signal);
+            answer = held ?? await hands.options.decide({ from: "heard", words, finished, done: this.done, values: [], look }, deciding.signal);
           } catch (error) {
             if (!deciding.signal.aborted) this.options.onProblem?.(error);
             return false;
           }
           this.options.onDecision?.(answer, words, finished);
           if (answer.next !== "act" || !answer.step || answer.confidence < (this.options.minConfidence ?? MIN_CONFIDENCE)) return false;
-          if (answer.changes >= CHANGES_FROM && !finished) return false;
+          if (answer.changes >= CHANGES_FROM && !finished) {
+            this.held = { words, screen, answer };
+            return false;
+          }
           const outcome = await hands.perform(answer, look, words, "heard", undefined, deciding.signal);
           if (outcome !== "acted") return false;
           this.done.push(hands.history[hands.history.length - 1]?.did ?? "");

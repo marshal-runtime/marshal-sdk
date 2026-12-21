@@ -1,0 +1,478 @@
+/**
+ * A whole call, the same on every surface: the microphone going up, the voice coming down, the tools, what the call sees, the hands that act while the person is
+ * still talking, and the line reopened with what was said when it drops. A surface gives it a way to get a ticket, its sound, its tools and its driver.
+ */
+import { Hands, type HandsOptions, type HandsStep } from "./hands.js";
+import { FRAME_GAP_MS, openLine, type DrawNote, type Line, type LiveSocket } from "./line.js";
+import { Reflex } from "./reflex.js";
+import type { Mark } from "./driver.js";
+import type { LiveEvent, LiveTicket, Side, ToolCall, ToolResult } from "./wire.js";
+
+export type CallPhase = "idle" | "connecting" | "live" | "reconnecting" | "ended" | "failed";
+
+export interface CallLine {
+  readonly id: string;
+  readonly who: Side;
+  readonly text: string;
+}
+
+export interface CallAction {
+  readonly id: string;
+  readonly text: string;
+  readonly status: "running" | "done" | "failed";
+}
+
+export interface CallState {
+  readonly phase: CallPhase;
+  readonly reason?: string;
+  readonly muted: boolean;
+  readonly speaking: boolean;
+  readonly lines: readonly CallLine[];
+  readonly actions: readonly CallAction[];
+  readonly startedAt?: number;
+  readonly eyes?: string;
+  readonly eyesProblem?: string;
+}
+
+export interface CallAudio {
+  /** Opens the microphone (its permission prompt may take a while) and hands on 40 ms blocks of 16 kHz mono PCM. */
+  start(onBlock: (pcm: Int16Array) => void): Promise<void>;
+  play(pcm: ArrayBuffer, sampleRate: number): void;
+  /** The person cut in: drop everything not yet heard. */
+  flush(): void;
+  stop(): void;
+}
+
+export interface ToolContext {
+  /** Fires when the model takes the call back, the person says stop, or the call ends. */
+  readonly signal: AbortSignal;
+  readonly call: LiveCall;
+}
+
+export interface CallTool {
+  /** What the screen shows while it runs. */
+  readonly doing?: (args: Record<string, unknown>) => string;
+  /** Beside whatever else runs. Otherwise tools run in the order they were asked for. */
+  readonly parallel?: boolean;
+  run(args: Record<string, unknown>, context: ToolContext): Promise<Record<string, unknown>>;
+}
+
+export interface LiveCallOptions {
+  /** A fresh ticket for each line. `carry` holds the last lines of the talk when the line is a replacement. */
+  readonly ticket: (carry?: readonly CallLine[]) => Promise<LiveTicket>;
+  readonly audio: () => CallAudio;
+  readonly socket?: (url: string, audio: CallAudio) => LiveSocket;
+  readonly tools?: Readonly<Record<string, CallTool>>;
+  /** Hands on an interface. The call then also answers the tools in HANDS_TOOLS. */
+  readonly hands?: HandsOptions & { readonly reflex?: boolean };
+  /** Pictures the call can look at, by name; each gives a base64 JPEG. */
+  readonly eyes?: Readonly<Record<string, () => Promise<string | null>>>;
+  readonly drawNote?: DrawNote;
+  readonly onEnd?: (state: CallState) => void;
+  readonly onProblem?: (error: unknown) => void;
+  readonly connectTimeoutMs?: number;
+  readonly retryDelay?: (failures: number) => Promise<void>;
+}
+
+/** The tools a call with hands declares to the model. Add them to the ticket's tools on the server. */
+export const HANDS_TOOLS = [
+  {
+    name: "do",
+    description:
+      "Carries out what the person asked on their screen, start to finish, and returns what the screen shows after. Your hands also act on their words as they speak, so a step may already be done when you call this: the answer says what was done. needs_ok means a step waits for their yes; ask them, then call do again with their_yes true.",
+    parameters: {
+      type: "object",
+      properties: {
+        goal: { type: "string", description: "What they asked for, in plain words" },
+        values: { type: "array", description: "Words to write, if any", items: { type: "object", properties: { name: { type: "string" }, about: { type: "string" }, text: { type: "string" } }, required: ["name", "about", "text"] } },
+        their_yes: { type: "boolean", description: "They just said yes to the step that was waiting" },
+      },
+      required: ["goal"],
+    },
+  },
+  { name: "stop", description: "Stops the hands at once.", parameters: { type: "object", properties: {} } },
+  { name: "look", description: "What is on their screen now: its title, text and controls with refs.", parameters: { type: "object", properties: {} } },
+  {
+    name: "point",
+    description: "Shows them where something is: outlines controls by ref with a short label, or writes a line on their screen. An empty list clears it.",
+    parameters: {
+      type: "object",
+      properties: { marks: { type: "array", items: { type: "object", properties: { ref: { type: "string" }, label: { type: "string" } }, required: ["label"] } } },
+      required: ["marks"],
+    },
+  },
+] as const;
+
+const IDLE: CallState = { phase: "idle", muted: false, speaking: false, lines: [], actions: [] };
+const CARRY_LINES = 30;
+const ACTIONS_KEPT = 6;
+const MAX_FAILED_REOPENS = 3;
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const words = (value: unknown): string => (typeof value === "string" ? value : "");
+const messageOf = (error: unknown, fallback: string): string => (error instanceof Error && error.message ? error.message : fallback);
+
+export class LiveCall {
+  private current: CallState = IDLE;
+  private readonly listeners = new Set<() => void>();
+  private readonly tools: Readonly<Record<string, CallTool>>;
+  readonly hands: Hands | undefined;
+  private readonly reflex: Reflex | undefined;
+  private audio: CallAudio | undefined;
+  private line: Line | undefined;
+  private ticket: LiveTicket | undefined;
+  /** Bumped by every start and end, so what an earlier call was still waiting for is dropped. */
+  private run = 0;
+  private lineRun = 0;
+  private queue: Promise<unknown> = Promise.resolve();
+  private readonly running = new Map<string, AbortController>();
+  private answers: ToolResult[] = [];
+  private agentTurnOpen = false;
+  private actionSeq = 0;
+  private eyesRun = 0;
+  private lastPicture: string | undefined;
+  private changeOkay = false;
+
+  constructor(private readonly options: LiveCallOptions) {
+    const { hands } = options;
+    if (hands) {
+      this.hands = new Hands({
+        ...hands,
+        allowChange: async (step, look, goal) => this.changeOkay || (await (hands.allowChange?.(step, look, goal) ?? false)),
+        onStep: (step) => {
+          this.showStep(step);
+          hands.onStep?.(step);
+        },
+      });
+      if (hands.reflex !== false) this.reflex = new Reflex({ hands: this.hands, ...(options.onProblem ? { onProblem: options.onProblem } : {}) });
+    }
+    this.tools = { ...(this.hands ? this.handsTools(this.hands) : {}), ...options.tools };
+  }
+
+  getState = (): CallState => this.current;
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => void this.listeners.delete(listener);
+  };
+
+  get active(): boolean {
+    return this.current.phase === "connecting" || this.current.phase === "live" || this.current.phase === "reconnecting";
+  }
+
+  async start(): Promise<void> {
+    if (this.active) return;
+    const run = ++this.run;
+    this.queue = Promise.resolve();
+    this.answers = [];
+    this.agentTurnOpen = false;
+    this.current = { ...IDLE, phase: "connecting" };
+    this.emit();
+    const audio = this.options.audio();
+    this.audio = audio;
+    try {
+      // The microphone first: its prompt can take a while, and a ticket is short-lived.
+      await audio.start((pcm) => {
+        if (!this.current.muted) this.line?.audio(pcm);
+      });
+      if (run !== this.run) return audio.stop();
+      await this.open();
+    } catch (error) {
+      if (run === this.run) this.finish("failed", messageOf(error, "The call could not start."));
+      return;
+    }
+    if (run === this.run) this.set({ phase: "live", startedAt: Date.now() });
+  }
+
+  end(reason = "Call ended"): void {
+    if (this.active) this.finish("ended", reason);
+  }
+
+  setMuted(muted: boolean): void {
+    this.set({ muted });
+  }
+
+  /** The person typed instead of talking: the hands act on it at once, and the model is told. */
+  type(text: string): void {
+    const said = text.trim();
+    if (!said || !this.line) return;
+    this.set({ lines: [...this.current.lines, { id: `typed-${++this.actionSeq}`, who: "person", text: said }] });
+    this.reflex?.begin();
+    this.reflex?.hear(said);
+    this.line.tell(`The person typed: ${said}`);
+  }
+
+  /** Something the model should know: news it should act on, or quiet context. */
+  tell(text: string, options?: { turn?: boolean }): void {
+    this.line?.tell(text, options);
+  }
+
+  /** Stops every running tool and the hands, without ending the call. */
+  stopWork(): void {
+    this.reflex?.begin();
+    this.hands?.stop();
+    for (const controller of this.running.values()) controller.abort();
+  }
+
+  /** Looks at one of the call's eyes, or stops looking (null). Resolves after the first picture, with the reason when there was none. */
+  async lookAt(name: string | null): Promise<string | undefined> {
+    const eyesRun = ++this.eyesRun;
+    this.lastPicture = undefined;
+    const source = name ? this.options.eyes?.[name] : undefined;
+    if (!name || !source) {
+      this.set({ eyes: undefined, eyesProblem: undefined });
+      return name ? `There is no ${name} to look at.` : undefined;
+    }
+    const once = async (): Promise<string | undefined> => {
+      try {
+        const picture = await source();
+        if (eyesRun !== this.eyesRun) return undefined;
+        if (!picture) return "No picture came.";
+        // A line that just opened may refuse this one for coming too soon; the next is a second away.
+        if (picture !== this.lastPicture && this.line?.frame(picture, name)) this.lastPicture = picture;
+        return undefined;
+      } catch (error) {
+        return messageOf(error, "No picture came.");
+      }
+    };
+    const problem = await once();
+    if (eyesRun !== this.eyesRun) return undefined;
+    if (problem) {
+      this.set({ eyes: undefined, eyesProblem: problem });
+      return problem;
+    }
+    this.set({ eyes: name, eyesProblem: undefined });
+    void (async () => {
+      while (eyesRun === this.eyesRun && this.active) {
+        await sleep(FRAME_GAP_MS);
+        if (eyesRun !== this.eyesRun) return;
+        const trouble = await once();
+        if (eyesRun === this.eyesRun && trouble !== this.current.eyesProblem) this.set({ eyesProblem: trouble });
+      }
+    })();
+    return undefined;
+  }
+
+  private handsTools(hands: Hands): Record<string, CallTool> {
+    return {
+      do: {
+        doing: (args) => words(args.goal) || "Working on it",
+        run: async (args, { signal }) => {
+          const values = (Array.isArray(args.values) ? args.values : []).flatMap((value) => (isRecord(value) && words(value.name) && words(value.text) ? [{ name: words(value.name), about: words(value.about), text: words(value.text) }] : []));
+          this.changeOkay = args.their_yes === true;
+          try {
+            const result = await hands.run(words(args.goal), values, signal);
+            const already = hands.history.filter((step) => step.by === "heard").slice(-4).map((step) => step.did);
+            return { ok: result.state === "done", ...result, ...(already.length ? { already_done_as_they_spoke: already } : {}) };
+          } finally {
+            this.changeOkay = false;
+          }
+        },
+      },
+      stop: {
+        parallel: true,
+        doing: () => "Stopping",
+        run: async () => {
+          this.stopWork();
+          return { ok: true };
+        },
+      },
+      look: {
+        parallel: true,
+        doing: () => "Looking",
+        run: async (_args, { signal }) => {
+          const { picture: _picture, ...look } = await hands.options.driver.look(signal);
+          return { ok: true, ...look };
+        },
+      },
+      point: {
+        parallel: true,
+        doing: () => "Pointing",
+        run: async (args) => {
+          if (!hands.options.driver.annotate) return { ok: false, error: "Nothing can be drawn on this screen." };
+          const marks = (Array.isArray(args.marks) ? args.marks : []).flatMap((mark): Mark[] => (!isRecord(mark) ? [] : words(mark.ref) ? [{ kind: "outline", ref: words(mark.ref), label: words(mark.label) }] : [{ kind: "text", text: words(mark.label) }]));
+          hands.options.driver.annotate(marks);
+          return { ok: true };
+        },
+      },
+    };
+  }
+
+  private async open(carry?: readonly CallLine[]): Promise<void> {
+    const lineRun = ++this.lineRun;
+    const audio = this.audio;
+    if (!audio) throw new Error("The call has ended.");
+    const ticket = await this.options.ticket(carry);
+    if (lineRun !== this.lineRun) return;
+    this.ticket = ticket;
+    const line = await openLine({
+      ticket,
+      createSocket: (url) => this.options.socket?.(url, audio) ?? (new WebSocket(url) as unknown as LiveSocket),
+      onEvent: (event) => {
+        if (lineRun === this.lineRun) this.onEvent(event);
+      },
+      onDrop: () => {
+        if (lineRun === this.lineRun) void this.reopen();
+      },
+      ...(this.options.drawNote ? { drawNote: this.options.drawNote } : {}),
+      ...(this.options.connectTimeoutMs ? { connectTimeoutMs: this.options.connectTimeoutMs } : {}),
+    });
+    if (lineRun !== this.lineRun) return line.close();
+    this.line = line;
+    // A new line has seen nothing yet.
+    this.lastPicture = undefined;
+  }
+
+  private closeLine(): void {
+    this.lineRun += 1;
+    this.line?.close();
+    this.line = undefined;
+    this.answers = [];
+    this.agentTurnOpen = false;
+    for (const controller of this.running.values()) controller.abort();
+    this.running.clear();
+  }
+
+  private async reopen(): Promise<void> {
+    if (this.current.phase !== "live") return;
+    const run = this.run;
+    this.set({ phase: "reconnecting", speaking: false });
+    this.closeLine();
+    this.audio?.flush();
+    for (let failures = 0; ; ) {
+      try {
+        await this.open(this.current.lines.slice(-CARRY_LINES));
+        if (run === this.run) this.set({ phase: "live" });
+        return;
+      } catch (error) {
+        if (run !== this.run) return;
+        this.options.onProblem?.(error);
+        failures += 1;
+        if (failures >= MAX_FAILED_REOPENS) return this.finish("failed", "The line dropped and could not be reopened.");
+        await (this.options.retryDelay ?? ((count) => sleep(500 * count)))(failures);
+        if (run !== this.run) return;
+      }
+    }
+  }
+
+  private finish(phase: "ended" | "failed", reason: string): void {
+    this.run += 1;
+    this.eyesRun += 1;
+    this.stopWork();
+    this.closeLine();
+    this.hands?.options.driver.annotate?.([]);
+    this.audio?.stop();
+    this.audio = undefined;
+    this.set({ phase, reason, speaking: false, eyes: undefined, eyesProblem: undefined, actions: this.current.actions.map((action) => (action.status === "running" ? { ...action, status: "failed" as const } : action)) });
+    this.options.onEnd?.(this.current);
+  }
+
+  private onEvent(event: LiveEvent): void {
+    switch (event.type) {
+      case "audio":
+        this.agentTurnOpen = true;
+        this.audio?.play(event.pcm, this.ticket?.outputRate ?? 24_000);
+        return;
+      case "remote_voice":
+        if (event.speaking) this.agentTurnOpen = true;
+        else if (this.ticket?.protocol === "interactions") this.agentTurnOpen = false;
+        this.set({ speaking: event.speaking });
+        return;
+      case "interrupted":
+        this.agentTurnOpen = false;
+        this.audio?.flush();
+        this.set({ speaking: false });
+        this.flushAnswers();
+        return;
+      case "transcript":
+        if (event.interim) return;
+        if (event.who === "person") this.reflex?.hear(event.text);
+        this.addWords(event.id, event.who, event.text);
+        return;
+      case "tool_calls":
+        for (const call of event.calls) this.startTool(call);
+        return;
+      case "tool_cancel":
+        for (const id of event.ids) this.running.get(id)?.abort();
+        return;
+      case "turn_complete":
+        this.agentTurnOpen = false;
+        this.flushAnswers();
+        return;
+      case "moving":
+        void this.reopen();
+        return;
+      case "error":
+        this.options.onProblem?.(new Error(event.message));
+        return;
+      default:
+        return;
+    }
+  }
+
+  private startTool(call: ToolCall): void {
+    const controller = new AbortController();
+    this.running.set(call.id, controller);
+    const lineRun = this.lineRun;
+    const tool = this.tools[call.name];
+    const work = async () => {
+      if (lineRun !== this.lineRun) return;
+      const action = this.showAction(tool?.doing?.(call.args) ?? call.name.replaceAll("_", " "));
+      let result: Record<string, unknown>;
+      try {
+        result = !tool ? { ok: false, error: "There is no such tool." } : controller.signal.aborted ? { ok: false, state: "stopped" } : await tool.run(call.args, { signal: controller.signal, call: this });
+      } catch (error) {
+        result = { ok: false, error: messageOf(error, "The tool failed.") };
+      }
+      this.settleAction(action, result.ok !== false && result.success !== false);
+      this.running.delete(call.id);
+      if (lineRun !== this.lineRun) return;
+      this.answers.push({ id: call.id, name: call.name, result });
+      this.flushAnswers();
+    };
+    if (tool?.parallel) void work();
+    else this.queue = this.queue.then(work, work);
+  }
+
+  /**
+   * Interactions takes each answer as it comes. Bidi says a sentence again when an answer lands mid-turn, or once per answer when several come apart, so there
+   * they wait for the end of the spoken turn and go together.
+   */
+  private flushAnswers(): void {
+    if (!this.answers.length || !this.line) return;
+    if (this.ticket?.protocol === "bidi" && (this.running.size > 0 || this.agentTurnOpen)) return;
+    const answers = this.answers;
+    this.answers = [];
+    this.line.results(answers);
+  }
+
+  /** Pieces of one side's turn become one line. */
+  private addWords(id: string, who: Side, text: string): void {
+    const { lines } = this.current;
+    const last = lines[lines.length - 1];
+    this.set({ lines: last?.who === who ? [...lines.slice(0, -1), { ...last, text: last.text + text }] : [...lines, { id, who, text: text.trimStart() }] });
+  }
+
+  private showAction(text: string, status: CallAction["status"] = "running"): string {
+    const id = `a${++this.actionSeq}`;
+    this.set({ actions: [...this.current.actions, { id, text, status }].slice(-ACTIONS_KEPT) });
+    return id;
+  }
+
+  private settleAction(id: string, ok: boolean): void {
+    this.set({ actions: this.current.actions.map((action) => (action.id === id ? { ...action, status: ok ? "done" : "failed" } : action)) });
+  }
+
+  private showStep(step: HandsStep): void {
+    this.showAction(`${step.did.charAt(0).toUpperCase()}${step.did.slice(1)}`, "done");
+  }
+
+  private set(patch: { [Key in keyof CallState]?: CallState[Key] | undefined }): void {
+    this.current = Object.fromEntries(Object.entries({ ...this.current, ...patch }).filter(([, value]) => value !== undefined)) as unknown as CallState;
+    this.emit();
+  }
+
+  private emit(): void {
+    for (const listener of this.listeners) listener();
+  }
+}

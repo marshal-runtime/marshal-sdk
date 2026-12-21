@@ -117,7 +117,8 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
       next: offer ? "act" : best.value === "done" || best.value === "theirs" ? best.value : "wait",
       ...(offer ? { step: offer.step } : {}),
       confidence: best.probability ?? 0,
-      changes: answer("changes")?.probability ?? 1,
+      // The question is about the request as a whole, so it says yes for a choice made on the way to a submit. Choosing in a list and scrolling submit nothing.
+      changes: offer && (offer.step.kind === "select" || offer.step.kind === "scroll" || offer.step.kind === "type") ? 0 : (answer("changes")?.probability ?? 1),
       ms: Date.now() - started,
     };
   };

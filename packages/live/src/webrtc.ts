@@ -1,0 +1,123 @@
+/**
+ * An Interactions line over WebRTC, with the same surface as a WebSocket so line.ts does not know the difference. The microphone and the voice are media tracks (the
+ * browser's own echo cancellation and jitter buffer), and events go over one data channel.
+ */
+import type { LiveSocket } from "./line.js";
+import type { WebAudio } from "./web-audio.js";
+
+const ORIGIN = "https://generativelanguage.googleapis.com/v1beta/interactions";
+/** A data channel message is at most 64 KiB. */
+const MESSAGE_MAX = 62_000;
+const ICE_WAIT_MS = 4_000;
+const VOICE_FROM = 0.012;
+const VOICE_UNTIL = 0.006;
+/** 100 ms ticks: two loud ones open the voice's turn, fourteen quiet ones close it, so a pause inside a sentence does not. */
+const LOUD_TICKS = 2;
+const QUIET_TICKS = 14;
+
+export function createRtcSocket(url: string, audio: WebAudio): LiveSocket {
+  const token = new URL(url).searchParams.get("auth_token") ?? "";
+  const waiting: string[] = [];
+  let peer: RTCPeerConnection | undefined;
+  let channel: RTCDataChannel | undefined;
+  let stopVoice: (() => void) | undefined;
+  let state = 0;
+
+  const deliver = (data: string) => socket.onmessage?.({ data } as MessageEvent);
+  const post = (raw: string) => {
+    if (raw.length > MESSAGE_MAX) return;
+    if (channel?.readyState === "open") channel.send(raw);
+    else waiting.push(raw);
+  };
+  const end = (code: number, reason: string) => {
+    if (state === 3) return;
+    state = 3;
+    stopVoice?.();
+    channel?.close();
+    peer?.close();
+    socket.onclose?.({ code, reason } as CloseEvent);
+  };
+  const voice = (track: MediaStreamTrack) => {
+    let speaking = false;
+    let ticks = 0;
+    stopVoice?.();
+    stopVoice = audio.playTrack(track, (rms) => {
+      ticks = (speaking ? rms < VOICE_UNTIL : rms > VOICE_FROM) ? ticks + 1 : 0;
+      if (ticks < (speaking ? QUIET_TICKS : LOUD_TICKS)) return;
+      ticks = 0;
+      speaking = !speaking;
+      deliver(JSON.stringify({ event_type: "remote_voice", speaking }));
+    });
+  };
+  const start = async (interactionId: string) => {
+    const connection = new RTCPeerConnection();
+    peer = connection;
+    const microphone = audio.microphone;
+    if (microphone) for (const track of microphone.getAudioTracks()) connection.addTrack(track, microphone);
+    else connection.addTransceiver("audio", { direction: "sendrecv" });
+    connection.addTransceiver("video", { direction: "recvonly" });
+    // The server opens the channel that carries events; ours only has to be in the offer.
+    connection.createDataChannel("events");
+    connection.ontrack = ({ track }) => {
+      if (track.kind === "audio") voice(track);
+    };
+    connection.onconnectionstatechange = () => {
+      if (connection.connectionState === "failed" || connection.connectionState === "closed") end(1006, `webrtc ${connection.connectionState}`);
+    };
+    connection.ondatachannel = ({ channel: opened }) => {
+      if (opened.label !== "events") return;
+      channel = opened;
+      opened.binaryType = "arraybuffer";
+      const flush = () => {
+        for (const raw of waiting.splice(0)) opened.send(raw);
+      };
+      opened.onopen = flush;
+      opened.onmessage = ({ data }) => deliver(typeof data === "string" ? data : new TextDecoder().decode(data as ArrayBuffer));
+      opened.onclose = () => end(1000, "events channel closed");
+      if (opened.readyState === "open") flush();
+    };
+    await connection.setLocalDescription(await connection.createOffer());
+    if (connection.iceGatheringState !== "complete")
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, ICE_WAIT_MS);
+        connection.onicegatheringstatechange = () => {
+          if (connection.iceGatheringState === "complete") resolve();
+        };
+      });
+    if (state === 3) return;
+    const response = await fetch(`${ORIGIN}/${encodeURIComponent(interactionId)}:webrtc`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": token },
+      body: JSON.stringify({ offer_sdp: connection.localDescription?.sdp ?? "" }),
+    });
+    if (!response.ok) return end(1011, `answer refused ${response.status}`);
+    const { answer_sdp: sdp } = (await response.json()) as { answer_sdp?: string };
+    if (!sdp) return end(1011, "no answer sdp");
+    await connection.setRemoteDescription({ type: "answer", sdp });
+  };
+
+  const socket: LiveSocket = {
+    get readyState() {
+      return state;
+    },
+    binaryType: "arraybuffer",
+    carriesSound: true,
+    onopen: null,
+    onmessage: null,
+    onclose: null,
+    onerror: null,
+    send(raw) {
+      const message = JSON.parse(raw) as { event_type?: string; id?: string };
+      // The first message says which interaction to join, and starts the negotiation.
+      if (message.event_type === "interaction.connect") void start(message.id ?? "").catch((error: unknown) => end(1011, error instanceof Error ? error.name : "webrtc failed"));
+      else post(raw);
+    },
+    close: (code = 1000) => end(code, "closed here"),
+  };
+  setTimeout(() => {
+    if (state !== 0) return;
+    state = 1;
+    socket.onopen?.(new Event("open"));
+  }, 0);
+  return socket;
+}
