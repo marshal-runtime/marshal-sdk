@@ -15,6 +15,8 @@ export interface WebAudio extends CallAudio {
   readonly microphone: MediaStream | undefined;
   /** For a line that connected before there was a microphone: resolves with it once the person allows one; undefined when none is coming. */
   microphoneLater?(): Promise<MediaStream | undefined>;
+  /** Where a failure the line goes on from (a late microphone that did not attach) is told, so it shows in the caller's trace. */
+  problem?(what: string, error: unknown): void;
   /** Plays a voice that arrives as a media track, and reports its loudness; returns how to stop it. */
   playTrack(track: MediaStreamTrack, onLevel: (rms: number) => void): () => void;
 }
