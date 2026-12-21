@@ -65,9 +65,9 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
     flush();
     if (tap) tap.port.onmessage = null;
     for (const track of microphone?.getTracks() ?? []) track.stop();
-    // oxlint-disable-next-line landmines/no-silent-catch -- closing an audio context that is already closed fails, and nothing is left to do
+    // oxlint-disable-next-line landmines/no-silent-catch, zygstinct/no-swallowed-catch -- closing an audio context that is already closed fails, and nothing is left to do
     void mic?.close().catch(() => undefined);
-    // oxlint-disable-next-line landmines/no-silent-catch -- same: already closed
+    // oxlint-disable-next-line landmines/no-silent-catch, zygstinct/no-swallowed-catch -- same: already closed
     void player?.close().catch(() => undefined);
   };
 
@@ -132,7 +132,7 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
       // Chrome only runs a remote track that an element plays.
       const element = new Audio();
       element.srcObject = stream;
-      // oxlint-disable-next-line landmines/no-silent-catch -- the browser refuses play() while the page has no gesture; the stream attaches and starts when it is allowed
+      // oxlint-disable-next-line landmines/no-silent-catch, zygstinct/no-swallowed-catch -- the browser refuses play() while the page has no gesture; the stream attaches and starts when it is allowed
       void element.play().catch(() => undefined);
       const analyser = player?.createAnalyser();
       if (player && analyser) player.createMediaStreamSource(stream).connect(analyser);

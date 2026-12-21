@@ -77,6 +77,7 @@ export function openLine(options: LineOptions): Promise<Line> {
     try {
       socket.send(JSON.stringify(message));
       return true;
+    // oxlint-disable-next-line zygstinct/no-swallowed-catch -- a socket that is shut cannot send: the answer is false (the caller reads it), not a throw
     } catch {
       return false;
     }
@@ -137,6 +138,7 @@ export function openLine(options: LineOptions): Promise<Line> {
       socket.onerror = null;
       try {
         socket.close(1000);
+      // oxlint-disable-next-line zygstinct/no-swallowed-catch -- closing a socket that is already closed has nothing left to do
       } catch {
         // Already closed.
       }
@@ -169,6 +171,7 @@ export function openLine(options: LineOptions): Promise<Line> {
       let message: unknown;
       try {
         message = JSON.parse(raw);
+      // oxlint-disable-next-line zygstinct/no-swallowed-catch -- a frame that is not JSON is not ours to read; the line goes on
       } catch {
         return;
       }

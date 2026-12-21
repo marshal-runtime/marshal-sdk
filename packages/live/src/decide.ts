@@ -96,6 +96,7 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
       body: JSON.stringify(body),
       signal: signal ?? null,
     });
+    // oxlint-disable-next-line zygstinct/no-swallowed-catch -- the refusal is reported with its status either way; the body is only a hint for the message
     if (!response.ok) throw new Error(`The decision was refused (HTTP ${response.status}): ${(await response.text().catch(() => "")).slice(0, 200)}`);
     return response.json();
   };

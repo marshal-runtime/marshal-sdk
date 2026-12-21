@@ -57,10 +57,11 @@ export function createRtcSocket(url: string, audio: WebAudio): LiveSocket {
     else {
       const { sender } = connection.addTransceiver("audio", { direction: "sendrecv" });
       // A line that connected without a microphone sends the one the person allows later, on the same line.
-      // oxlint-disable-next-line landmines/no-silent-catch -- the later microphone is a best effort: the line already talks without one
+      // oxlint-disable-next-line landmines/no-silent-catch, zygstinct/no-swallowed-catch -- the later microphone is a best effort: the line already talks without one
       void audio.microphoneLater?.().then((later) => {
         const track = later?.getAudioTracks()[0];
         if (track && state !== 3) return sender.replaceTrack(track);
+        // oxlint-disable-next-line zygstinct/no-swallowed-catch -- same: a failed late microphone leaves the line as it was
         }).catch(() => undefined);
     }
     connection.addTransceiver("video", { direction: "recvonly" });
