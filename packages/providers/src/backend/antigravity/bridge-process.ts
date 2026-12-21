@@ -118,11 +118,19 @@ export interface BridgeSessionListener {
   onExit(error: Error): void;
 }
 
+/** Starts the bridge's Python process; `child_process.spawn` unless a host runs it elsewhere (a cloud job). */
+export type AntigravitySpawnFunction = (
+  python: string,
+  args: readonly string[],
+  options: { cwd: string; env: NodeJS.ProcessEnv; stdio: ["pipe", "pipe", "pipe"]; windowsHide: boolean },
+) => ChildProcessWithoutNullStreams;
+
 export interface AntigravityBridgeOptions {
   python: string;
   bridgePath: string;
   cwd: string;
   env: NodeJS.ProcessEnv;
+  spawnProcess?: AntigravitySpawnFunction;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -146,7 +154,7 @@ export class AntigravityBridge {
   private stderrTail = "";
 
   constructor(options: AntigravityBridgeOptions) {
-    this.child = spawn(options.python, ["-I", options.bridgePath], {
+    this.child = (options.spawnProcess ?? spawn)(options.python, ["-I", options.bridgePath], {
       cwd: options.cwd,
       env: options.env,
       stdio: ["pipe", "pipe", "pipe"],

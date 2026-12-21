@@ -11,7 +11,7 @@ import type {
   RuntimeProcessHandle,
   RuntimeSessionConfig,
 } from "../runtime-contract";
-import { AntigravityBridge } from "./bridge-process";
+import { AntigravityBridge, type AntigravitySpawnFunction } from "./bridge-process";
 import {
   ANTIGRAVITY_DEFAULT_MODEL_ID,
   ANTIGRAVITY_MARSHAL_OWNED_TOOLS,
@@ -39,6 +39,8 @@ export interface AntigravityRuntimeClientOptions {
   env?: AntigravityProcessEnv;
   /** Tests inject a prepared environment instead of provisioning Python. */
   environment?: () => Promise<AntigravityPythonEnvironment>;
+  /** Runs the bridge process elsewhere (a cloud job); a local child process otherwise. */
+  spawnProcess?: AntigravitySpawnFunction;
 }
 
 function mcpServerName(name: string): string {
@@ -224,6 +226,7 @@ export class AntigravityRuntimeClient implements RuntimeClient {
         bridgePath: environment.bridgePath,
         cwd: this.options.workspaceDir,
         env: { ...process.env, ...this.env, ...bridgeEndpoint(endpoint).env } as NodeJS.ProcessEnv,
+        ...(this.options.spawnProcess ? { spawnProcess: this.options.spawnProcess } : {}),
       });
       this.endpoint = endpoint;
       this.bridge = bridge;
