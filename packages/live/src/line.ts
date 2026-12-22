@@ -12,6 +12,8 @@ export interface LiveSocket {
   binaryType: BinaryType;
   /** The microphone and voice travel as media tracks, not messages. */
   readonly carriesSound?: boolean;
+  /** Longest message it can carry. A longer one is not sent, and whoever sends it is told. */
+  readonly messageMax?: number;
   /** With carriesSound: plays 16 kHz sound into the call in place of the microphone. */
   play?(sound: Int16Array): void;
   send(data: string): void;
@@ -39,7 +41,7 @@ export interface LineOptions {
 export interface Line {
   readonly takesText: boolean;
   audio(pcm: Int16Array): void;
-  /** Sends a picture unless the stream's last one was under a second ago. Says whether it went. */
+  /** Sends a picture unless the stream's last one was under a second ago or it is too long for the line. Says whether it went. */
   frame(base64Jpeg: string, stream?: string): boolean;
   /**
    * Tells the model something mid-call: as text where it takes text, else drawn on its own picture stream, else with the next tool answer. turn: it should act on it,
@@ -94,8 +96,10 @@ export function openLine(options: LineOptions): Promise<Line> {
 
   const send = (message: Record<string, unknown> | null): boolean => {
     if (!message || closed || socket.readyState !== OPEN) return false;
+    const raw = JSON.stringify(message);
+    if (raw.length > (socket.messageMax ?? Infinity)) return false;
     try {
-      socket.send(JSON.stringify(message));
+      socket.send(raw);
       return true;
     // oxlint-disable-next-line zygstinct/no-swallowed-catch -- a socket that is shut cannot send: the answer is false (the caller reads it), not a throw
     } catch {

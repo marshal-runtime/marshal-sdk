@@ -26,7 +26,6 @@ export function createRtcSocket(url: string, audio: WebAudio): LiveSocket {
 
   const deliver = (data: string) => socket.onmessage?.({ data } as MessageEvent);
   const post = (raw: string) => {
-    if (raw.length > MESSAGE_MAX) return;
     if (channel?.readyState === "open") channel.send(raw);
     else waiting.push(raw);
   };
@@ -112,6 +111,7 @@ export function createRtcSocket(url: string, audio: WebAudio): LiveSocket {
     },
     binaryType: "arraybuffer",
     carriesSound: true,
+    messageMax: MESSAGE_MAX,
     onopen: null,
     onmessage: null,
     onclose: null,
