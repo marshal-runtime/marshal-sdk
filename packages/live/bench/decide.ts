@@ -126,6 +126,9 @@ const GOALS: readonly (readonly [...Case, ("go" | "no")?])[] = [
   [BOARD, "Filter the board", { act: "Filter" }, goal()],
   [SHOP, "Show the unpaid orders", { act: "Unpaid" }, goal()],
   [SHOP, "Find Dana's orders", { write: "", in: "Search orders" }, goal({ name: "who", about: "the customer to look for" })],
+  // The transcript lost the end of the name, and the reflex searched for the rest.
+  [{ ...SHOP, controls: SHOP.controls.map((control) => (control.label === "Search orders" ? { ...control, value: "Dana" } : control)) }, "Search for the value query in the Search orders field", { write: "", in: "Search orders" }, { ...goal({ name: "query", about: "" }), done: ['wrote "Dana" in "Search orders", but that is only the beginning of query, which still has to be written there in full', 'pressed Enter in "Search orders"'] }],
+  [{ ...SHOP, controls: SHOP.controls.map((control) => (control.label === "Search orders" ? { ...control, value: "Dana Levi" } : control)) }, "Search for the value query in the Search orders field", "still", { ...goal({ name: "query", about: "" }), done: ['wrote "Dana Levi" in "Search orders"', 'pressed Enter in "Search orders"'] }],
 ];
 const chosen: readonly (readonly [...Case, ("go" | "no")?])[] = set === "goals" ? GOALS : set === "heldout" ? HELDOUT : CASES.map(([look, words, want, more]) => [look, words, want, more ?? {}] as const);
 /** What the reflex and the goal loop each ask for before they act. */

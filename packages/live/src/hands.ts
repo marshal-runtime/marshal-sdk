@@ -16,6 +16,8 @@ export interface HandsStep {
   readonly did: string;
   readonly by: "goal" | "heard";
   readonly at: number;
+  /** The text it wrote. */
+  readonly wrote?: string;
 }
 
 export interface HandsResult {
@@ -98,10 +100,21 @@ export class Hands {
     if (signal?.aborted) return "stopped";
     const outcome = await this.options.driver.act(step, text, signal);
     if (!outcome.ok) return { error: outcome.error ?? "The press did not go through." };
-    const done: HandsStep = { did: stepWords(step, look, text), by, at: this.now() };
+    const done: HandsStep = { did: stepWords(step, look, text), by, at: this.now(), ...(text ? { wrote: text } : {}) };
     this.history.push(done);
     this.options.onStep?.(done);
     return "acted";
+  }
+
+  /**
+   * What was done lately, for the next piece of work to know. A transcript can lose the end of what was said: a text that is only the beginning of one of these
+   * values was written before all of it came, and is not done.
+   */
+  doneLately(values: readonly { readonly name: string; readonly text: string }[] = []): string[] {
+    return this.history.slice(-6).map(({ did, wrote }) => {
+      const whole = wrote && values.find(({ text }) => text.toLowerCase().startsWith(`${wrote.toLowerCase()} `));
+      return whole ? `${did}, but that is only the beginning of ${whole.name}, which still has to be written there in full` : did;
+    });
   }
 
   /** A change of mind while a goal runs ("no, the other one"): the next decision reads it, and one already being made is dropped. */
@@ -182,7 +195,7 @@ export class Hands {
     const startedAt = this.now();
     const steps: string[] = [];
     // The reflex may have done part of this already: the goal's first decision has to know.
-    const before = this.history.slice(-6).map((step) => step.did);
+    const before = this.doneLately(values);
     let look = await driver.look(signal);
     const end = (state: HandsResult["state"], note?: string): HandsResult => ({ state, steps, ...(note ? { note } : {}), screen: { title: look.title, url: look.url, text: look.text.slice(0, 1_200) } });
     let unsure = 0;
