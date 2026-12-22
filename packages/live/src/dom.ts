@@ -2,7 +2,8 @@
  * The driver for any web page the code runs in: Marshal's window, Marley's site, the bots app, or a page an extension's content script sits in.
  * The person's own input is told apart from the hands' by `isTrusted`: a synthetic event is never trusted.
  */
-import type { Control, Driver, Look, Mark, Step } from "./driver.js";
+import type { Area, Control, Driver, Look, Mark, Spot, Step, Thing } from "./driver.js";
+import { FrameLink, type Box } from "./frames.js";
 
 export interface DomDriverOptions {
   readonly root?: Document;
@@ -11,6 +12,10 @@ export interface DomDriverOptions {
   /** Shows the hands' pointer moving to what they press. */
   readonly pointer?: boolean;
   readonly settleMs?: number;
+  /** Reach into the page's frames that have hands of their own (serveFrame). */
+  readonly frames?: boolean;
+  /** For hands inside a frame: the part of it that can be seen. */
+  readonly clip?: () => Box | undefined;
 }
 
 const INTERACTIVE = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="option"],[role="checkbox"],[role="radio"],[role="switch"],[role="combobox"],[contenteditable="true"]';
@@ -23,6 +28,20 @@ const STOP_WITHIN_MS = 1_000;
 const ON_TOP = 'dialog[open],[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"],[popover]';
 const TICKS = 'input[type="checkbox"],input[type="radio"]';
 const HIDDEN = '[aria-hidden="true"],[inert]';
+/** What can be pointed at besides the controls. */
+const THINGS = 'h1,h2,h3,h4,[role="heading"],img,svg,canvas,video,figure,[role="img"],tr,[role="row"],li,[role="listitem"],p';
+const PICTURES = 'img,svg,canvas,video,figure,[role="img"]';
+const MAX_THINGS = 60;
+/** The most controls a page gives up for those in its frames. */
+const FRAME_CONTROLS = 60;
+const FRAME_TEXT = 1_500;
+/** A frame seen for the first time gets this long to answer; after that it is asked again at every look, without waiting. */
+const KNOCK_MS = 120;
+const FRAME_LOOK_MS = 400;
+const FRAME_ACT_MS = 8_000;
+const COLOUR = "#635bff";
+/** An area belongs to the smallest thing that holds most of it. */
+const HOLDS = 0.6;
 
 const clean = (value: string | null | undefined, max = 90): string => (value ?? "").replace(/\s+/g, " ").trim().slice(0, max);
 
@@ -41,9 +60,17 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
     refs.set(ref, element);
     return ref;
   };
+  const overlap = (one: Box, other: Box): Box => ({ left: Math.max(one.left, other.left), top: Math.max(one.top, other.top), right: Math.min(one.right, other.right), bottom: Math.min(one.bottom, other.bottom) });
+  const empty = (box: Box): boolean => box.right - box.left < 2 || box.bottom - box.top < 2;
+  /** The part of the page that can be seen. */
+  const inSight = (): Box => {
+    const all = { left: 0, top: 0, right: view.innerWidth, bottom: view.innerHeight };
+    const clip = options.clip?.();
+    return clip ? overlap(all, clip) : all;
+  };
   const visible = (element: Element): boolean => {
     const box = element.getBoundingClientRect();
-    if (box.width < 2 || box.height < 2 || box.bottom < 0 || box.top > view.innerHeight || box.right < 0 || box.left > view.innerWidth) return false;
+    if (box.width < 2 || box.height < 2 || empty(overlap(box, inSight()))) return false;
     return element.checkVisibility?.({ opacityProperty: true, visibilityProperty: true } as CheckVisibilityOptions) ?? true;
   };
   /** A styled checkbox keeps the real input see-through (or a pixel wide) next to the drawing or label the person sees. */
@@ -101,6 +128,64 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
   };
 
   /** Quiet for QUIET_MS, or the cap: an app that never stops changing (a ticking clock) must not hold the hands. */
+  const personListeners = new Set<() => void>();
+  const stopListeners = new Set<() => void>();
+  const links = new Map<HTMLIFrameElement, FrameLink>();
+  let frameSeq = 0;
+  /** The panes an element can scroll out of, nearest first. */
+  const panesOf = (element: Element): Element[] => {
+    const panes: Element[] = [];
+    for (let at = element.parentElement; at && at !== root.body && at !== root.documentElement; at = at.parentElement) if (view.getComputedStyle(at).overflow !== "visible") panes.push(at);
+    return panes;
+  };
+  /** The part of an element that can be seen; nothing when it is scrolled away. */
+  const seenOf = (element: Element, panes = panesOf(element)): Box | undefined => {
+    const box = panes.reduce<Box>((left, pane) => overlap(left, pane.getBoundingClientRect()), overlap(element.getBoundingClientRect(), inSight()));
+    return empty(box) ? undefined : box;
+  };
+  /** The same place in a frame's own pixels. */
+  const inside = (frame: HTMLIFrameElement, box: Box): Box => {
+    const { left, top } = frame.getBoundingClientRect();
+    const [x, y] = [left + frame.clientLeft, top + frame.clientTop];
+    return { left: box.left - x, top: box.top - y, right: box.right - x, bottom: box.bottom - y };
+  };
+  /** The frames in sight that have hands. */
+  const framesIn = async (within: ParentNode): Promise<{ link: FrameLink; clip: Box }[]> => {
+    if (!options.frames) return [];
+    for (const [element, link] of links)
+      if (!element.isConnected) {
+        link.drop();
+        links.delete(element);
+      }
+    const found = await Promise.all(
+      [...within.querySelectorAll("iframe")].map(async (frame) => {
+        if (ignored(frame) || frame.closest(HIDDEN) || !visible(frame)) return undefined;
+        const seen = seenOf(frame);
+        if (!seen) return undefined;
+        let link = links.get(frame);
+        const known = link !== undefined;
+        if (!link) {
+          link = new FrameLink(frame, () => `f${++frameSeq}`, (what) => {
+            for (const listener of what === "person" ? personListeners : stopListeners) listener();
+          });
+          links.set(frame, link);
+        }
+        return (await link.knock(known ? 0 : KNOCK_MS)) ? { link, clip: inside(frame, seen) } : undefined;
+      }),
+    );
+    return found.filter((entry) => entry !== undefined);
+  };
+  /** Which frame a ref belongs to, and what it is called there. */
+  const inFrame = (ref: string): { link: FrameLink; ref: string } | undefined => {
+    const [name = "", rest] = [ref.slice(0, ref.indexOf(".")), ref.slice(ref.indexOf(".") + 1)];
+    const link = name && [...links.values()].find((entry) => entry.ready && entry.name === name);
+    return link ? { link, ref: rest } : undefined;
+  };
+  const linkAt = (element: Element | null): FrameLink | undefined => {
+    const link = element && links.get(element as HTMLIFrameElement);
+    return link?.ready ? link : undefined;
+  };
+
   const settle = (cap = options.settleMs ?? 600): Promise<void> =>
     new Promise((resolve) => {
       let quiet = setTimeout(finish, QUIET_MS);
@@ -152,27 +237,130 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
     element.dispatchEvent(new view.Event("change", { bubbles: true }));
   };
 
+  const thingsIn = (within: ParentNode): Thing[] => {
+    const things: Thing[] = [];
+    for (const element of within.querySelectorAll(THINGS)) {
+      if (things.length >= MAX_THINGS) break;
+      // A picture inside a button is the button, and a passage inside a row is the row.
+      if (ignored(element) || element.closest(HIDDEN) || element.parentElement?.closest(`${INTERACTIVE},${THINGS}`) || !visible(element) || !seenOf(element)) continue;
+      const picture = element.matches(PICTURES);
+      const label = labelOf(element) || (picture ? clean(element.querySelector("title,figcaption")?.textContent) : "");
+      if (label || picture) things.push({ ref: refOf(element), role: picture ? "picture" : element.matches('h1,h2,h3,h4,[role="heading"]') ? "heading" : element.matches('tr,li,[role="row"],[role="listitem"]') ? "row" : "passage", label });
+    }
+    return things;
+  };
+
+  /** What a mark is on, where it is on it, and what is drawn for it. */
+  interface Drawn {
+    readonly on: Element;
+    readonly panes: Element[];
+    /** The marked part, as shares of the element. */
+    readonly part: Area;
+    readonly ring: HTMLElement | undefined;
+    readonly tag: HTMLElement | undefined;
+    at: string;
+  }
+  let marked: Drawn[] = [];
+  let following: number | undefined;
+  /** Puts every mark where its element is now. Runs with the screen's own frames while there are marks, so they move with a scroll. */
+  const follow = () => {
+    marked = marked.filter((mark) => {
+      if (mark.on.isConnected) return true;
+      mark.ring?.remove();
+      mark.tag?.remove();
+      return false;
+    });
+    // Inside a frame the page around it cuts off what it scrolls away; the part in sight when this was marked says nothing about now.
+    const all = { left: 0, top: 0, right: view.innerWidth, bottom: view.innerHeight };
+    for (const mark of marked) {
+      const { left, top, width, height } = mark.on.getBoundingClientRect();
+      const [from, over, to, under] = mark.part;
+      const whole = { left: left + from * width, top: top + over * height, right: left + to * width, bottom: top + under * height };
+      const seen = mark.panes.reduce<Box>((box, pane) => overlap(box, pane.getBoundingClientRect()), overlap(whole, all));
+      const at = empty(seen) ? "" : [seen.left, seen.top, seen.right, seen.bottom, all.right, all.bottom].map(Math.round).join();
+      if (at === mark.at) continue;
+      mark.at = at;
+      for (const node of [mark.ring, mark.tag]) if (node) node.style.visibility = at ? "visible" : "hidden";
+      if (!at) continue;
+      if (mark.ring) Object.assign(mark.ring.style, { left: `${seen.left - 5}px`, top: `${seen.top - 5}px`, width: `${seen.right - seen.left + 10}px`, height: `${seen.bottom - seen.top + 10}px` });
+      if (mark.tag) {
+        const { offsetWidth, offsetHeight } = mark.tag;
+        const below = seen.bottom + 10;
+        const fits = below + offsetHeight <= all.bottom - 4;
+        Object.assign(mark.tag.style, { left: `${Math.max(all.left + 8, Math.min(seen.left, all.right - offsetWidth - 8))}px`, top: `${fits ? below : Math.max(all.top + 4, seen.top - offsetHeight - 10)}px` });
+      }
+    }
+    following = marked.length ? view.requestAnimationFrame(follow) : undefined;
+  };
+  const node = (css: string, words?: string): HTMLElement => {
+    const made = root.createElement("div");
+    made.dataset.mark = "";
+    made.style.cssText = `position:absolute;box-sizing:border-box;${css}`;
+    if (words) made.textContent = words;
+    layer().append(made);
+    return made;
+  };
+  const TAG = `max-width:280px;padding:6px 10px;border-radius:8px;background:${COLOUR};color:#fff;box-shadow:0 4px 16px rgba(0,0,0,.25)`;
+  const draw = (on: Element, part: Area, ring: boolean, words?: string) => {
+    marked.push({
+      on,
+      panes: panesOf(on),
+      part,
+      ring: ring ? node(`visibility:hidden;border:3px solid ${COLOUR};border-radius:10px`) : undefined,
+      tag: words ? node(`visibility:hidden;${TAG}`, words) : undefined,
+      at: "new",
+    });
+  };
+
   return {
-    async look(): Promise<Look> {
+    async look(_signal, asked): Promise<Look> {
       const controls: Control[] = [];
       const within = modal();
+      const views = (
+        await Promise.all(
+          (await framesIn(within ?? root)).map(async ({ link, clip }) => {
+            const { name } = link;
+            // oxlint-disable-next-line landmines/no-silent-catch, zygstinct/no-swallowed-catch -- a view that went away or hangs is left out of this look; the page around it still counts
+            const look = await link.ask({ kind: "look", clip, ...(asked?.things ? { things: true } : {}) }, FRAME_LOOK_MS).catch(() => undefined);
+            const own = <Entry extends Thing>(entries: readonly Entry[] = []): Entry[] => entries.map((entry) => ({ ...entry, ref: `${name}.${entry.ref}` }));
+            return look && { title: clean(link.element.title) || look.title, text: look.text, controls: own(look.controls), things: own(look.things) };
+          }),
+        )
+      ).filter((entry) => entry !== undefined);
+      const theirs = views.flatMap((entry) => entry.controls).slice(0, FRAME_CONTROLS);
       const found = [...(within ?? root).querySelectorAll(INTERACTIVE)];
       const top = within ? [] : found.filter((element) => element.closest(ON_TOP));
       for (const element of new Set([...top, ...found])) {
-        if (controls.length >= MAX_CONTROLS) break;
+        if (controls.length >= MAX_CONTROLS - theirs.length) break;
         if (ignored(element) || element.closest(HIDDEN) || (element as HTMLInputElement).disabled || element.getAttribute("aria-disabled") === "true" || !(visible(element) || drawn(element))) continue;
         const control = describe(element);
         if (control.label || control.value) controls.push(control);
       }
-      return { url: view.location.href, title: root.title, text: clean(((within as HTMLElement | undefined) ?? root.body)?.innerText, 4_000), controls };
+      const shown = views.map(({ title, text }) => `[${title}] ${text.slice(0, FRAME_TEXT)}`).join(" ");
+      const text = `${shown}${shown ? " " : ""}${clean(((within as HTMLElement | undefined) ?? root.body)?.innerText, 4_000)}`.slice(0, 4_000);
+      return { url: view.location.href, title: root.title, text, controls: [...controls, ...theirs], ...(asked?.things ? { things: [...thingsIn(within ?? root), ...views.flatMap((entry) => entry.things)].slice(0, MAX_THINGS * 2) } : {}) };
     },
     async act(step: Step, text, signal) {
       if (signal?.aborted) return { ok: false, error: "Stopped." };
       if (step.kind === "scroll") {
+        const middle = linkAt(root.elementFromPoint(view.innerWidth / 2, view.innerHeight / 2));
+        // A view with nothing left to scroll leaves it to the page around it, as a wheel does.
+        if (middle && (await middle.ask({ kind: "act", step }, FRAME_ACT_MS, signal)).moved) return { ok: true, moved: true };
         const held = pane();
+        const from = held.scrollTop;
         held.scrollBy({ top: (step.direction === "down" ? 0.8 : -0.8) * held.clientHeight, behavior: "instant" });
         await settle();
-        return { ok: true };
+        return { ok: true, moved: held.scrollTop !== from };
+      }
+      const there = step.ref ? inFrame(step.ref) : undefined;
+      if (there) {
+        const onto = "toRef" in step && step.toRef ? inFrame(step.toRef) : undefined;
+        if ("toRef" in step && step.toRef && onto?.link !== there.link) return { ok: false, error: "That can't be carried from one view to another." };
+        // Once it is asked, it may be done whatever comes back.
+        const done = await there.link.ask({ kind: "act", step: { ...step, ref: there.ref, ...(onto ? { toRef: onto.ref } : {}) }, ...(text === undefined ? {} : { text }) }, FRAME_ACT_MS, signal).catch((error: unknown) => ({ ok: false, error: `${error instanceof Error ? error.message : "The view did not answer."} It may have been done: look before trying again.` }));
+        // What it did can change the page around it as well.
+        await settle();
+        return done;
       }
       const element = step.ref ? refs.get(step.ref) : undefined;
       if (!element?.isConnected) return { ok: false, error: "That is no longer on the page." };
@@ -208,28 +396,75 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
       await settle();
       return { ok: true };
     },
-    annotate(marks: readonly Mark[]) {
-      const host = layer();
-      for (const old of host.querySelectorAll("[data-mark]")) old.remove();
+    async annotate(marks: readonly Mark[]) {
+      if (following !== undefined) view.cancelAnimationFrame(following);
+      following = undefined;
+      marked = [];
+      for (const old of layer().querySelectorAll("[data-mark]")) old.remove();
+      const theirs = new Map<FrameLink, Mark[]>([...links.values()].filter(({ ready }) => ready).map((link) => [link, []]));
+      let count = 0;
       for (const mark of marks) {
-        const element = "ref" in mark && mark.ref ? refs.get(mark.ref) : undefined;
-        const box = element?.getBoundingClientRect();
-        const add = (css: string, words?: string) => {
-          const node = root.createElement("div");
-          node.dataset.mark = mark.kind;
-          node.style.cssText = `position:absolute;${css}`;
-          if (words) node.textContent = words;
-          host.append(node);
-        };
-        const tag = (x: number, y: number, words: string) => add(`left:${Math.max(8, x)}px;top:${Math.max(8, y)}px;max-width:280px;padding:6px 10px;border-radius:8px;background:#635bff;color:#fff;box-shadow:0 4px 16px rgba(0,0,0,.25)`, words);
-        if (mark.kind === "outline" && box) {
-          add(`left:${box.left - 5}px;top:${box.top - 5}px;width:${box.width + 10}px;height:${box.height + 10}px;border:3px solid #635bff;border-radius:10px;box-sizing:border-box`);
-          if (mark.label) tag(box.left, box.bottom + 10, mark.label);
+        const ref = "ref" in mark ? mark.ref : undefined;
+        const there = ref ? inFrame(ref) : undefined;
+        if (there) {
+          theirs.get(there.link)?.push({ ...mark, ref: there.ref } as Mark);
+          continue;
+        }
+        const words = mark.kind === "text" ? mark.text : mark.label;
+        if (mark.kind === "area") {
+          const [left, top, right, bottom] = mark.area;
+          const box = { left: left * view.innerWidth, top: top * view.innerHeight, right: right * view.innerWidth, bottom: bottom * view.innerHeight };
+          let on = root.elementFromPoint((box.left + box.right) / 2, (box.top + box.bottom) / 2);
+          const link = linkAt(on);
+          if (link) {
+            const { left: x, top: y, right: toX, bottom: toY } = inside(link.element, box);
+            const [wide, high] = [link.element.clientWidth || 1, link.element.clientHeight || 1];
+            theirs.get(link)?.push({ ...mark, area: [x / wide, y / high, toX / wide, toY / high] });
+            continue;
+          }
+          const size = Math.max(1, (box.right - box.left) * (box.bottom - box.top));
+          const holds = (element: Element): boolean => {
+            const part = overlap(element.getBoundingClientRect(), box);
+            return !empty(part) && ((part.right - part.left) * (part.bottom - part.top)) / size >= HOLDS;
+          };
+          while (on?.parentElement && !holds(on)) on = on.parentElement;
+          if (!on || ignored(on)) continue;
+          const own = on.getBoundingClientRect();
+          draw(on, [(box.left - own.left) / (own.width || 1), (box.top - own.top) / (own.height || 1), (box.right - own.left) / (own.width || 1), (box.bottom - own.top) / (own.height || 1)], true, words);
+          count += 1;
         } else if (mark.kind === "point") {
-          add(`left:${mark.x - 14}px;top:${mark.y - 14}px;width:28px;height:28px;border-radius:50%;border:3px solid #635bff;box-sizing:border-box`);
-          if (mark.label) tag(mark.x + 18, mark.y - 12, mark.label);
-        } else if (mark.kind === "text") tag(box?.left ?? 24, box ? box.bottom + 10 : 24, mark.text);
+          node(`left:${mark.x - 14}px;top:${mark.y - 14}px;width:28px;height:28px;border-radius:50%;border:3px solid ${COLOUR}`);
+          if (words) node(`left:${mark.x + 18}px;top:${mark.y - 12}px;${TAG}`, words);
+          count += 1;
+        } else if (ref) {
+          const on = refs.get(ref);
+          if (!on?.isConnected) continue;
+          draw(on, [0, 0, 1, 1], mark.kind === "outline", words);
+          count += 1;
+        } else {
+          node(`left:24px;top:24px;${TAG}`, words);
+          count += 1;
+        }
       }
+      follow();
+      // oxlint-disable-next-line landmines/no-silent-catch, zygstinct/no-swallowed-catch -- a view that went away has no marks: they are not counted, and the caller reads the count
+      const inFrames = await Promise.all([...theirs].map(([link, own]) => link.ask({ kind: "marks", marks: own }, FRAME_LOOK_MS).catch(() => 0)));
+      return inFrames.reduce((sum, own) => sum + own, count);
+    },
+    async at(x, y): Promise<Spot | undefined> {
+      const hit = root.elementFromPoint(x, y);
+      if (!hit || ignored(hit)) return undefined;
+      if (hit.tagName === "IFRAME" && options.frames) {
+        await framesIn(modal() ?? root);
+        const link = linkAt(hit);
+        const place = inside(hit as HTMLIFrameElement, { left: x, top: y, right: x, bottom: y });
+        const spot = link && (await link.ask({ kind: "at", x: place.left, y: place.top }, FRAME_LOOK_MS));
+        if (spot) return { ...spot, ref: `${link.name}.${spot.ref}` };
+      }
+      const control = hit.closest(INTERACTIVE);
+      const on = control ?? hit.closest(THINGS) ?? hit;
+      const { ref, role, label } = describe(on);
+      return { ref, role: control ? role : on.matches(PICTURES) ? "picture" : "passage", label, text: clean((on as HTMLElement).innerText ?? on.textContent, 600) };
     },
     onStop(listener) {
       let last = -Infinity;
@@ -238,16 +473,22 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
         if (event.timeStamp - last <= STOP_WITHIN_MS) listener();
         last = event.timeStamp;
       };
+      stopListeners.add(listener);
       view.addEventListener("keydown", pressed, { capture: true });
-      return () => view.removeEventListener("keydown", pressed, { capture: true });
+      return () => {
+        stopListeners.delete(listener);
+        view.removeEventListener("keydown", pressed, { capture: true });
+      };
     },
     onPersonInput(listener) {
       const heard = (event: Event) => {
         if (event.isTrusted) listener();
       };
       const kinds = ["pointerdown", "keydown", "wheel", "touchstart"] as const;
+      personListeners.add(listener);
       for (const kind of kinds) view.addEventListener(kind, heard, { capture: true, passive: true });
       return () => {
+        personListeners.delete(listener);
         for (const kind of kinds) view.removeEventListener(kind, heard, { capture: true });
       };
     },

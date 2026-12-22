@@ -191,7 +191,7 @@ export class Reflex {
           const lately = hands.momentsAgo();
           let answer: StepAnswer;
           try {
-            answer = held ?? await hands.options.decide({ from: "heard", words, finished, done: this.done, values: [], look, ...(earlier ? { earlier } : {}), ...(this.field ? { field: this.field } : {}), ...(lately.length ? { lately } : {}) }, deciding.signal);
+            answer = held ?? await hands.options.decide({ from: "heard", ...hands.pointing(), words, finished, done: this.done, values: [], look, ...(earlier ? { earlier } : {}), ...(this.field ? { field: this.field } : {}), ...(lately.length ? { lately } : {}) }, deciding.signal);
           } catch (error) {
             if (!deciding.signal.aborted) this.options.onProblem?.(error);
             return false;

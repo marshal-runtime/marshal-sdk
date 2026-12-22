@@ -5,7 +5,7 @@
 import { Hands, type HandsOptions, type HandsStep } from "./hands.js";
 import { FRAME_GAP_MS, openLine, type DrawNote, type Line, type LiveSocket } from "./line.js";
 import { Reflex, type ReflexOptions } from "./reflex.js";
-import type { Mark } from "./driver.js";
+import type { Area, Mark, Spot } from "./driver.js";
 import type { LiveEvent, LiveTicket, Side, ToolCall, ToolResult } from "./wire.js";
 
 export type CallPhase = "idle" | "connecting" | "live" | "reconnecting" | "ended" | "failed";
@@ -84,7 +84,7 @@ export interface LiveCallOptions {
   /** Runs every tool not in `tools` (a host whose tools live on a server). */
   readonly otherTool?: (name: string, args: Record<string, unknown>, context: ToolContext) => Promise<Record<string, unknown>>;
   /** Hands on an interface. The call then also answers the tools in HANDS_TOOLS. */
-  readonly hands?: HandsOptions & { /** false: only the model's own tool calls move the hands. minConfidence: higher where most talk is not about the screen. */ readonly reflex?: false | Pick<ReflexOptions, "minConfidence" | "onDecision"> };
+  readonly hands?: HandsOptions & { /** false: only the model's own tool calls move the hands. minConfidence: higher where most talk is not about the screen. */ readonly reflex?: false | Pick<ReflexOptions, "minConfidence" | "onDecision">; /** The eye whose pictures show exactly what these hands work on. With it, a part of the picture can be pointed at. */ readonly eye?: string };
   /** What the call can look at, by name. The name is also the picture stream's. */
   readonly eyes?: Readonly<Record<string, Eye>>;
   readonly drawNote?: DrawNote;
@@ -116,13 +116,14 @@ export const HANDS_TOOLS = [
     },
   },
   { name: "stop_hands", description: "Stops the hands at once.", parameters: { type: "object", properties: {} } },
-  { name: "read_screen", description: "What is on their screen now: its title, text and controls with refs.", parameters: { type: "object", properties: {} } },
+  { name: "read_screen", description: "What is on their screen now: its title and text, the controls, and the other things that can be pointed at (headings, rows, pictures), each with a ref.", parameters: { type: "object", properties: {} } },
   {
     name: "point_at",
-    description: "Shows them where something is: outlines controls by ref with a short label, or writes a line on their screen. An empty list clears it.",
+    description:
+      "Shows them something on their screen while they go on working: outlines it, with a few words next to it. The outline stays on that thing when they scroll. Name it by its ref from read_screen; for a part of a picture or a chart, or what has no ref, give box instead, on the latest picture you see. Without either the words are written on the screen. A new list replaces the old marks, and an empty one clears them.",
     parameters: {
       type: "object",
-      properties: { marks: { type: "array", items: { type: "object", properties: { ref: { type: "string" }, label: { type: "string" } }, required: ["label"] } } },
+      properties: { marks: { type: "array", items: { type: "object", properties: { ref: { type: "string" }, box: { type: "array", items: { type: "number" }, description: "[top, left, bottom, right], each 0 to 1000 across the picture" }, label: { type: "string", description: "A few words" } }, required: ["label"] } } },
       required: ["marks"],
     },
   },
@@ -131,11 +132,18 @@ export const HANDS_TOOLS = [
 const IDLE: CallState = { phase: "idle", muted: false, speaking: false, lines: [], actions: [] };
 const CARRY_LINES = 30;
 const ACTIONS_KEPT = 6;
+const POINTED_TEXT = 400;
 const MAX_FAILED_REOPENS = 3;
 /** Ears that dropped sooner than this never really worked. */
 const EARS_STEADY_MS = 10_000;
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+/** A model's box, [top, left, bottom, right] from 0 to 1000, as shares of the view. */
+function areaOf(box: unknown): Area | undefined {
+  if (!Array.isArray(box) || box.length !== 4) return undefined;
+  const [top, left, bottom, right] = box.map((edge) => Math.min(1, Math.max(0, Number(edge) / 1_000)));
+  return top !== undefined && left !== undefined && bottom !== undefined && right !== undefined && bottom > top && right > left ? [left, top, right, bottom] : undefined;
+}
 const words = (value: unknown): string => (typeof value === "string" ? value : "");
 const messageOf = (error: unknown, fallback: string): string => (error instanceof Error && error.message ? error.message : fallback);
 
@@ -242,6 +250,28 @@ export class LiveCall {
     this.line.tell(`The person typed: ${said}`, { now: true });
   }
 
+  /**
+   * The person pointed at something, on this screen or anywhere else: from now on "this" in their words is that. `asking` is what they typed with it.
+   * `where` names the window or app; `picture` (base64 JPEG) shows it.
+   */
+  pointed(spot: Omit<Spot, "ref"> & { readonly ref?: string }, options: { readonly where?: string; readonly picture?: string; readonly asking?: string } = {}): boolean {
+    if (!this.line) return false;
+    const { ref = "", role, label, text } = spot;
+    const asking = options.asking?.trim() ?? "";
+    this.hands?.pointAt({ ref, role, label });
+    this.showAction(`Pointed at ${label ? `"${label}"` : `a ${role}`}`, "done");
+    if (options.picture) this.line.frame(options.picture, "pointed");
+    const what = `${role} "${label}"${ref ? ` (ref ${ref})` : ""}${options.where ? ` in ${options.where}` : ""}${text && text !== label ? `. It says: ${text.slice(0, POINTED_TEXT)}` : ""}`;
+    if (asking) {
+      this.set({ lines: [...this.current.lines, { id: `typed-${++this.actionSeq}`, who: "person", text: asking }] });
+      this.reflex?.begin();
+      this.reflex?.hear(asking, true);
+    }
+    // Pointing alone says nothing yet: their next words will.
+    this.line.tell(`The person points at ${what}${asking ? `\nThe person typed: ${asking}` : ""}`, asking ? { now: true } : { turn: false });
+    return true;
+  }
+
   /** Something the model should know: news it should act on, or quiet context. */
   tell(text: string, options?: { turn?: boolean }): void {
     this.line?.tell(text, options);
@@ -336,7 +366,7 @@ export class LiveCall {
         parallel: true,
         doing: () => "Looking",
         run: async (_args, { signal }) => {
-          const { picture: _picture, ...look } = await hands.options.driver.look(signal);
+          const { picture: _picture, ...look } = await hands.options.driver.look(signal, { things: true });
           return { ok: true, ...look };
         },
       },
@@ -345,9 +375,18 @@ export class LiveCall {
         doing: () => "Pointing",
         run: async (args) => {
           if (!hands.options.driver.annotate) return { ok: false, error: "Nothing can be drawn on this screen." };
-          const marks = (Array.isArray(args.marks) ? args.marks : []).flatMap((mark): Mark[] => (!isRecord(mark) ? [] : words(mark.ref) ? [{ kind: "outline", ref: words(mark.ref), label: words(mark.label) }] : [{ kind: "text", text: words(mark.label) }]));
-          hands.options.driver.annotate(marks);
-          return { ok: true };
+          const asked = (Array.isArray(args.marks) ? args.marks : []).filter(isRecord);
+          const seen = this.options.hands?.eye;
+          if (asked.some((mark) => mark.box && !words(mark.ref)) && (!seen || this.current.eyes !== seen)) return { ok: false, error: seen ? `A box needs your eyes on ${seen}: look there first, or use a ref from read_screen.` : "Use a ref from read_screen." };
+          const marks = asked.flatMap((mark): Mark[] => {
+            const label = words(mark.label);
+            if (words(mark.ref)) return [{ kind: "outline", ref: words(mark.ref), label }];
+            const area = areaOf(mark.box);
+            return area ? [{ kind: "area", area, label }] : mark.box ? [] : [{ kind: "text", text: label }];
+          });
+          const drawn = await hands.options.driver.annotate(marks);
+          const missing = asked.length - (drawn ?? marks.length);
+          return missing > 0 ? { ok: missing < asked.length, marked: asked.length - missing, error: `${missing} of them could not be found on the screen now. Read the screen again.` } : { ok: true };
         },
       },
     };

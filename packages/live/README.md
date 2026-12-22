@@ -12,6 +12,7 @@ No dependencies. Runs in a page, an extension, Electron and Node. Each host vend
 | `call.ts` | the whole call: state, tools, eyes, typing, reconnecting |
 | `driver.ts` | what an interface implements once to be driven |
 | `dom.ts` | that driver for any web page the code runs in |
+| `frames.ts` | the same hands inside a page's sealed frames: `serveFrame` goes in as the frame's first script, `createDomDriver({ frames: true })` reaches them |
 | `decide.ts` (server) | one typed decision: the next step on this screen |
 | `question.ts` (server) | reads that decision's question from a page or phone; every server uses it |
 | `hands.ts` | look, decide, gate, act; the person's own input always wins |
@@ -30,7 +31,14 @@ A step that submits, sends, buys, deletes or publishes waits for the end of the 
 
 When the person takes back something already entered ("Add buy milk… no wait, oat milk"), the hands don't enter the new text next to the old one: the voice model's own call replaces it.
 
+## Marks and pointing
+
+A mark belongs to a thing on the screen, not to a spot: it moves when that scrolls and is gone while it is out of sight. The model names the thing by ref (`read_screen` also lists headings, rows and pictures), or, for a part
+of a chart or picture, by a box on the picture it sees; the box is then tied to what is under it. Marks take no clicks. The other way round, `call.pointed(...)` tells the call what the person points at, and "this" in their next words means that.
+
 ## Benches
+
+- `bench/frames.ts` checks hands in sealed frames, a frame in a frame, and marks that follow, in a headless Chromium. No model, no key.
 
 - `bench/reaction.ts` times a tool call.
 - `bench/talk.ts` runs a whole call in a real Chrome on `bench/shop.html`, where the page reports its own changes.
