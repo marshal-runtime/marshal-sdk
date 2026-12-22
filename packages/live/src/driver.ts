@@ -44,6 +44,8 @@ export interface ScreenWindow {
 
 export interface LookOptions {
   readonly things?: boolean;
+  /** With `things`: only those that have these words, from everywhere in it. A long list has more than one look can hold. */
+  readonly find?: string;
   /** One of the look's windows. Without it, the one the person works in. */
   readonly window?: string;
 }

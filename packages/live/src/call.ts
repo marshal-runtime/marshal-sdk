@@ -99,6 +99,8 @@ export interface LiveCallOptions {
   readonly retryDelay?: (failures: number) => Promise<void>;
 }
 
+const FIND = { type: "string", description: "A word or a number that is written on what you look for, as short as will tell it apart" } as const;
+
 /** The tools a call with hands declares to the model. Add them to the ticket's tools on the server. */
 export const HANDS_TOOLS = [
   {
@@ -116,7 +118,7 @@ export const HANDS_TOOLS = [
     },
   },
   { name: "stop_hands", description: "Stops the hands at once.", parameters: { type: "object", properties: {} } },
-  { name: "read_screen", description: "What is on their screen now: its title and text, the controls, and the other things that can be pointed at (headings, rows, pictures), each with a ref. What is marked away is scrolled out of sight.", parameters: { type: "object", properties: {} } },
+  { name: "read_screen", description: "What is on their screen now: its title and text, the controls, and the other things that can be pointed at (headings, rows, pictures), each with a ref. What is marked away is scrolled out of sight. A long list or page has more than fits here: with find, it is searched to its end.", parameters: { type: "object", properties: { find: FIND } } },
   {
     name: "point_at",
     description:
@@ -136,8 +138,8 @@ export const SCREEN_TOOLS = HANDS_TOOLS.map((tool) => {
   if (tool.name === "read_screen")
     return {
       ...tool,
-      description: "What is in one window on their screen now: its title and text, the controls, and the other things that can be pointed at (headings, rows, pictures), each with a ref. What is marked away is scrolled out of sight. windows names every window that is open there, in any app.",
-      parameters: { type: "object", properties: { window: WINDOW } },
+      description: "What is in one window on their screen now: its title and text, the controls, and the other things that can be pointed at (headings, rows, pictures), each with a ref. What is marked away is scrolled out of sight. A long list or page has more than fits here: with find, it is searched to its end. windows names every window that is open there, in any app.",
+      parameters: { type: "object", properties: { find: FIND, window: WINDOW } },
     };
   return tool;
 });
@@ -379,8 +381,8 @@ export class LiveCall {
         parallel: true,
         doing: () => "Looking",
         run: async (args, { signal }) => {
-          const window = words(args.window);
-          const { picture: _picture, ...look } = await hands.options.driver.look(signal, { things: true, ...(window ? { window } : {}) });
+          const [window, find] = [words(args.window), words(args.find)];
+          const { picture: _picture, ...look } = await hands.options.driver.look(signal, { things: true, ...(find ? { find } : {}), ...(window ? { window } : {}) });
           return { ok: true, ...look };
         },
       },
