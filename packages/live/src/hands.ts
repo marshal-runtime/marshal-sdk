@@ -21,7 +21,8 @@ export interface HandsStep {
 }
 
 export interface HandsResult {
-  readonly state: "done" | "theirs" | "needs_ok" | "unsure" | "stopped" | "failed" | "budget";
+  /** changed: they changed their mind about a goal that has words to write, and those words are not theirs any more. */
+  readonly state: "changed" | "done" | "theirs" | "needs_ok" | "unsure" | "stopped" | "failed" | "budget";
   readonly steps: readonly string[];
   readonly note?: string;
   readonly screen: { readonly title: string; readonly url: string; readonly text: string };
@@ -42,6 +43,9 @@ export interface HandsOptions {
 const MAX_STEPS = 14;
 const MAX_MS = 60_000;
 const MIN_CONFIDENCE = 0.3;
+/** The same words in the same field once more is a retry; after that it is a loop, also on a screen that changes every time (a list that grows by one). */
+const SAME_WORDS_MAX = 2;
+export const changedNote = (words: string): string => `They changed their mind while this was being done: "${words}". Look at what is there now and ask again for what they want.`;
 /** From here on a goal counts as met before anything is done for it. */
 const SETTLED_FROM = 0.5;
 /** The same once something was taken out of the goal: it still names that thing, which leaves the decision less sure that nothing is left. */
@@ -240,10 +244,13 @@ export class Hands {
     let look = await driver.look(signal);
     const end = (state: HandsResult["state"], note?: string): HandsResult => ({ state, steps, ...(note ? { note } : {}), screen: { title: look.title, url: look.url, text: look.text.slice(0, 1_200) } });
     let unsure = 0;
+    const { steers } = this;
+    const wrote = new Map<string, number>();
     for (let count = 0; count < MAX_STEPS; count += 1) {
       if (signal.aborted) return end("stopped");
       if (this.now() - startedAt > MAX_MS) return end("budget");
       if (await this.yieldToPerson(signal)) look = await driver.look(signal);
+      if (values.length && steers !== this.steers) return end("changed", changedNote([...this.steering.values()].join(" ")));
       const steered = this.steers;
       const words = this.wordsNow(goal);
       let answer: StepAnswer;
@@ -267,6 +274,11 @@ export class Hands {
       const { step } = answer;
       const written = step?.kind === "type" || (step?.kind === "gesture" && step.gesture === "set_value") ? step.value : undefined;
       const text = written === THEIR_WORDS ? answer.text : values.find((value) => value.name === written)?.text;
+      if (step?.kind === "type") {
+        const same = JSON.stringify([look.controls.find(({ ref }) => ref === step.ref)?.label, text]);
+        wrote.set(same, (wrote.get(same) ?? 0) + 1);
+        if ((wrote.get(same) ?? 0) > SAME_WORDS_MAX) return end("unsure", `The same words went into the same field ${SAME_WORDS_MAX} times and the goal is still not met.`);
+      }
       const outcome = await this.perform(answer, look, words, "goal", text, signal);
       if (outcome === "stopped") return end("stopped");
       if (outcome === "needs_ok") return end("needs_ok", answer.step ? `Not done yet, it needs their yes: ${stepWords(answer.step, look)}` : undefined);
