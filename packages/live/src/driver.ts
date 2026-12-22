@@ -19,11 +19,25 @@ export interface Control {
   readonly secret?: boolean;
 }
 
+/** Something on the screen that is not a control: a heading, a picture, a row, a passage. It can be pointed at, not pressed. */
+export interface Thing {
+  readonly ref: string;
+  readonly role: string;
+  readonly label: string;
+}
+
+/** What is at one spot of the screen. */
+export interface Spot extends Thing {
+  readonly text: string;
+}
+
 export interface Look {
   readonly url: string;
   readonly title: string;
   readonly text: string;
   readonly controls: readonly Control[];
+  /** Only when asked for: a decision about a press has no use for them. */
+  readonly things?: readonly Thing[];
   /** Base64 JPEG, when the driver has one at no extra wait. */
   readonly picture?: string;
 }
@@ -47,17 +61,25 @@ export type Gesture = (typeof GESTURES)[number];
 /** The value of a type step whose text is in what the person is saying. */
 export const THEIR_WORDS = "their words";
 
+/** Left, top, right and bottom, each a share (0 to 1) of the view. */
+export type Area = readonly [number, number, number, number];
+
+/** A mark belongs to what it was put on: it moves along when that moves, and is gone while that is out of sight. */
 export type Mark =
   | { readonly kind: "outline"; readonly ref: string; readonly label?: string }
+  /** A part of a picture or a chart, or anything that has no ref. */
+  | { readonly kind: "area"; readonly area: Area; readonly label?: string }
   | { readonly kind: "point"; readonly x: number; readonly y: number; readonly label?: string }
   | { readonly kind: "text"; readonly text: string; readonly ref?: string };
 
 export interface Driver {
-  look(signal?: AbortSignal): Promise<Look>;
+  look(signal?: AbortSignal, options?: { readonly things?: boolean }): Promise<Look>;
   /** Resolves once the interface has settled. `text` is the words for a type step. */
   act(step: Step, text: string | undefined, signal?: AbortSignal): Promise<{ ok: boolean; error?: string }>;
-  /** Draws on top of the interface; an empty list clears it. */
-  annotate?(marks: readonly Mark[]): void;
+  /** Draws on top of the interface; an empty list clears it. Answers how many of the marks are there, where it can tell. */
+  annotate?(marks: readonly Mark[]): void | Promise<number>;
+  /** What is at a spot of the view, in its own pixels: for a person who points at something. */
+  at?(x: number, y: number): Promise<Spot | undefined>;
   /** Called when the person uses the mouse or keyboard themselves. Returns how to stop listening. */
   onPersonInput?(listener: () => void): () => void;
   /** Called when the person asks for everything to stop without a word (Esc twice within a second). */

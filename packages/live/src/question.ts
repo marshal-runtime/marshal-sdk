@@ -37,7 +37,7 @@ export function readStepQuestion(raw: unknown): StepQuestion | undefined {
   const words = cut(raw.words, MAX.words);
   if ((from !== "goal" && from !== "heard" && from !== "during") || !words.trim()) return undefined;
   const look = isRecord(raw.look) ? raw.look : {};
-  const [goal, earlier, field, said] = [cut(raw.goal, MAX.words), cut(raw.earlier, MAX.words), cut(raw.field, MAX.id), cut(raw.said, MAX.words)];
+  const [goal, earlier, field, said, pointing] = [cut(raw.goal, MAX.words), cut(raw.earlier, MAX.words), cut(raw.field, MAX.id), cut(raw.said, MAX.words), cut(raw.pointing, MAX.line)];
   const lately = lines(raw.lately);
   return {
     from,
@@ -49,6 +49,7 @@ export function readStepQuestion(raw: unknown): StepQuestion | undefined {
     done: lines(raw.done),
     ...(lately.length ? { lately } : {}),
     ...(said ? { said } : {}),
+    ...(pointing ? { pointing } : {}),
     values: records(raw.values, MAX.values).flatMap((value) => (cut(value.name, MAX.id) ? [{ name: cut(value.name, MAX.id), about: cut(value.about, MAX.line), ...(cut(value.aloud, MAX.line) ? { aloud: cut(value.aloud, MAX.line) } : {}) }] : [])),
     look: { url: cut(look.url, MAX.url), title: cut(look.title, MAX.line), text: cut(look.text, MAX.text), controls: records(look.controls, MAX.controls).flatMap(controlOf) },
   };

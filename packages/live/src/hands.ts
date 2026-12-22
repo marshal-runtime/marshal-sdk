@@ -4,7 +4,7 @@
  * keyboard always come first, and a stop or a change of mind takes effect before the next press.
  */
 import { notYet, type DecideStep, type StepAnswer, type StepValue } from "./decide.js";
-import { stepWords, THEIR_WORDS, type Driver, type Look, type Step } from "./driver.js";
+import { stepWords, THEIR_WORDS, type Driver, type Look, type Spot, type Step } from "./driver.js";
 
 export interface HandsValue {
   readonly name: string;
@@ -60,6 +60,8 @@ export const CHANGES_FROM = 0.3;
 export const whenTheyAsked = (_step: Step, _look: Look, _words: string, asked: number): boolean => asked >= 0.9;
 /** How long the hands stay off after the person's own last input. */
 const PERSON_QUIET_MS = 1_200;
+/** How long "this" may still mean what they pointed at. */
+const POINTING_MS = 60_000;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -78,6 +80,8 @@ export class Hands {
   goal: string | undefined;
   /** The person's own latest words, for a goal to be read against. */
   said: string | undefined;
+  /** What the person last pointed at. */
+  private pointed: { readonly words: string; readonly at: number } | undefined;
   /** Everything done on this call, for a decision to know what is already taken care of. */
   readonly history: HandsStep[] = [];
 
@@ -150,6 +154,16 @@ export class Hands {
     const said = (this.said ?? "").toLowerCase();
     const lately = this.history.slice(-LATELY);
     return values.map(({ name, about, text }) => ({ name, about, ...(text && said.includes(text.toLowerCase()) && !lately.some(({ wrote }) => wrote?.toLowerCase() === text.toLowerCase()) ? { aloud: text } : {}) }));
+  }
+
+  /** The person points at something: "this" in their words means it. */
+  pointAt(spot: Pick<Spot, "ref" | "role" | "label">): void {
+    this.pointed = { words: `${spot.ref ? `${spot.ref} ` : ""}${spot.role} "${spot.label}"`, at: this.now() };
+  }
+
+  /** For a decision: what they are pointing at. */
+  pointing(): { readonly pointing?: string } {
+    return this.pointed && this.now() - this.pointed.at < POINTING_MS ? { pointing: this.pointed.words } : {};
   }
 
   /** What was done moments ago, for words that may take it back. */
@@ -262,7 +276,7 @@ export class Hands {
       const words = this.wordsNow(goal);
       let answer: StepAnswer;
       try {
-        answer = await decide({ from: "goal", words, done: this.doneLately(values, before + steps.length), values: this.valuesFor(values), look, ...(this.said ? { said: this.said } : {}) }, signal);
+        answer = await decide({ from: "goal", ...this.pointing(), words, done: this.doneLately(values, before + steps.length), values: this.valuesFor(values), look, ...(this.said ? { said: this.said } : {}) }, signal);
       } catch (error) {
         return signal.aborted ? end("stopped") : end("failed", error instanceof Error ? error.message : "The decision failed.");
       }

@@ -28,6 +28,8 @@ export interface StepQuestion {
   readonly lately?: readonly string[];
   /** goal only: the person's own latest words. The goal is the voice model's account of them, and it can leave out that they changed their mind. */
   readonly said?: string;
+  /** What the person points at with the mouse while they talk, with its ref when it is one of the controls. */
+  readonly pointing?: string;
   readonly values: readonly StepValue[];
   readonly look: Look;
 }
@@ -265,6 +267,7 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
     const offers = offersOf(look, question.values);
     const state = [
       question.from === "heard" ? `The person's words so far${question.finished ? " (they stopped talking)" : " (still talking)"}: ${question.earlier ? `${question.earlier} ` : ""}${question.words}${question.earlier ? `\nOf these, "${question.earlier}" is taken care of. Still to do is what they said after it: "${question.words}"` : ""}` : `Goal: ${question.words}${question.said ? `\nWhat the person said: ${question.said}` : ""}`,
+      ...(question.pointing ? [`They are pointing at: ${question.pointing}`] : []),
       `Already done: ${question.done.length ? question.done.join("; ") : "nothing"}`,
       `Screen: ${look.title} (${look.url})`,
       `Controls:\n${look.controls.slice(0, MAX_CONTROLS).map(describeControl).join("\n")}`,
