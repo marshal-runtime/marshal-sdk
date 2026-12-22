@@ -8,9 +8,12 @@
  * writing what they say, until they have gone on to something else after it: that part is then said in full, and is written while they talk.
  *
  * While the hands carry out a goal, the words are judged against it instead: they stop it, steer it, or have nothing to do with it.
+ *
+ * Being shown something is a lane of its own: an outline changes nothing, so it needs no gate and may be drawn wherever they work. The words alone say whether
+ * they ask for it; only then is the screen read.
  */
 import { SAYS, type StepAnswer } from "./decide.js";
-import { THEIR_WORDS } from "./driver.js";
+import { THEIR_WORDS, type Look } from "./driver.js";
 import { CHANGES_FROM, type Hands } from "./hands.js";
 
 export interface ReflexOptions {
@@ -21,6 +24,8 @@ export interface ReflexOptions {
   readonly finishedAfterMs?: number;
   /** Whether their words may be about this interface right now: false while they work somewhere else, where the voice model's own calls reach. */
   readonly when?: () => boolean;
+  /** false: nothing is outlined before the voice model asks for it. */
+  readonly show?: false;
   readonly onDecision?: (answer: StepAnswer, words: string, finished: boolean) => void;
   /** A decision that failed; the voice model's own tool call still does the step. */
   readonly onProblem?: (error: unknown) => void;
@@ -45,6 +50,13 @@ const MAX_STEPS = 12;
 const GONE_ON_WORDS = 2;
 /** From here on their words take back what was just entered. */
 const TAKES_BACK_FROM = 0.5;
+
+/** Surer than a guess, but a wrong outline costs only a look: the voice model's own marks replace it. */
+const SHOW_FROM = 0.6;
+/** Looking in another window, or for a word further down, only takes a moment. */
+const LOOK_FROM = 0.5;
+const LABEL_MAX = 60;
+const NOTHING: Look = { url: "", title: "", text: "", controls: [] };
 
 const bare = (text: string): string => text.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, "").replace(/\s+/g, " ").trim();
 const wordCount = (text: string): number => text.split(/\s+/).filter((part) => SAYS.test(part)).length;
@@ -88,7 +100,23 @@ export class Reflex {
   /** The field the last text was meant for. */
   private field: string | undefined;
 
+  private showing = false;
+  /** What was outlined for these words. */
+  private shown: string | undefined;
+  /** The voice model draws for these words itself. */
+  private drawn = false;
+
   constructor(private readonly options: ReflexOptions) {}
+
+  /** What is outlined already for what they asked last, for the voice model to say so and not look for it again. */
+  get outlined(): string | undefined {
+    return this.shown;
+  }
+
+  /** The voice model drew its own marks: nothing is drawn over them for the same words. */
+  marked(): void {
+    this.drawn = true;
+  }
 
   /** Another piece of what the person is saying. */
   hear(piece: string, complete = false): void {
@@ -128,6 +156,7 @@ export class Reflex {
     this.finished = complete;
     if (!complete) this.endsAfter(finishedAfterMs);
     void this.pump();
+    void this.show();
   }
 
   /** The words count as finished this long after the last of them. */
@@ -137,6 +166,7 @@ export class Reflex {
       this.finished = true;
       this.version += 1;
       void this.pump();
+      void this.show();
     }, Math.max(0, this.heardAt + ms - Date.now()));
   }
 
@@ -154,6 +184,8 @@ export class Reflex {
     this.waiting = undefined;
     this.field = undefined;
     this.done = [];
+    this.shown = undefined;
+    this.drawn = false;
     this.finished = false;
     this.version += 1;
     this.deciding?.abort();
@@ -245,6 +277,48 @@ export class Reflex {
       if (!this.off) this.options.onProblem?.(error);
     } finally {
       this.busy = false;
+    }
+  }
+
+  /** Outlines what they ask to be shown. */
+  private async show(): Promise<void> {
+    const { hands } = this.options;
+    const { driver, decide } = hands.options;
+    if (this.showing || this.options.show === false || !driver.annotate) return;
+    this.showing = true;
+    try {
+      let seen = -1;
+      while (!this.off && seen !== this.version && !this.shown && !this.drawn && SAYS.test(this.words)) {
+        seen = this.version;
+        const { utterance, words, finished } = this;
+        const over = (): boolean => this.off || this.drawn || utterance !== this.utterance;
+        const asked = await decide({ from: "shown", words, finished, done: [], values: [], look: NOTHING });
+        if (over() || asked.next !== "act" || (!finished && (asked.whole ?? 0) < WHOLE_FROM)) continue;
+        // The window they work in, then another they named, then what lies beyond one look: each at most once.
+        let where: { window?: string; find?: string } = {};
+        let look: Look;
+        let answer: StepAnswer;
+        for (;;) {
+          look = await driver.look(undefined, { things: true, ...where });
+          const { windows, ...rest } = look;
+          answer = await decide({ from: "which", ...hands.pointing(), words, finished, done: [], values: [], look: where.window || !windows ? rest : look });
+          this.options.onDecision?.(answer, words, finished);
+          const { show } = answer;
+          if (over() || !show || answer.confidence < LOOK_FROM) break;
+          if ("window" in show && !where.window && !where.find) where = { window: show.window };
+          else if ("find" in show && !where.find) where = { ...where, find: show.find };
+          else break;
+        }
+        if (over() || !answer.show || !("ref" in answer.show) || answer.confidence < SHOW_FROM) continue;
+        const { ref } = answer.show;
+        const label = [...look.controls, ...(look.things ?? [])].find((thing) => thing.ref === ref)?.label.slice(0, LABEL_MAX) ?? "";
+        if ((await driver.annotate([{ kind: "outline", ref, label }])) !== 0 && !over()) this.shown = label;
+      }
+    } catch (error) {
+      // The voice model's own call still shows it; the next words try again.
+      if (!this.off) this.options.onProblem?.(error);
+    } finally {
+      this.showing = false;
     }
   }
 
