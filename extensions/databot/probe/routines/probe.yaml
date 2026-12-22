@@ -1,0 +1,8 @@
+title: Probe forbidden calls
+description: Test only. Runs the prober agent by hand.
+triggers:
+  manual: true
+body:
+  extension:
+    id: "@zyg/databot-probe"
+    agent: prober

@@ -483,6 +483,23 @@ session adopted from an earlier run of the host, and merged with the launch's ow
 A throw fails the turn, so a session never runs without its host's policy. Without `launchOptionsFor`, an adopted session
 runs with the host's defaults only, as before.
 
+**Keeping a session going (`beforeIdle`).** `new ClaudeAgentPort({..., beforeIdle, maxIdleContinuations, beforeIdleTimeoutMs})`
+asks the host, each time a session is about to go idle after a turn, whether it should go on:
+`beforeIdle(session, {outcome, continuation})` answers `{continueWith}` or null. The port never reads the text; what the
+host checks is its own (in Marley, operations the agent opened and has not closed).
+
+- Claude sessions: a Stop hook after the host's and the launch's hooks (which all still run). A continuation blocks the
+  stop with the text as its reason, so the model goes on inside the same turn. `outcome` is `{outcome: "completed"}`.
+- Other runtimes (the engine-query path for Codex and Antigravity): called after the turn's result when nothing else is
+  queued. A continuation runs as the next turn, a message from the host (no sender line); the session goes idle only
+  after it. Not called after a cancelled turn, and a cancel while the host decides drops the continuation.
+- At most `maxIdleContinuations` per turn (default 3), whatever the host answers.
+- Fails open: a throw, an empty answer or no answer within `beforeIdleTimeoutMs` (default 2000) lets the session idle.
+- `session.idle` carries `beforeIdle`: `continued`, `failed`, `timeout` or `ceiling` (the latest since the session last
+  went idle); absent when the option is not set or the host only answered null.
+
+Tests: `test/agent-port-before-idle.test.ts` (continue once, ceiling, throw, timeout, null, and the other-runtime path).
+
 **Live processes (`live`, off by default).** `new ClaudeAgentPort({..., live: {idleSeconds, maxLive, maxTurns}})` keeps
 one Claude Code process per session between its turns (Agent SDK streaming input). Each turn pushes one user message, and
 the turn still ends at its `result`. The process closes:

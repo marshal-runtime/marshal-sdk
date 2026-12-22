@@ -144,6 +144,9 @@ test("a launch is a Marshal session: one user and one assistant message, idle, w
   assert.equal(record.runId, "run-1");
   assert.equal(record.labels.extension, "@zyg/page-studio");
   assert.deepEqual(record.usage, { inputTokens: 10, outputTokens: 5, cacheReadTokens: 100, cacheWriteTokens: 7, costUsd: 0.01, turns: 1, modelTurns: 0 });
+  // The summary callers read (host.agents.wait/list) carries the prompt-cache writes the store recorded.
+  assert.deepEqual(port.get(agent.id)?.usage, { inputTokens: 10, outputTokens: 5, cachedInputTokens: 100, cacheWriteTokens: 7, costUsd: 0.01 });
+  assert.equal(waited.agent.usage.cacheWriteTokens, 7);
   assert.deepEqual(backend.calls[0]!.options.systemPrompt, { type: "custom", prompt: "You are a Marshal agent.", snapshot: false });
   assert.equal(backend.calls[0]!.options.permissionMode, "bypassPermissions");
   assert.equal(backend.calls[0]!.options.env.CLAUDE_CODE_DISABLE_BUNDLED_SKILLS, "1");

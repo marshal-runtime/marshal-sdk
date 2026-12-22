@@ -1,0 +1,11 @@
+title: Databot watch
+description: Hourly look at the production pipelines.
+triggers:
+  schedules:
+    - "0 * * * *"
+  timezone: UTC
+  manual: true
+body:
+  extension:
+    id: "@zyg/databot"
+    agent: watcher

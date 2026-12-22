@@ -15,6 +15,11 @@ export interface SessionUsage {
   turns: number;
   /** Model round trips the backend counted (the SDK's num_turns), summed over turns; absent in older records. */
   modelTurns?: number;
+  /**
+   * Turns that ended without a result (cancelled, or the backend threw): their streamed tokens are in the counts above,
+   * but the backend reported no cost for them, so `costUsd` is a lower bound. Absent when there were none.
+   */
+  costUnknownTurns?: number;
 }
 
 /** Where the backend keeps its own copy of the conversation, so another Marshal host can resume it. */
@@ -277,6 +282,7 @@ export class FileSessionStore implements SessionStore {
         costUsd: current.costUsd + (usage.costUsd ?? 0),
         turns: current.turns + (usage.turns ?? 0),
         modelTurns: (current.modelTurns ?? 0) + (usage.modelTurns ?? 0),
+        ...(current.costUnknownTurns || usage.costUnknownTurns ? { costUnknownTurns: (current.costUnknownTurns ?? 0) + (usage.costUnknownTurns ?? 0) } : {}),
       },
     });
   }

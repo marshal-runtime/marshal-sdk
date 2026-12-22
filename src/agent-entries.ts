@@ -14,7 +14,8 @@ import { checkLayerVars, composePromptLayers, parseLayerRef, resolvePromptLayers
  * (PROFILE_PINS in profile.ts). There are no operating modes: one entry is one agent.
  */
 
-const ENTRY_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+/** An entry id (agents, bots): lowercase letters, digits, ".", "_" or "-". */
+export const ENTRY_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const IDENTITY = /^@?[a-z0-9][a-z0-9._-]{0,63}(\/[a-z0-9][a-z0-9._-]{0,63})?$/;
 const LAYER_REF = /^[^#\s]{1,130}#[a-z0-9][a-z0-9._-]{0,63}$/;
 const SKILL_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -467,7 +468,8 @@ function parseLimits(value: unknown, where: string): AgentLimits | undefined {
   };
 }
 
-function list(value: unknown, pattern: RegExp, label: string): string[] | undefined {
+/** A bounded list of unique names matching `pattern` (absent stays absent); throws `AgentEntryError`. Shared with bot entries. */
+export function list(value: unknown, pattern: RegExp, label: string): string[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value)) return fail(`${label} must be a list.`);
   if (value.length > MAX_LIST) fail(`${label} has more than ${MAX_LIST} entries.`);
@@ -481,7 +483,7 @@ function list(value: unknown, pattern: RegExp, label: string): string[] | undefi
 }
 
 /** A portable package-relative path: no absolute path, backslash, empty, "." or ".." segment. */
-function checkPackagePath(root: string, relative: string, label: string): void {
+export function checkPackagePath(root: string, relative: string, label: string): void {
   if (
     !relative ||
     relative.startsWith("/") ||
@@ -494,7 +496,7 @@ function checkPackagePath(root: string, relative: string, label: string): void {
 }
 
 /** Reads a package file, refusing one that leaves the package through a link. */
-function readPackageFile(root: string, relative: string, label: string): string {
+export function readPackageFile(root: string, relative: string, label: string): string {
   checkPackagePath(root, relative, label);
   const file = path.join(root, ...relative.split("/"));
   let real: string;

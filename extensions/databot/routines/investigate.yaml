@@ -1,0 +1,10 @@
+title: Databot investigate
+description: Investigates the incident named in the bot.databot.incident event.
+triggers:
+  events:
+    - bot.databot.incident
+  manual: true
+body:
+  extension:
+    id: "@zyg/databot"
+    agent: investigator

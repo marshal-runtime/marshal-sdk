@@ -159,6 +159,12 @@ for (const packageRoot of args.extension) {
   extensions.push({ identity: manifest.identity, version: manifest.version, path: at });
 }
 
+// The bot host's own consolidator package ships inside the SDK: src/bots/kit/plugin.ts finds it at <sdk>/extensions/bot-kit.
+if (!extensions.some((extension) => extension.path === "extensions/bot-kit")) {
+  fs.mkdirSync(path.join(staging, "extensions", "bot-kit"), { recursive: true });
+  copyExtension(path.join(root, "extensions", "bot-kit"), path.join(staging, "extensions", "bot-kit"));
+}
+
 const dependencies = Object.fromEntries(
   Object.entries({ ...sdk.dependencies, ...hoisted }).map(([name, version]) => [name, packs[name]?.version ?? version]),
 );

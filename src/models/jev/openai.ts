@@ -58,11 +58,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /** Older GPT-5 models accept `minimal`; newer reasoning models are left on their own default. */
 export function defaultReasoningEffort(model: string): string | undefined {
+  // gpt-6 models take no "minimal"; "none" keeps a decision as fast as gpt-5's "minimal" did.
+  if (/^gpt-6(-|$)/.test(model)) return "none";
   return /^gpt-5(-mini|-nano)?(-\d{4}-\d{2}-\d{2})?$/.test(model) ? "minimal" : undefined;
 }
 
-function isReasoningModel(model: string): boolean {
-  return /^(gpt-5|o\d)/.test(model);
+/** Reasoning models (gpt-5 and later, o-series) reject a temperature other than the default. */
+export function isReasoningModel(model: string): boolean {
+  return /^(gpt-([5-9]|\d{2,})|o\d)/.test(model);
 }
 
 function rankingSchema(ids: readonly string[]): Record<string, unknown> {

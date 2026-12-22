@@ -12,7 +12,7 @@ overrides:
   '@marshal/agent-runtime-core': file:vendor/packs/marshal-agent-runtime-core-0.1.0-marshal-host-96.tgz
   '@marshal/agent-runtime-delegation': file:vendor/packs/marshal-agent-runtime-delegation-0.1.0-marshal-host-96.tgz
   '@marshal/agent-runtime-effects': file:vendor/packs/marshal-agent-runtime-effects-0.1.0-marshal-host-96.tgz
-  '@marshal/agent-runtime-extensions': file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-marshal-host-96.tgz
+  '@marshal/agent-runtime-extensions': file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-bots.1.tgz
   '@marshal/agent-runtime-host': file:vendor/packs/marshal-agent-runtime-host-0.1.0-marshal-host-96.tgz
   '@marshal/agent-runtime-manifest': file:vendor/packs/marshal-agent-runtime-manifest-0.1.0-marshal-host-96.tgz
   '@marshal/agent-runtime-org': file:vendor/packs/marshal-agent-runtime-org-0.1.0-marshal-host-96.tgz
@@ -32,8 +32,8 @@ importers:
   .:
     dependencies:
       '@anthropic-ai/claude-agent-sdk':
-        specifier: 0.3.302
-        version: 0.3.302(@anthropic-ai/sdk@1.8.0(zod@4.3.6))(@modelcontextprotocol/sdk@1.30.0(zod@4.3.6))(zod@4.3.6)
+        specifier: 0.3.354
+        version: 0.3.354(@anthropic-ai/sdk@1.8.0(zod@4.3.6))(@modelcontextprotocol/sdk@1.30.0(zod@4.3.6))(zod@4.3.6)
       '@cursor/sdk':
         specifier: 1.0.35
         version: 1.0.35
@@ -95,53 +95,53 @@ importers:
 
 packages:
 
-  '@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.302':
-    resolution: {integrity: sha512-RwuagoGPwd1i6zNeKhIlU3xLnlez/BGE4qEBSmymdNRQxyE5U2wmGtvi0+taWSg4T91oTMzHRuN8HapSk8swiQ==}
+  '@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.354':
+    resolution: {integrity: sha512-wk7N+gGWy1ffNljaoHDk6VVg+xypvHz9mzkL7xy23hv6Ihs3cGQOpxGV4Gy0lwUqhKaMtLRrIuTC6QtNHhVkCg==}
     cpu: [arm64]
     os: [darwin]
 
-  '@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.302':
-    resolution: {integrity: sha512-92aWlLyKYf9L68mAe1s1UQLpHoWXXGH+lzUBGDD1ony9MrkvJk/HSSvn/yYpHvvG1NcOYDqW8ySAIKRzffj23Q==}
+  '@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.354':
+    resolution: {integrity: sha512-AnSG2VDpYaln3RvUsIUnSxd1iyqhGTw5qqrjRWZE+6Dr4crwUN1kWs257Ms3q18Rm5CZPUsLsvMiV/YdOaQROw==}
     cpu: [x64]
     os: [darwin]
 
-  '@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.302':
-    resolution: {integrity: sha512-lba7aywUy4wYI3avNoq5vHA+U7jPba7TaMnurEFkRnG6A51mJfLGwZ35AW8QGFXcMXZnA7UVZ/F65GznPt1Ypg==}
+  '@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.354':
+    resolution: {integrity: sha512-y8TI9C+SwNGHyRB3Qu5zl7ZYVywEI2MvZ5vIMU9Z10ouHe1myv53xULm6S0Gx2nBL45uDm2HnSJnuFllOf7Bfw==}
     cpu: [arm64]
     os: [linux]
     libc: [musl]
 
-  '@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.302':
-    resolution: {integrity: sha512-TlPrant3tYgB763zY2/StpmRpZEMAi9+5gy9kiIIhp9h/NOD2bHvpnUoqaOEB/tcxzerIadxeZuCToVPocVJ3w==}
+  '@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.354':
+    resolution: {integrity: sha512-Jf20shB1/oHkBsJxtcLTNuQuHt70Fs6qiOXZNt7AaEII2V6Yiws4s2ImpP6BeuAqSi6AGtMcVbdfAwKps3qjhQ==}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.302':
-    resolution: {integrity: sha512-UCsqTcoUmV8qGdnmw0od2grDPgrkK6kclpo5Oyox15B9glHXhOIL0nifWcw2xS9VKV0VZ11I9FujPLIXfEpXtg==}
+  '@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.354':
+    resolution: {integrity: sha512-v/H/kO83tvpiTSFxfboDSGDXUmZWmVANSrurmtl6htG/sgZb+B+ARYWVLOOsYYC98Flae6/H2oSYh9pd+PRG9w==}
     cpu: [x64]
     os: [linux]
     libc: [musl]
 
-  '@anthropic-ai/claude-agent-sdk-linux-x64@0.3.302':
-    resolution: {integrity: sha512-HqD0+tnjJDldkZJPuTiMIZ1XbrVW8LH/3QKqCBgXLGwVFNgkLOM+Sfh14C0vqyZSIaLFgsFd4bIw1jg5V+td6w==}
+  '@anthropic-ai/claude-agent-sdk-linux-x64@0.3.354':
+    resolution: {integrity: sha512-Dv0LNd5ZGu7gWVYJfYfEvtZjcem+LZMc729cNMt3HazWuWOXDqkyTQ/j87IGvnTmf1CCe8P6T8AN1CRTREClcA==}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.302':
-    resolution: {integrity: sha512-W0LhTtFWANn1PRXD84PjqtYrlldGglP+x+ea95JvPvkYyvgLK0dL8TJHBJ8+C0lcW0NJuY9VspFespy3hwmuSA==}
+  '@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.354':
+    resolution: {integrity: sha512-yFTNZfFXyfBL35i9FXCGcNt0qM9SFn3Tr8n5W9x0WLFLzkW01uKY3Gzua1xYjNaMxP2fwlPDV8QwMRcKd3eIhw==}
     cpu: [arm64]
     os: [win32]
 
-  '@anthropic-ai/claude-agent-sdk-win32-x64@0.3.302':
-    resolution: {integrity: sha512-R2pgjSw60MNBNRxNewypqMnHUz8zlgrWWoQJY9UC+clFtp1NwnuauyCAsY3t63VzJ6mPq0+pDDN89dISfEJ5Ig==}
+  '@anthropic-ai/claude-agent-sdk-win32-x64@0.3.354':
+    resolution: {integrity: sha512-GXK/g8HwsoCE/Hf8I3tzsgkxWW4h8izS6FE2VH+qesuVJzNT6JicEahGpE+ukP5dROIsFJFBQFmI+MExmR378g==}
     cpu: [x64]
     os: [win32]
 
-  '@anthropic-ai/claude-agent-sdk@0.3.302':
-    resolution: {integrity: sha512-VUxgraOIxnu4COhS9IkP3AF21kh9KOOF8oyU7pc6q0PfzMPlarbnhXvuhCNIPPYddhIev+17LLq1nZ700GdLBg==}
-    engines: {node: '>=18.0.0'}
+  '@anthropic-ai/claude-agent-sdk@0.3.354':
+    resolution: {integrity: sha512-9lk05vJUrtQyb0O/iGxMuKXc6gOdb0oeqO1VJ5KlahWN9gez7NziMxHI4ktzptQLwPZ2GknYTCNRd4CC4BWeKg==}
+    engines: {node: '>=18.14.0'}
     peerDependencies:
       '@anthropic-ai/sdk': '>=0.93.0'
       '@modelcontextprotocol/sdk': ^1.29.0
@@ -417,8 +417,8 @@ packages:
     version: 0.1.0
     engines: {node: '>=22.13.0'}
 
-  '@marshal/agent-runtime-extensions@file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-marshal-host-96.tgz':
-    resolution: {integrity: sha512-EWEusXhLiZ+a8fYjOlSKdd/Sl5qx9vU+Q+Ell6gthH1O5ephWWlQATBKTVyh8l0CrusSmWZoltL0z8D2o83Q7A==, tarball: file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-marshal-host-96.tgz}
+  '@marshal/agent-runtime-extensions@file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-bots.1.tgz':
+    resolution: {integrity: sha512-PEzfh+CbMM5qhJ2DR42sEig/b1iTqStAgyacpu1qRny7R0NW276Tw1uWNAiawdlZnk1xXtdPUk+AFALUm0BrSQ==, tarball: file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-bots.1.tgz}
     version: 0.1.0
     engines: {node: '>=22.13.0'}
 
@@ -1201,44 +1201,44 @@ packages:
 
 snapshots:
 
-  '@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.302':
+  '@anthropic-ai/claude-agent-sdk-darwin-arm64@0.3.354':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.302':
+  '@anthropic-ai/claude-agent-sdk-darwin-x64@0.3.354':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.302':
+  '@anthropic-ai/claude-agent-sdk-linux-arm64-musl@0.3.354':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.302':
+  '@anthropic-ai/claude-agent-sdk-linux-arm64@0.3.354':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.302':
+  '@anthropic-ai/claude-agent-sdk-linux-x64-musl@0.3.354':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-linux-x64@0.3.302':
+  '@anthropic-ai/claude-agent-sdk-linux-x64@0.3.354':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.302':
+  '@anthropic-ai/claude-agent-sdk-win32-arm64@0.3.354':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk-win32-x64@0.3.302':
+  '@anthropic-ai/claude-agent-sdk-win32-x64@0.3.354':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk@0.3.302(@anthropic-ai/sdk@1.8.0(zod@4.3.6))(@modelcontextprotocol/sdk@1.30.0(zod@4.3.6))(zod@4.3.6)':
+  '@anthropic-ai/claude-agent-sdk@0.3.354(@anthropic-ai/sdk@1.8.0(zod@4.3.6))(@modelcontextprotocol/sdk@1.30.0(zod@4.3.6))(zod@4.3.6)':
     dependencies:
       '@anthropic-ai/sdk': 1.8.0(zod@4.3.6)
       '@modelcontextprotocol/sdk': 1.30.0(zod@4.3.6)
       zod: 4.3.6
     optionalDependencies:
-      '@anthropic-ai/claude-agent-sdk-darwin-arm64': 0.3.302
-      '@anthropic-ai/claude-agent-sdk-darwin-x64': 0.3.302
-      '@anthropic-ai/claude-agent-sdk-linux-arm64': 0.3.302
-      '@anthropic-ai/claude-agent-sdk-linux-arm64-musl': 0.3.302
-      '@anthropic-ai/claude-agent-sdk-linux-x64': 0.3.302
-      '@anthropic-ai/claude-agent-sdk-linux-x64-musl': 0.3.302
-      '@anthropic-ai/claude-agent-sdk-win32-arm64': 0.3.302
-      '@anthropic-ai/claude-agent-sdk-win32-x64': 0.3.302
+      '@anthropic-ai/claude-agent-sdk-darwin-arm64': 0.3.354
+      '@anthropic-ai/claude-agent-sdk-darwin-x64': 0.3.354
+      '@anthropic-ai/claude-agent-sdk-linux-arm64': 0.3.354
+      '@anthropic-ai/claude-agent-sdk-linux-arm64-musl': 0.3.354
+      '@anthropic-ai/claude-agent-sdk-linux-x64': 0.3.354
+      '@anthropic-ai/claude-agent-sdk-linux-x64-musl': 0.3.354
+      '@anthropic-ai/claude-agent-sdk-win32-arm64': 0.3.354
+      '@anthropic-ai/claude-agent-sdk-win32-x64': 0.3.354
 
   '@anthropic-ai/sdk@1.8.0(zod@4.3.6)':
     dependencies:
@@ -1397,7 +1397,7 @@ snapshots:
     dependencies:
       '@marshal/agent-runtime-composer': file:vendor/packs/marshal-agent-runtime-composer-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-core': file:vendor/packs/marshal-agent-runtime-core-0.1.0-marshal-host-96.tgz
-      '@marshal/agent-runtime-extensions': file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-marshal-host-96.tgz
+      '@marshal/agent-runtime-extensions': file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-bots.1.tgz
       '@marshal/agent-runtime-provider-kit': file:vendor/packs/marshal-agent-runtime-provider-kit-0.1.0-marshal-host-96.tgz
 
   '@marshal/agent-runtime-composer@file:vendor/packs/marshal-agent-runtime-composer-0.1.0-marshal-host-96.tgz':
@@ -1423,7 +1423,7 @@ snapshots:
       '@marshal/agent-runtime-core': file:vendor/packs/marshal-agent-runtime-core-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-delegation': file:vendor/packs/marshal-agent-runtime-delegation-0.1.0-marshal-host-96.tgz
 
-  '@marshal/agent-runtime-extensions@file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-marshal-host-96.tgz':
+  '@marshal/agent-runtime-extensions@file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-bots.1.tgz':
     dependencies:
       '@marshal/agent-runtime-composer': file:vendor/packs/marshal-agent-runtime-composer-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-core': file:vendor/packs/marshal-agent-runtime-core-0.1.0-marshal-host-96.tgz
@@ -1435,7 +1435,7 @@ snapshots:
       '@marshal/agent-runtime-composer': file:vendor/packs/marshal-agent-runtime-composer-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-core': file:vendor/packs/marshal-agent-runtime-core-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-effects': file:vendor/packs/marshal-agent-runtime-effects-0.1.0-marshal-host-96.tgz
-      '@marshal/agent-runtime-extensions': file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-marshal-host-96.tgz
+      '@marshal/agent-runtime-extensions': file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-bots.1.tgz
       '@marshal/agent-runtime-manifest': file:vendor/packs/marshal-agent-runtime-manifest-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-permissions': file:vendor/packs/marshal-agent-runtime-permissions-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-provider-artifacts': file:vendor/packs/marshal-agent-runtime-provider-artifacts-0.1.0-marshal-host-96.tgz
@@ -1468,7 +1468,7 @@ snapshots:
     dependencies:
       '@marshal/agent-runtime-composer': file:vendor/packs/marshal-agent-runtime-composer-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-core': file:vendor/packs/marshal-agent-runtime-core-0.1.0-marshal-host-96.tgz
-      '@marshal/agent-runtime-extensions': file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-marshal-host-96.tgz
+      '@marshal/agent-runtime-extensions': file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-bots.1.tgz
       esbuild: 0.27.7
       typescript: 5.9.3
 
@@ -1508,7 +1508,7 @@ snapshots:
       '@marshal/agent-runtime-core': file:vendor/packs/marshal-agent-runtime-core-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-delegation': file:vendor/packs/marshal-agent-runtime-delegation-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-effects': file:vendor/packs/marshal-agent-runtime-effects-0.1.0-marshal-host-96.tgz
-      '@marshal/agent-runtime-extensions': file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-marshal-host-96.tgz
+      '@marshal/agent-runtime-extensions': file:vendor/packs/marshal-agent-runtime-extensions-0.1.0-bots.1.tgz
       '@marshal/agent-runtime-host': file:vendor/packs/marshal-agent-runtime-host-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-manifest': file:vendor/packs/marshal-agent-runtime-manifest-0.1.0-marshal-host-96.tgz
       '@marshal/agent-runtime-typescript': file:vendor/packs/marshal-agent-runtime-typescript-0.1.0-marshal-host-96.tgz

@@ -21,7 +21,7 @@ every query because `agent` names it. agent-sandbox's, for example
 {
   "version": 1,
   "agent": "@zyg/page-studio",
-  "model": "claude-opus-5-5",
+  "model": "claude-opus-5-6",
   "reasoningEffort": "xhigh",
   "kit": ["brain", "memory", "sessions"],
   "brain": { "index": "zyg", "auth": "service", "person": "${env:MARSHAL_BRAIN_PERSON}" },

@@ -1,0 +1,8 @@
+title: Probe slow
+description: Test only. Runs the slow agent by hand.
+triggers:
+  manual: true
+body:
+  extension:
+    id: "@zyg/databot-probe"
+    agent: slow

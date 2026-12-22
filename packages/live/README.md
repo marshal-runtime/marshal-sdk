@@ -1,0 +1,38 @@
+# @marshal/live-core
+
+One live voice and interface-control core for every surface: Marshal, Marley's site and calls, the Chrome extension, calls with bots, the browser engine and the Mac app.
+No dependencies. Runs in a page, an extension, Electron and Node. Each host vendors `src/`, as Marshal does with `packages/permissions`.
+
+| File | What it is |
+|---|---|
+| `mint.ts` (server) | makes a call and its one-use token; the key stays on the server |
+| `wire.ts` | Google's two Live protocols as one set of events (`gemini-live-duplex-1`, `gemini-4-live`) |
+| `line.ts`, `webrtc.ts` | one open line, over a WebSocket or WebRTC |
+| `web-audio.ts`, `note-card.ts` | microphone and voice in a page; words drawn for a model that takes no text mid-call |
+| `call.ts` | the whole call: state, tools, eyes, typing, reconnecting |
+| `driver.ts` | what an interface implements once to be driven |
+| `dom.ts` | that driver for any web page the code runs in |
+| `decide.ts` (server) | one typed decision: the next step on this screen |
+| `question.ts` (server) | reads that decision's question from a page or phone; every server uses it |
+| `hands.ts` | look, decide, gate, act; the person's own input always wins |
+| `reflex.ts` | acts on the person's words while they are still talking |
+
+## Why the reflex, and why it has its own ears
+
+The Live models call their tool 2.7 to 5.6 s after the person stops talking (`bench/reaction.ts`, 2026-12-22). The hands don't wait for that: each new piece of what the person says goes with the current
+screen to one fast decision (about 0.35 s), and a clear step is done at once. When the model's own `do` comes, the hands first ask whether that goal is already met, so nothing is done twice.
+
+The words come from a second, listen-only line (`gemini-3.5-transcribe-live`; mint with `ears: true`). The transcript of `gemini-live-duplex-1` loses words, a different few each time, and the hands acted on what was left.
+The ears had every word of our recordings, about 0.3 s behind the speech. Their last message is used only as the end of the sentence: its text was sometimes something nobody said. If the ears can't open, the call goes on
+with the voice model's transcript.
+
+A step that submits, sends, buys, deletes or publishes waits for the end of the words and for the host's `allowChange`, which refuses unless the host says otherwise.
+
+When the person takes back something already entered ("Add buy milk… no wait, oat milk"), the hands don't enter the new text next to the old one: the voice model's own call replaces it.
+
+## Benches
+
+- `bench/reaction.ts` times a tool call.
+- `bench/talk.ts` runs a whole call in a real Chrome on `bench/shop.html`, where the page reports its own changes.
+- `bench/decide.ts` asks the decisions alone, on written screens.
+- `bench/pace.ts <out> <label> bench/ears.json` replays nine recorded requests, with their real timing, against small simulated apps.

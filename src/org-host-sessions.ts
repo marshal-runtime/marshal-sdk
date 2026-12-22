@@ -40,7 +40,7 @@ interface AgentSummary {
   model?: string;
   reasoningEffort?: string;
   sessionId?: string;
-  usage?: { inputTokens?: number; outputTokens?: number; cachedInputTokens?: number; costUsd?: number };
+  usage?: { inputTokens?: number; outputTokens?: number; cachedInputTokens?: number; cacheWriteTokens?: number; costUsd?: number };
 }
 
 const WAIT_SLICE_MS = 300_000;
@@ -181,7 +181,7 @@ function recordOf(agent: AgentSummary, host: { id: string; kind: string }, runId
       inputTokens: usage.inputTokens ?? 0,
       outputTokens: usage.outputTokens ?? 0,
       cacheReadTokens: usage.cachedInputTokens ?? 0,
-      cacheWriteTokens: 0,
+      cacheWriteTokens: usage.cacheWriteTokens ?? 0,
       costUsd: usage.costUsd ?? 0,
       turns: 0,
     },

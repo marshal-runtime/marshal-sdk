@@ -124,12 +124,20 @@ export type AntigravityBridgeChild = Pick<
   "stdin" | "stdout" | "stderr" | "pid" | "exitCode" | "killed" | "kill" | "on" | "once"
 >;
 
+/** Starts the bridge's Python process; `child_process.spawn` unless a host runs it elsewhere (a cloud job). */
+export type AntigravitySpawnFunction = (
+  python: string,
+  args: readonly string[],
+  options: { cwd: string; env: NodeJS.ProcessEnv; stdio: ["pipe", "pipe", "pipe"]; windowsHide: boolean },
+) => ChildProcessWithoutNullStreams;
+
 export type AntigravityBridgeOptions =
   | {
       python: string;
       bridgePath: string;
       cwd: string;
       env: NodeJS.ProcessEnv;
+      spawnProcess?: AntigravitySpawnFunction;
     }
   /** A bridge process started elsewhere (AntigravityRemoteBridge.spawnBridge), e.g. bridge.py on another machine. */
   | { child: AntigravityBridgeChild; stopGraceMs?: number };
@@ -163,7 +171,7 @@ export class AntigravityBridge {
     this.child =
       "child" in options
         ? options.child
-        : spawn(options.python, ["-I", options.bridgePath], {
+        : (options.spawnProcess ?? spawn)(options.python, ["-I", options.bridgePath], {
             cwd: options.cwd,
             env: options.env,
             stdio: ["pipe", "pipe", "pipe"],

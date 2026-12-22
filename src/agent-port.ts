@@ -111,14 +111,59 @@ function toolsOption(profile: readonly string[] | undefined, launch: readonly st
   return tools ? { tools: [...tools] } : {};
 }
 
-/** `hooks` with one more PreToolUse callback, after the launch's own. */
-function withPreToolUse(hooks: Readonly<Record<string, unknown>> | undefined, callback: unknown): Record<string, unknown> {
-  const existing = Array.isArray(hooks?.PreToolUse) ? (hooks.PreToolUse as unknown[]) : [];
-  return { ...hooks, PreToolUse: [...existing, { hooks: [callback] }] };
+/** `hooks` with one more matcher for `event`, after the host's and the launch's own. */
+function withHook(
+  hooks: Readonly<Record<string, unknown>> | undefined,
+  event: string,
+  matcher: Record<string, unknown>,
+): Record<string, unknown> {
+  const existing = Array.isArray(hooks?.[event]) ? (hooks[event] as unknown[]) : hooks?.[event] === undefined ? [] : [hooks[event]];
+  return { ...hooks, [event]: [...existing, matcher] };
 }
 
 /** How a session's queued work ended: idle with the last turn's answer (none when it was cancelled), or failed. */
 export type SessionOutcome = { state: "idle"; reply?: string } | { state: "failed"; error: string };
+
+/**
+ * How a turn ended, from structure only: `completed` at a result that is not an error; `error` at an error result (max
+ * turns, max budget, an API error) or when the backend threw; `cancelled` when it was cut off (a cancel, a time limit).
+ */
+export type TurnOutcomeKind = "completed" | "cancelled" | "error";
+
+/** A turn's outcome with the backend result's own fields when it had a result: carried on `session.idle` / `session.failed`. */
+export interface TurnOutcome {
+  outcome: TurnOutcomeKind;
+  /** The result's subtype (`success`, `error_max_turns`, `error_max_budget_usd`, ...). */
+  subtype?: string;
+  /** The result's terminal reason (e.g. `api_error`), when the backend gave one. */
+  terminalReason?: string;
+  /** The HTTP status of the API error, when the backend gave one. */
+  apiErrorStatus?: number;
+}
+
+const OUTCOME_RANK: Record<TurnOutcomeKind, number> = { completed: 0, cancelled: 1, error: 2 };
+
+/** What `AgentPortOptions.beforeIdle` is told about the turn that is about to end. */
+export interface BeforeIdleTurn {
+  /**
+   * How the turn ended. On a Claude session the callback runs inside the turn (a Stop hook), where the model chose to
+   * stop: `{outcome: "completed"}`, without a result's fields yet.
+   */
+  outcome: TurnOutcome;
+  /** Continuations the host already asked for in this turn: 0 the first time. */
+  continuation: number;
+}
+
+/** The host's answer: the text the session continues with, or null to let it go idle. */
+export type BeforeIdleAnswer = { continueWith: string } | null;
+
+/**
+ * What `beforeIdle` did since the session last went idle, on the `session.idle` payload (absent when it is not
+ * configured or only answered null): `continued` the session kept going at least once, `failed` the callback threw
+ * or gave no text, `timeout` it did not answer within `beforeIdleTimeoutMs`, `ceiling` it asked to continue past
+ * `maxIdleContinuations`. The latest of these wins.
+ */
+export type BeforeIdleStatus = "continued" | "failed" | "timeout" | "ceiling";
 
 /** The slice of the Claude Agent SDK's `query` this port relies on; tests pass a fake. */
 export type QueryFn = (params: { prompt: unknown; options: Record<string, unknown> }) => AsyncIterable<
@@ -143,8 +188,18 @@ export interface AgentSummary {
   lastEventAt?: string;
   /** The tools, MCP servers and skills the backend reported for the session (observed, from its init event). */
   environment?: { tools: string[]; mcpServers: string[]; skills: string[] };
-  /** modelTurns: the backend's own count of model round trips (the SDK's num_turns), summed over turns. */
-  usage: { inputTokens: number; outputTokens: number; cachedInputTokens: number; costUsd: number; modelTurns?: number };
+  /**
+   * modelTurns: the backend's own count of model round trips (the SDK's num_turns), summed over turns.
+   * cacheWriteTokens: prompt-cache writes, billed apart from plain input; a caller that sums tokens or cost needs them.
+   */
+  usage: {
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens: number;
+    cacheWriteTokens: number;
+    costUsd: number;
+    modelTurns?: number;
+  };
 }
 
 /**
@@ -310,6 +365,21 @@ export interface AgentPortOptions {
   /** A session finished its queued work (`session.idle`) or stopped on an error (`session.failed`). */
   onSessionEvent?: (type: "session.idle" | "session.failed", payload: Record<string, unknown>) => void;
   /**
+   * Asked when a session is about to go idle after a turn: answer `{continueWith}` to keep it going, null to let it
+   * idle. The port never reads the text; what the host checks is its own (say, work the agent still has open).
+   * Claude sessions (`runtimeId` claude): a Stop hook added after the host's and the launch's hooks, which all still
+   * run; a continuation blocks the stop with the text as its reason, so the model goes on inside the same turn. Other
+   * runtimes: called after the turn's result when nothing else is queued; a continuation runs as the next turn, a
+   * message from the host (no sender line), and the session goes idle only after it. Not called for a cancelled turn.
+   * Fails open: a throw, an empty answer or no answer within `beforeIdleTimeoutMs` lets the session idle. What
+   * happened is on `session.idle` as `beforeIdle` (BeforeIdleStatus).
+   */
+  beforeIdle?: (session: SessionRecord, turn: BeforeIdleTurn) => Promise<BeforeIdleAnswer>;
+  /** Continuations `beforeIdle` may ask for per turn, whatever it answers; past it the session goes idle. Default 3. */
+  maxIdleContinuations?: number;
+  /** How long `beforeIdle` has to answer before the session goes idle anyway. Default 2000. */
+  beforeIdleTimeoutMs?: number;
+  /**
    * The host's launch options for a session, read at every turn, including turns of a session this process adopted
    * from an earlier run (whose own launch options are gone). Merged with the launch's own: hooks of both run (the
    * host's first, per event), `disallowedTools` is the union, `env`, `mcpServers` and `extraArgs` merge key by key with
@@ -415,6 +485,8 @@ interface QueuedMessage {
   id: string;
   /** The text the session reads (with the sender line when it came from someone else). */
   text: string;
+  /** A `beforeIdle` continuation (other runtimes): it does not start a new count of continuations. */
+  continuation?: boolean;
   from?: MessageSender;
   attachments: readonly string[];
   /** Called with the turn's answer, or undefined when the message was dropped, interrupted or failed. */
@@ -438,6 +510,16 @@ interface LiveAgent {
   newNativeSessionId?: string;
   /** The last turn's structured output (outputFormat). */
   structuredOutput?: unknown;
+  /** The outcome of the last turn that ran (set by the turn itself). */
+  lastOutcome?: TurnOutcome;
+  /** The running turn was aborted for an interrupting message: superseded, not cancelled. */
+  interrupted?: boolean;
+  /** `beforeIdle` continuations in the current turn. */
+  idleContinuations?: number;
+  /** What `beforeIdle` did since the session last went idle (reported on `session.idle`). */
+  beforeIdleStatus?: BeforeIdleStatus;
+  /** Counts cancels, so a continuation asked for before a cancel is not run after it. */
+  cancels?: number;
 }
 
 const IMAGE_TYPES: Record<string, string> = {
@@ -643,6 +725,7 @@ export class ClaudeAgentPort {
     }
     if (deliveryMode === "interrupt") {
       agent.queue.unshift(item);
+      if (agent.abort && !agent.abort.signal.aborted) agent.interrupted = true;
       agent.abort?.abort();
       return "started";
     }
@@ -666,7 +749,9 @@ export class ClaudeAgentPort {
 
   cancel(agentId: string): AgentSummary {
     const agent = this.agent(agentId);
+    agent.cancels = (agent.cancels ?? 0) + 1;
     dropQueue(agent);
+    agent.interrupted = false;
     agent.abort?.abort();
     const live = this.processes.get(agentId);
     if (live) this.closeProcess(live, "cancelled");
@@ -725,6 +810,7 @@ export class ClaudeAgentPort {
   /** Stops every session; resolves when their backends have exited. */
   async dispose(): Promise<void> {
     for (const agent of this.live.values()) {
+      agent.cancels = (agent.cancels ?? 0) + 1;
       dropQueue(agent);
       agent.abort?.abort();
     }
@@ -742,26 +828,43 @@ export class ClaudeAgentPort {
   /** Runs the given message and then every queued one; the session reads as running until the queue is empty. */
   private async drain(agent: LiveAgent, first: QueuedMessage): Promise<void> {
     let item: QueuedMessage | undefined = first;
+    // The worst outcome of the turns since the session last went idle: what `session.idle` / `session.failed` report.
+    let drained: TurnOutcome | undefined;
+    const merge = (outcome: TurnOutcome) => {
+      if (!drained || OUTCOME_RANK[outcome.outcome] > OUTCOME_RANK[drained.outcome]) drained = outcome;
+    };
+    agent.beforeIdleStatus = undefined;
     try {
       while (item !== undefined) {
         let reply: string | undefined;
+        agent.lastOutcome = undefined;
+        agent.interrupted = false;
+        if (!item.continuation) agent.idleContinuations = 0;
         try {
           reply = await this.turn(agent, item.text, item.attachments, item.from, item.id);
+          // A turn an interrupting message cut short is superseded by the turn that follows: it does not make the
+          // session's outcome cancelled (its cost still counts as unknown).
+          const { interrupted, lastOutcome } = agent as LiveAgent;
+          if (!(interrupted && lastOutcome?.outcome === "cancelled")) merge(lastOutcome ?? { outcome: "completed" });
+        } catch (error) {
+          // A turn that failed before it reached the backend (preparation, launch options) set no outcome of its own.
+          merge(agent.lastOutcome ?? { outcome: "error", subtype: "exception" });
+          throw error;
         } finally {
           agent.lastReply = reply;
           for (const waiter of item.waiters) waiter(reply);
         }
-        item = agent.queue.shift();
+        item = agent.queue.shift() ?? (await this.continuationOf(agent));
       }
       agent.running = false;
       const idle = this.options.store.update(agent.id, { state: "idle" });
-      this.announce("session.idle", idle);
+      this.announce("session.idle", idle, drained ?? { outcome: "completed" }, agent.beforeIdleStatus);
       this.settle(agent.id, { state: "idle", ...(agent.lastReply !== undefined ? { reply: agent.lastReply } : {}) });
     } catch (error) {
       dropQueue(agent);
       agent.running = false;
       const failed = this.options.store.update(agent.id, { state: "failed", lastError: errorText(error) });
-      this.announce("session.failed", failed);
+      this.announce("session.failed", failed, drained?.outcome === "error" ? drained : { outcome: "error", subtype: "exception" });
       this.settle(agent.id, { state: "failed", error: errorText(error) });
       throw error;
     } finally {
@@ -779,7 +882,91 @@ export class ClaudeAgentPort {
     }
   }
 
-  private announce(type: "session.idle" | "session.failed", session: SessionRecord): void {
+  /**
+   * Other runtimes: the session's queue ran dry after a turn, so `beforeIdle` decides whether it goes idle. A
+   * continuation becomes the next turn; a message queued meanwhile runs first.
+   */
+  private async continuationOf(agent: LiveAgent): Promise<QueuedMessage | undefined> {
+    if (!this.options.beforeIdle || this.claudeRuntime || agent.lastOutcome?.outcome === "cancelled") return undefined;
+    const cancels = agent.cancels ?? 0;
+    const text = await this.askBeforeIdle(agent, agent.lastOutcome ?? { outcome: "completed" });
+    if (text !== undefined && (agent.cancels ?? 0) === cancels) {
+      agent.queue.push({ id: randomUUID(), text, attachments: [], waiters: [], continuation: true });
+    }
+    return agent.queue.shift();
+  }
+
+  /**
+   * One `beforeIdle` call, bounded by its timeout and the per-turn ceiling: the text to continue with, or undefined
+   * to go idle. Records what happened on the agent for `session.idle`.
+   */
+  private async askBeforeIdle(agent: LiveAgent, outcome: TurnOutcome): Promise<string | undefined> {
+    const ask = this.options.beforeIdle;
+    if (!ask) return undefined;
+    const continuation = agent.idleContinuations ?? 0;
+    let timer: NodeJS.Timeout | undefined;
+    let answer: BeforeIdleAnswer | "timeout";
+    try {
+      answer = await Promise.race([
+        Promise.resolve().then(() => ask(this.session(agent.id), { outcome, continuation })),
+        new Promise<"timeout">((resolve) => {
+          timer = setTimeout(() => resolve("timeout"), this.options.beforeIdleTimeoutMs ?? 2000);
+        }),
+      ]);
+    } catch {
+      // Fail open: the throw is the host's to log; the session reports it as `beforeIdle: "failed"`.
+      agent.beforeIdleStatus = "failed";
+      return undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (answer === "timeout") {
+      agent.beforeIdleStatus = "timeout";
+      return undefined;
+    }
+    if (answer === null) return undefined;
+    if (typeof answer?.continueWith !== "string" || !answer.continueWith) {
+      agent.beforeIdleStatus = "failed";
+      return undefined;
+    }
+    if (continuation >= Math.max(0, this.options.maxIdleContinuations ?? 3)) {
+      agent.beforeIdleStatus = "ceiling";
+      return undefined;
+    }
+    agent.idleContinuations = continuation + 1;
+    agent.beforeIdleStatus = "continued";
+    return answer.continueWith;
+  }
+
+  /** Sessions of this port run on the Claude Agent SDK (hooks are the SDK's own). */
+  private get claudeRuntime(): boolean {
+    return (this.options.runtimeId ?? "claude") === "claude";
+  }
+
+  /**
+   * The Stop hook that asks `beforeIdle` on a Claude session. It reads the agent, not the turn, so a live process that
+   * keeps the hook it started with still counts each turn's continuations.
+   */
+  private beforeIdleHook(agent: LiveAgent): Record<string, unknown> {
+    const timeoutMs = this.options.beforeIdleTimeoutMs ?? 2000;
+    return {
+      // The SDK's own hook timeout (seconds) must not cut the callback off before the port's timeout does.
+      timeout: Math.ceil(timeoutMs / 1000) + 5,
+      hooks: [
+        async () => {
+          const reason = await this.askBeforeIdle(agent, { outcome: "completed" });
+          return reason === undefined ? {} : { decision: "block", reason };
+        },
+      ],
+    };
+  }
+
+  private announce(
+    type: "session.idle" | "session.failed",
+    session: SessionRecord,
+    outcome?: TurnOutcome,
+    beforeIdle?: BeforeIdleStatus,
+  ): void {
     try {
       this.options.onSessionEvent?.(type, {
         sessionId: session.id,
@@ -789,6 +976,8 @@ export class ClaudeAgentPort {
         ...(session.parentId ? { parentId: session.parentId } : {}),
         ...(session.launchedBy ? { launchedBy: session.launchedBy } : {}),
         ...(session.lastError ? { lastError: session.lastError } : {}),
+        ...(outcome ?? {}),
+        ...(beforeIdle ? { beforeIdle } : {}),
       });
     } catch (error) {
       this.options.log?.(`session event ${type} for ${session.id} failed: ${errorText(error)}`);
@@ -828,7 +1017,8 @@ export class ClaudeAgentPort {
     // A fork carries its parent's prompt, so it counts as the host's prompt when the text is the same.
     const surface = systemPrompt !== undefined && systemPrompt === hostPrompt && !launch.systemPromptPreset ? this.options.nativeTools : undefined;
     const disallowedTools = [...(surface?.disabled ?? []), ...(launch.disallowedTools ?? [])];
-    const hooks = surface ? withPreToolUse(launch.hooks, nativeSubagentHook(surface.subagentAllowlist)) : launch.hooks;
+    const policyHooks = surface ? withHook(launch.hooks, "PreToolUse", { hooks: [nativeSubagentHook(surface.subagentAllowlist)] }) : launch.hooks;
+    const hooks = this.options.beforeIdle && this.claudeRuntime ? withHook(policyHooks, "Stop", this.beforeIdleHook(agent)) : policyHooks;
     const permissionHandler = this.options.permissionHandler;
     const nativeSessionId = !session.native.sessionId && !session.native.forkOf ? agent.newNativeSessionId : undefined;
     const options: Record<string | symbol, unknown> = {
@@ -913,19 +1103,18 @@ export class ClaudeAgentPort {
       }
     } catch (error) {
       if (abort.signal.aborted) {
+        this.cutOff(agent, acc, "cancelled");
         store.appendMessage(agent.id, { role: "system", content: "Turn cancelled." });
         return undefined;
       }
+      this.cutOff(agent, acc, "error", "exception");
       store.appendMessage(agent.id, { role: "assistant", content: errorText(error), error: true });
       throw error;
     } finally {
       agent.abort = undefined;
     }
     if (ended) closeAfterResult(events, abort, (error) => this.options.log?.(`agent ${agent.id}: closing its stream after the result failed: ${errorText(error)}`));
-    else if (abort.signal.aborted) {
-      store.appendMessage(agent.id, { role: "system", content: "Turn cancelled." });
-      return undefined;
-    }
+    if (abort.signal.aborted) return this.cancelTurn(agent, acc);
     return this.finishTurn(agent, acc);
   }
 
@@ -945,6 +1134,7 @@ export class ClaudeAgentPort {
         this.options.log?.(`agent ${agent.id}: onEvent failed: ${errorText(error)}`);
       }
     }
+    acc.seen = true;
     // A streamed delta of a message still being written: proof the backend is working, not a record of the turn.
     if (event.type === "stream_event") {
       store.touch(agent.id);
@@ -954,12 +1144,21 @@ export class ClaudeAgentPort {
     if (event.type === "system" && event.subtype === "init" && typeof event.session_id === "string") {
       store.update(agent.id, { native: { ...this.session(agent.id).native, sessionId: event.session_id } });
       store.setEnvironment(agent.id, environmentOf(event));
-    } else if (event.type === "assistant" && !event.parent_tool_use_id) {
-      const text = textOf(event.message?.content);
-      if (text) acc.lastText = text;
+    } else if (event.type === "assistant") {
+      // One message arrives as several events with the same id; its latest usage counts once.
+      const usage = event.message?.usage;
+      if (usage && typeof usage === "object" && typeof event.message?.id === "string") (acc.partial ??= new Map()).set(event.message.id, usage);
+      if (!event.parent_tool_use_id) {
+        const text = textOf(event.message?.content);
+        if (text) acc.lastText = text;
+      }
     } else if (event.type === "result") {
       acc.final = typeof event.result === "string" && event.result ? event.result : acc.lastText;
       if (event.is_error) acc.failed = acc.final || String(event.subtype ?? "error");
+      acc.result = true;
+      if (typeof event.subtype === "string") acc.subtype = event.subtype;
+      if (typeof event.terminal_reason === "string") acc.terminalReason = event.terminal_reason;
+      if (typeof event.api_error_status === "number") acc.apiErrorStatus = event.api_error_status;
       if (event.structured_output !== undefined) agent.structuredOutput = event.structured_output;
       store.addUsage(agent.id, {
         inputTokens: num(event.usage?.input_tokens),
@@ -975,7 +1174,55 @@ export class ClaudeAgentPort {
     return false;
   }
 
+  /**
+   * A turn that ended without its result (cancelled, the backend threw, or the stream closed): the backend reported no
+   * usage or cost for it, so the tokens its streamed messages carried are added (at least what it used), and the turn
+   * counts as cost unknown. A turn the backend never answered at all cost nothing.
+   */
+  private cutOff(agent: LiveAgent, acc: TurnAccumulator, outcome: TurnOutcomeKind, subtype?: string): void {
+    agent.lastOutcome = { outcome, ...(subtype ? { subtype } : {}) };
+    if (!acc.seen) return;
+    const tokens = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+    for (const usage of acc.partial?.values() ?? []) {
+      tokens.inputTokens += num(usage.input_tokens);
+      tokens.outputTokens += num(usage.output_tokens);
+      tokens.cacheReadTokens += num(usage.cache_read_input_tokens);
+      tokens.cacheWriteTokens += num(usage.cache_creation_input_tokens);
+    }
+    try {
+      this.options.store.addUsage(agent.id, { ...tokens, costUnknownTurns: 1 });
+    } catch (error) {
+      this.options.log?.(`agent ${agent.id}: recording a cut-off turn's usage failed: ${errorText(error)}`);
+    }
+  }
+
+  /**
+   * The turn was aborted (cancel, time limit, an interrupting message). On abort the Agent SDK closes the process
+   * gracefully (stdin ended, ~2 s before SIGTERM), and the model may still answer and send its result in that window
+   * (E6, 2026-12-01): that result answers a cancelled turn, not a finished one. Its usage and cost are the backend's
+   * own, so they stand; only a turn without a result is cut off with its cost unknown.
+   */
+  private cancelTurn(agent: LiveAgent, acc: TurnAccumulator): undefined {
+    if (acc.result) {
+      agent.lastOutcome = { outcome: "cancelled" };
+      // What the model still said is kept for the reader (it is not the turn's answer: lastResult stays unset).
+      const late = acc.final ?? acc.lastText;
+      if (late) this.options.store.appendMessage(agent.id, { role: "assistant", content: late });
+    } else this.cutOff(agent, acc, "cancelled");
+    this.options.store.appendMessage(agent.id, { role: "system", content: "Turn cancelled." });
+    return undefined;
+  }
+
   private finishTurn(agent: LiveAgent, acc: TurnAccumulator): string {
+    if (!acc.result) this.cutOff(agent, acc, "error", "no_result");
+    else {
+      agent.lastOutcome = {
+        outcome: acc.failed !== undefined ? "error" : "completed",
+        ...(acc.subtype ? { subtype: acc.subtype } : {}),
+        ...(acc.terminalReason ? { terminalReason: acc.terminalReason } : {}),
+        ...(acc.apiErrorStatus !== undefined ? { apiErrorStatus: acc.apiErrorStatus } : {}),
+      };
+    }
     const content = acc.failed ?? acc.final ?? acc.lastText;
     agent.lastResult = content;
     this.options.store.appendMessage(agent.id, {
@@ -1050,9 +1297,11 @@ export class ClaudeAgentPort {
     } catch (error) {
       if (proc) this.closeProcess(proc, "turn failed");
       if (abort.signal.aborted) {
+        this.cutOff(agent, acc, "cancelled");
         store.appendMessage(agent.id, { role: "system", content: "Turn cancelled." });
         return undefined;
       }
+      this.cutOff(agent, acc, "error", "exception");
       store.appendMessage(agent.id, { role: "assistant", content: errorText(error), error: true });
       throw error;
     } finally {
@@ -1068,10 +1317,7 @@ export class ClaudeAgentPort {
         proc.idleTimer.unref?.();
       }
     }
-    if (abort.signal.aborted && acc.final === undefined) {
-      store.appendMessage(agent.id, { role: "system", content: "Turn cancelled." });
-      return undefined;
-    }
+    if (abort.signal.aborted) return this.cancelTurn(agent, acc);
     return this.finishTurn(agent, acc);
   }
 
@@ -1153,6 +1399,7 @@ export class ClaudeAgentPort {
         inputTokens: session.usage.inputTokens,
         outputTokens: session.usage.outputTokens,
         cachedInputTokens: session.usage.cacheReadTokens,
+        cacheWriteTokens: session.usage.cacheWriteTokens,
         costUsd: session.usage.costUsd,
         ...(session.usage.modelTurns ? { modelTurns: session.usage.modelTurns } : {}),
       },
@@ -1210,6 +1457,18 @@ interface TurnAccumulator {
   lastText: string;
   final?: string;
   failed?: string;
+  /** The turn reached its result event (its usage and cost are the result's). */
+  result?: boolean;
+  subtype?: string;
+  terminalReason?: string;
+  apiErrorStatus?: number;
+  /**
+   * The latest usage of each streamed assistant message, by message id: what a turn cut off before its result used.
+   * A lower bound: an assistant event carries the usage at its message's start, not the final output count.
+   */
+  partial?: Map<string, Record<string, unknown>>;
+  /** The backend sent at least one event: a turn cut off after this may have cost something nobody reported. */
+  seen?: boolean;
 }
 
 type HookMatchers = Readonly<Record<string, unknown>>;

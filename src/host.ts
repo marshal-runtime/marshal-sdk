@@ -63,7 +63,7 @@ import { hostToolOf, refusedHostTool, remoteEmbedderToolSet, remoteExecNote, rem
 
 const HARNESS_ID = "marshal-sdk";
 const SDK_VERSION = "0.0.1";
-const DEFAULT_MODEL = "claude-opus-5-5";
+const DEFAULT_MODEL = "claude-opus-5-6";
 const SESSIONS_DIRECTORY = "sessions";
 const AUTOMATIONS_DIRECTORY = "automations";
 const PRIVATE_DIRECTORY = "runtime-private";
@@ -307,6 +307,12 @@ export interface MarshalHostAutomationOptions {
   inputFor?: HostAutomationsOptions["inputFor"];
   /** The session label naming an automation's tenant (default "tenant"; Marley uses "brand"). */
   tenantLabel?: string;
+  /** A durable record of fires and runs (fire and run rows with the automation's labels). Default: none. */
+  ledger?: HostAutomationsOptions["ledger"];
+  /** The `host` field of ledger rows. Default: the host id. */
+  ledgerHost?: string;
+  /** Read sessions' structured outcomes: a cut-off or error run is failed (HostAutomationsOptions.outcomeAware). Default false. */
+  outcomeAware?: boolean;
 }
 
 export interface MarshalHostLinkOptions {
@@ -341,7 +347,7 @@ export interface MarshalHost {
   /** Call one runtime capability the way an agent would, and return its output. */
   invoke<T = unknown>(capability: string, input?: unknown, timeoutMs?: number): Promise<T>;
   /** Search the runtime's capabilities and skills, as a session sees them (its agent profile's extension scope applies) when `sessionId` is given. */
-  search(query: string, limit?: number, sessionId?: string): Promise<unknown>;
+  search(query: string, limit?: number, sessionId?: string, options?: { name?: string; detail?: "summary" | "full" }): Promise<unknown>;
   /** Read a runtime resource (an extension skill `skill://<identity>/<name>`, its references, extension docs). */
   readResource(uri: string, sessionId?: string): Promise<{ uri: string; mimeType?: string; text?: string }>;
   /** Skills the installed extensions declare (`skill:` catalog contributions). */
@@ -587,6 +593,9 @@ export async function createMarshalHost(options: MarshalHostOptions): Promise<Ma
     ...(options.automations?.timezoneFor ? { timezoneFor: options.automations.timezoneFor } : {}),
     ...(options.automations?.inputFor ? { inputFor: options.automations.inputFor } : {}),
     ...(options.automations?.tenantLabel ? { tenantLabel: options.automations.tenantLabel } : {}),
+    ...(options.automations?.ledger ? { ledger: options.automations.ledger } : {}),
+    ...(options.automations?.ledgerHost ? { ledgerHost: options.automations.ledgerHost } : {}),
+    ...(options.automations?.outcomeAware ? { outcomeAware: true } : {}),
     log,
   });
   const hostAutomations = automations;
@@ -904,8 +913,8 @@ export async function createMarshalHost(options: MarshalHostOptions): Promise<Ma
   brainInvoke = (capability, input) => invoke(capability, input);
   if (kit?.publishes) publisher = new SessionPublisher((sessionId) => invoke("sessions.share", { sessionId }), log);
   if (kit?.parts.has("brain")) void brainReady(invoke, log);
-  const search = async (query: string, limit = 10, sessionId?: string): Promise<unknown> => {
-    const result = (await (sessionId ? adapterFor(sessionId) : hostAdapter).callTool("runtime_search", { query, limit }, undefined as never)) as {
+  const search = async (query: string, limit = 10, sessionId?: string, searchOptions?: { name?: string; detail?: "summary" | "full" }): Promise<unknown> => {
+    const result = (await (sessionId ? adapterFor(sessionId) : hostAdapter).callTool("runtime_search", { query, limit, ...searchOptions }, undefined as never)) as {
       structuredContent?: unknown;
     };
     return result.structuredContent;
