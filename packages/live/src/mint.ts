@@ -68,6 +68,8 @@ export async function mintLiveCall(gateway: LiveGateway, setup: LiveSetup, fetch
     if (!response.ok) throw new LiveMintError(stage, response.status, (await response.text().catch(() => "")).slice(0, 300));
     return (await response.json()) as Record<string, unknown>;
   };
+  // As a duplex call's create-time input, an opening that says to speak first was often followed by 10 s to over 40 s of silence (bench/greeting.ts).
+  const instructions = setup.opening?.trim() ? `${setup.instructions}\n\n${setup.opening}` : setup.instructions;
   const rates = { inputRate: 16_000, outputRate: 24_000 };
   // The call is worth having without them, so a refusal is told and not thrown.
   const ears: Promise<Pick<LiveTicket, "ears" | "earsRefused">> = !setup.ears
@@ -87,10 +89,9 @@ export async function mintLiveCall(gateway: LiveGateway, setup: LiveSetup, fetch
         model,
         input_mode: "silent",
         store: false,
-        system_instruction: setup.instructions,
+        system_instruction: instructions,
         ...(setup.tools.length ? { tools: setup.tools.map((tool) => ({ type: "function", ...tool })) } : {}),
         generation_config: { speech_config: [{ voice }], thinking_level: setup.thinking ?? "low" },
-        ...(setup.opening?.trim() ? { input: [{ type: "text", text: setup.opening }] } : {}),
       },
       "create",
     );
@@ -112,7 +113,7 @@ export async function mintLiveCall(gateway: LiveGateway, setup: LiveSetup, fetch
           speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } },
           ...(setup.thinking ? { thinkingConfig: { thinkingLevel: setup.thinking.toUpperCase() } } : {}),
         },
-        systemInstruction: { parts: [{ text: setup.opening?.trim() ? `${setup.instructions}\n\n${setup.opening}` : setup.instructions }] },
+        systemInstruction: { parts: [{ text: instructions }] },
         ...(setup.tools.length ? { tools: [{ functionDeclarations: setup.tools.map((tool) => upperTypes(tool)) }] } : {}),
         inputAudioTranscription: {},
         outputAudioTranscription: {},
