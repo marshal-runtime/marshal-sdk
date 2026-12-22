@@ -1,0 +1,260 @@
+/**
+ * The hands: look, decide one step, pass the gate, act, look again. Used for a goal the voice model hands over (`run`) and, through reflex.ts, for the
+ * person's own words as they say them. One pair of hands per interface: two pieces of work never press at the same time, the person's own mouse and
+ * keyboard always come first, and a stop or a change of mind takes effect before the next press.
+ */
+import type { DecideStep, StepAnswer } from "./decide.js";
+import { stepWords, THEIR_WORDS, type Driver, type Look, type Step } from "./driver.js";
+
+export interface HandsValue {
+  readonly name: string;
+  readonly about: string;
+  readonly text: string;
+}
+
+export interface HandsStep {
+  readonly did: string;
+  readonly by: "goal" | "heard";
+  readonly at: number;
+  /** The text it wrote. */
+  readonly wrote?: string;
+}
+
+export interface HandsResult {
+  readonly state: "done" | "theirs" | "needs_ok" | "unsure" | "stopped" | "failed" | "budget";
+  readonly steps: readonly string[];
+  readonly note?: string;
+  readonly screen: { readonly title: string; readonly url: string; readonly text: string };
+}
+
+export interface HandsOptions {
+  readonly driver: Driver;
+  readonly decide: DecideStep;
+  /**
+   * Asked before a step that may submit, send, buy, delete or publish. Defaults to refusing, so a host that forgets it gets hands that ask.
+   * `words` is what the step is for; `asked` the chance that the person's own words asked for this very change (0 for a goal of the voice model's).
+   */
+  readonly allowChange?: (step: Step, look: Look, words: string, asked: number) => boolean | Promise<boolean>;
+  readonly onStep?: (step: HandsStep) => void;
+  readonly now?: () => number;
+}
+
+const MAX_STEPS = 14;
+const MAX_MS = 60_000;
+const MIN_CONFIDENCE = 0.3;
+/** From here on a goal counts as met before anything is done for it. */
+const SETTLED_FROM = 0.5;
+/** How many of the last steps the next piece of work is told of. */
+const LATELY = 6;
+/** At or above this chance that a step changes something, the gate is asked. */
+export const CHANGES_FROM = 0.3;
+/** For allowChange: a change goes ahead when the person's own finished words clearly asked for it, and otherwise waits for their yes. */
+export const whenTheyAsked = (_step: Step, _look: Look, _words: string, asked: number): boolean => asked >= 0.9;
+/** How long the hands stay off after the person's own last input. */
+const PERSON_QUIET_MS = 1_200;
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+export class Hands {
+  private readonly now: () => number;
+  private readonly stopListening: (() => void) | undefined;
+  private running: AbortController | undefined;
+  private lock: Promise<unknown> = Promise.resolve();
+  private personAt = -Infinity;
+  /** What the person said since the goal started, by utterance: more words of one sentence replace its earlier ones. */
+  private readonly steering = new Map<number, string>();
+  private steers = 0;
+  /** A held engine's current try, ended by a change of mind. */
+  private attempt: AbortController | undefined;
+  /** The goal being carried out now, for words said meanwhile to be judged against. */
+  goal: string | undefined;
+  /** Everything done on this call, for a decision to know what is already taken care of. */
+  readonly history: HandsStep[] = [];
+
+  constructor(readonly options: HandsOptions) {
+    this.now = options.now ?? Date.now;
+    this.stopListening = options.driver.onPersonInput?.(() => {
+      this.personAt = this.now();
+    });
+  }
+
+  /** One at a time: whoever holds this may look and press. */
+  exclusive<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.lock.then(work, work);
+    // oxlint-disable-next-line zygstinct/no-swallowed-catch -- the failure goes to whoever awaits next (returned below); the lock only needs to open for the next piece of work
+    this.lock = next.catch(() => undefined);
+    return next;
+  }
+
+  /** Waits until the person has let go of the mouse and keyboard. True when they had been using them. */
+  async yieldToPerson(signal?: AbortSignal): Promise<boolean> {
+    let yielded = false;
+    while (!signal?.aborted && this.now() - this.personAt < PERSON_QUIET_MS) {
+      yielded = true;
+      await sleep(100);
+    }
+    return yielded;
+  }
+
+  /** Gates and performs one decided step. */
+  async perform(answer: StepAnswer, look: Look, words: string, by: HandsStep["by"], text?: string, signal?: AbortSignal): Promise<"acted" | "needs_ok" | "stopped" | { error: string }> {
+    const { step } = answer;
+    if (!step) return { error: "There was no step to do." };
+    if (answer.changes >= CHANGES_FROM && !(await (this.options.allowChange?.(step, look, words, by === "heard" ? (answer.asked ?? 0) : 0) ?? false))) return "needs_ok";
+    if (signal?.aborted) return "stopped";
+    const outcome = await this.options.driver.act(step, text, signal);
+    if (!outcome.ok) return { error: outcome.error ?? "The press did not go through." };
+    const done: HandsStep = { did: stepWords(step, look, text), by, at: this.now(), ...(text ? { wrote: text } : {}) };
+    this.history.push(done);
+    this.options.onStep?.(done);
+    return "acted";
+  }
+
+  /**
+   * What was done lately, for the next piece of work to know. A transcript can lose the end of what was said: a text that is only the beginning of one of these
+   * values was written before all of it came, and is not done. A decision knows a value by its name only, so it is told
+   * which of them were written and which were not.
+   */
+  doneLately(values: readonly { readonly name: string; readonly text: string }[] = [], last = LATELY): string[] {
+    const plain = (text: string) => text.toLowerCase().replace(/\s+/g, "");
+    const lately = this.history.slice(-last);
+    const unwritten = values.filter(({ text }) => !lately.some(({ wrote }) => wrote && plain(wrote) === plain(text)));
+    const steps = lately.map(({ did, wrote }) => {
+      const same = wrote && values.find(({ text }) => plain(text) === plain(wrote));
+      if (same) return `${did}, which is the value ${same.name}`;
+      const whole = wrote && values.find(({ text }) => text.toLowerCase().startsWith(`${wrote.toLowerCase()} `));
+      return whole ? `${did}, but that is only the beginning of ${whole.name}, which still has to be written there in full` : did;
+    });
+    return steps.length && unwritten.length ? [...steps, `not written yet: ${unwritten.map(({ name }) => `the value ${name}`).join(", ")}`] : steps;
+  }
+
+  /**
+   * Whether what was done as they spoke already meets a goal the voice model hands over a moment later. For a host whose own engine carries goals out, asked
+   * within `hold`: an engine that starts on a met goal does it a second time, and ticks off what was just ticked. The loop here asks this with its first step.
+   */
+  async settled(goal: string, values: readonly HandsValue[] = [], signal?: AbortSignal): Promise<boolean> {
+    if (!this.history.slice(-LATELY).some(({ by }) => by === "heard")) return false;
+    const look = await this.options.driver.look(signal);
+    const answer = await this.options.decide({ from: "goal", words: goal, done: this.doneLately(values), values: values.map(({ name, about }) => ({ name, about })), look }, signal);
+    return answer.next === "done" && answer.confidence >= SETTLED_FROM;
+  }
+
+  /** A change of mind while a goal runs ("no, the other one"): the next decision reads it, and one already being made is dropped. */
+  steer(words: string, utterance = -1): boolean {
+    if (!this.running) return false;
+    this.steering.set(utterance, words);
+    this.steers += 1;
+    this.attempt?.abort();
+    return true;
+  }
+
+  private wordsNow(goal: string): string {
+    return this.steering.size ? `${goal}. They have since said: ${[...this.steering.values()].join(" ")}` : goal;
+  }
+
+  stop(): void {
+    this.running?.abort();
+  }
+
+  dispose(): void {
+    this.stop();
+    this.stopListening?.();
+  }
+
+  run(goal: string, values: readonly HandsValue[] = [], signal?: AbortSignal): Promise<HandsResult> {
+    return this.own(goal, (own) => this.loop(goal, values, own), signal);
+  }
+
+  /**
+   * Keeps the hands for one goal while a host's own engine carries it out, so the two never press at once. The person's words are judged against the goal
+   * meanwhile: a stop ends `work` through its signal, and a change of mind ends it and starts it again with what they said added to `words`.
+   */
+  hold<T>(goal: string, work: (words: string, signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    return this.own(
+      goal,
+      async (own) => {
+        for (;;) {
+          const attempt = new AbortController();
+          const stop = () => attempt.abort();
+          own.addEventListener("abort", stop, { once: true });
+          if (own.aborted) stop();
+          this.attempt = attempt;
+          const steered = this.steers;
+          try {
+            const result = await work(this.wordsNow(goal), attempt.signal);
+            if (own.aborted || steered === this.steers) return result;
+          } finally {
+            this.attempt = undefined;
+            own.removeEventListener("abort", stop);
+          }
+        }
+      },
+      signal,
+    );
+  }
+
+  private own<T>(goal: string, work: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    return this.exclusive(async () => {
+      const own = new AbortController();
+      const stop = () => own.abort();
+      signal?.addEventListener("abort", stop, { once: true });
+      if (signal?.aborted) own.abort();
+      this.running = own;
+      this.steering.clear();
+      this.goal = goal;
+      try {
+        return await work(own.signal);
+      } finally {
+        signal?.removeEventListener("abort", stop);
+        this.running = undefined;
+        this.goal = undefined;
+      }
+    });
+  }
+
+  private async loop(goal: string, values: readonly HandsValue[], signal: AbortSignal): Promise<HandsResult> {
+    const { driver, decide } = this.options;
+    const startedAt = this.now();
+    const steps: string[] = [];
+    // The reflex may have done part of this already: the goal's first decision has to know.
+    const before = Math.min(this.history.length, LATELY);
+    let look = await driver.look(signal);
+    const end = (state: HandsResult["state"], note?: string): HandsResult => ({ state, steps, ...(note ? { note } : {}), screen: { title: look.title, url: look.url, text: look.text.slice(0, 1_200) } });
+    let unsure = 0;
+    for (let count = 0; count < MAX_STEPS; count += 1) {
+      if (signal.aborted) return end("stopped");
+      if (this.now() - startedAt > MAX_MS) return end("budget");
+      if (await this.yieldToPerson(signal)) look = await driver.look(signal);
+      const steered = this.steers;
+      const words = this.wordsNow(goal);
+      let answer: StepAnswer;
+      try {
+        answer = await decide({ from: "goal", words, done: this.doneLately(values, before + steps.length), values: values.map(({ name, about }) => ({ name, about })), look }, signal);
+      } catch (error) {
+        return signal.aborted ? end("stopped") : end("failed", error instanceof Error ? error.message : "The decision failed.");
+      }
+      // Decided before the change of mind, or before the person took over: decide again on what is there now.
+      if (steered !== this.steers || this.now() - this.personAt < PERSON_QUIET_MS) continue;
+      if (answer.next === "done") return end("done");
+      if (answer.next === "theirs") return end("theirs");
+      if (answer.next === "wait" || answer.confidence < MIN_CONFIDENCE) {
+        unsure += 1;
+        if (unsure > 3) return end("unsure", answer.step ? `Not sure enough to ${stepWords(answer.step, look)}.` : undefined);
+        await sleep(250);
+        look = await driver.look(signal);
+        continue;
+      }
+      unsure = 0;
+      const { step } = answer;
+      const written = step?.kind === "type" || (step?.kind === "gesture" && step.gesture === "set_value") ? step.value : undefined;
+      const text = written === THEIR_WORDS ? answer.text : values.find((value) => value.name === written)?.text;
+      const outcome = await this.perform(answer, look, words, "goal", text, signal);
+      if (outcome === "stopped") return end("stopped");
+      if (outcome === "needs_ok") return end("needs_ok", answer.step ? `Not done yet, it needs their yes: ${stepWords(answer.step, look)}` : undefined);
+      if (typeof outcome === "object") return end("failed", outcome.error);
+      steps.push(this.history[this.history.length - 1]?.did ?? "");
+      look = await driver.look(signal);
+    }
+    return end("budget");
+  }
+}
