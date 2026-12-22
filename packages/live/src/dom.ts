@@ -21,6 +21,7 @@ const QUIET_MS = 60;
 const STOP_WITHIN_MS = 1_000;
 /** What is open on top of the page: listed first, since a menu or dialog is added at the very end of it. */
 const ON_TOP = 'dialog[open],[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"],[popover]';
+const TICKS = 'input[type="checkbox"],input[type="radio"]';
 const HIDDEN = '[aria-hidden="true"],[inert]';
 
 const clean = (value: string | null | undefined, max = 90): string => (value ?? "").replace(/\s+/g, " ").trim().slice(0, max);
@@ -45,6 +46,9 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
     if (box.width < 2 || box.height < 2 || box.bottom < 0 || box.top > view.innerHeight || box.right < 0 || box.left > view.innerWidth) return false;
     return element.checkVisibility?.({ opacityProperty: true, visibilityProperty: true } as CheckVisibilityOptions) ?? true;
   };
+  /** A styled checkbox keeps the real input see-through (or a pixel wide) next to the drawing or label the person sees. */
+  const drawn = (element: Element): boolean =>
+    element.matches(TICKS) && ([...((element as HTMLInputElement).labels ?? [])].some(visible) || (view.getComputedStyle(element).opacity === "0" && element.parentElement !== null && visible(element.parentElement)));
   const labelOf = (element: Element): string => {
     const by = element.getAttribute("aria-labelledby");
     const input = element as HTMLInputElement;
@@ -54,6 +58,7 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
       clean(Array.from(input.labels ?? []).map((label) => (label.textContent ?? "").replace(element.textContent ?? "", "")).join(" ")) ||
       (element.matches("input,select,textarea") ? clean(input.placeholder) || clean(input.name) : clean(element.textContent)) ||
       clean(element.getAttribute("title")) ||
+      (element.matches(TICKS) ? clean(element.closest('li,tr,[role="row"],[role="listitem"]')?.textContent) : "") ||
       clean(element.querySelector("img[alt]")?.getAttribute("alt"))
     );
   };
@@ -64,7 +69,7 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
     const takesText = tag === "textarea" || (element as HTMLElement).isContentEditable || (tag === "input" && !BUTTON_INPUTS.has(type));
     const secret = type === "password" || input.autocomplete === "one-time-code";
     const state = [
-      input.checked === true || element.getAttribute("aria-checked") === "true" ? "checked" : "",
+      input.checked === true || element.getAttribute("aria-checked") === "true" ? "checked" : type === "checkbox" ? "not checked" : "",
       element.getAttribute("aria-selected") === "true" || element.getAttribute("aria-current") ? "current" : "",
       element.getAttribute("aria-expanded") === "true" ? "open" : "",
     ].filter(Boolean).join(", ");
@@ -153,7 +158,7 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
       const top = within ? [] : found.filter((element) => element.closest(ON_TOP));
       for (const element of new Set([...top, ...found])) {
         if (controls.length >= MAX_CONTROLS) break;
-        if (ignored(element) || element.closest(HIDDEN) || (element as HTMLInputElement).disabled || element.getAttribute("aria-disabled") === "true" || !visible(element)) continue;
+        if (ignored(element) || element.closest(HIDDEN) || (element as HTMLInputElement).disabled || element.getAttribute("aria-disabled") === "true" || !(visible(element) || drawn(element))) continue;
         const control = describe(element);
         if (control.label || control.value) controls.push(control);
       }

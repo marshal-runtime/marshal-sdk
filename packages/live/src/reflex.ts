@@ -5,7 +5,7 @@
  * voice model keeps the talk; when its own tool call comes, the hands see the step in their history and answer that it is done.
  *
  * A step that submits, sends, buys, deletes or publishes is never done on half a sentence: it waits for the end of the words and the host's gate. So does
- * writing what they say, which is not all said yet.
+ * writing what they say, until they have gone on to something else after it: that part is then said in full, and is written while they talk.
  *
  * While the hands carry out a goal, the words are judged against it instead: they stop it, steer it, or have nothing to do with it.
  */
@@ -25,6 +25,9 @@ export interface ReflexOptions {
 }
 
 const MIN_CONFIDENCE = 0.6;
+/** For a harmless step once they have stopped talking and surely asked for something: with two fields to fill, either may come first, and each gets half the share. */
+const MIN_CONFIDENCE_ASKED = 0.5;
+const SURELY_ASKS = 0.9;
 /** For a step that changes something: whether they ordered a change says nothing about which button is the right one. */
 const MIN_CONFIDENCE_CHANGES = 0.85;
 const FINISHED_AFTER_MS = 650;
@@ -121,9 +124,10 @@ export class Reflex {
             return false;
           }
           this.options.onDecision?.(answer, words, finished);
-          if (answer.next !== "act" || !answer.step || answer.confidence < (this.options.minConfidence ?? MIN_CONFIDENCE)) return false;
+          const sure = this.options.minConfidence ?? (finished && answer.changes < CHANGES_FROM && (answer.asks ?? 0) >= SURELY_ASKS ? MIN_CONFIDENCE_ASKED : MIN_CONFIDENCE);
+          if (answer.next !== "act" || !answer.step || answer.confidence < sure) return false;
           const dictated = answer.step.kind === "type" && answer.step.value === THEIR_WORDS;
-          if (!finished && (dictated || answer.changes >= CHANGES_FROM)) {
+          if (!finished && ((dictated && !answer.said) || answer.changes >= CHANGES_FROM)) {
             this.held = { words, screen, answer };
             return false;
           }
@@ -131,6 +135,10 @@ export class Reflex {
           const outcome = await hands.perform(answer, look, words, "heard", answer.text, deciding.signal);
           if (outcome !== "acted") return false;
           this.done.push(hands.history[hands.history.length - 1]?.did ?? "");
+          if (dictated && answer.enter && answer.step.kind === "type") {
+            const entered = await hands.perform({ next: "act", step: { kind: "submit", ref: answer.step.ref }, confidence: answer.confidence, changes: 0, ms: 0 }, look, words, "heard", undefined, deciding.signal);
+            if (entered === "acted") this.done.push(hands.history[hands.history.length - 1]?.did ?? "");
+          }
           return true;
         });
         // One step done: the same words may ask for another.

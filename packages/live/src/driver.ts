@@ -62,8 +62,8 @@ export interface Driver {
   onStop?(listener: () => void): () => void;
 }
 
-/** A step in the words a person would use, for the history a decision reads and the line on screen. */
-export function stepWords(step: Step, look: Look): string {
+/** A step in the words a person would use, for the history a decision reads and the line on screen. `text` is what the person dictated. */
+export function stepWords(step: Step, look: Look, text?: string): string {
   const name = "ref" in step && step.ref ? (look.controls.find((control) => control.ref === step.ref)?.label ?? "it") : "";
   switch (step.kind) {
     case "click":
@@ -71,7 +71,7 @@ export function stepWords(step: Step, look: Look): string {
     case "select":
       return `chose "${step.option}" in "${name}"`;
     case "type":
-      return `wrote ${step.value} in "${name}"`;
+      return `wrote ${text && step.value === THEIR_WORDS ? `"${text}"` : step.value} in "${name}"`;
     case "submit":
       return `pressed Enter in "${name}"`;
     case "scroll":

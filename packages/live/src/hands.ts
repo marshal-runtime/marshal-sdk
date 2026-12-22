@@ -98,7 +98,7 @@ export class Hands {
     if (signal?.aborted) return "stopped";
     const outcome = await this.options.driver.act(step, text, signal);
     if (!outcome.ok) return { error: outcome.error ?? "The press did not go through." };
-    const done: HandsStep = { did: stepWords(step, look), by, at: this.now() };
+    const done: HandsStep = { did: stepWords(step, look, text), by, at: this.now() };
     this.history.push(done);
     this.options.onStep?.(done);
     return "acted";
