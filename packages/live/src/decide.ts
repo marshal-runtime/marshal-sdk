@@ -123,7 +123,8 @@ const GONE_FROM = 0.5;
 const goneOf = (said: string, text: string): string => `The person said: "${said}". Did they take back "${text}" while speaking, by calling it off or by correcting it to something else, so that it is not to be done any more?`;
 const ASKS = "Are the person's words a request to do something on this screen now, or their answer to what the screen asks them? No when they talk about something, ask the assistant a question, or give the assistant work to do elsewhere.";
 
-const WHOLE = "Has the person said what they are asking for to its end? No while their last words leave something open: a sentence broken off, a name or a text that may still go on, or a word that another has to follow. They may pause in the middle.";
+const WHOLE =
+  "Do the person's words so far end where a request ends, so that the last thing they asked for can be done as it was said? Whether they go on to ask for more does not matter. No when the last sentence is broken off and something in it is still to come.";
 
 const ASKED = "Did the person just give an order that changes something: send it, place it, pay it, delete it, publish it, turn it on or off, or the like? Yes when their words tell you to do it, however short they are. No when they mention it, ask about it, plan it, wonder aloud, or say not to.";
 
