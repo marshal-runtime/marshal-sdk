@@ -9,7 +9,7 @@
  *
  * While the hands carry out a goal, the words are judged against it instead: they stop it, steer it, or have nothing to do with it.
  */
-import type { StepAnswer } from "./decide.js";
+import { SAYS, type StepAnswer } from "./decide.js";
 import { THEIR_WORDS } from "./driver.js";
 import { CHANGES_FROM, type Hands } from "./hands.js";
 
@@ -34,8 +34,6 @@ const FINISHED_AFTER_MS = 650;
 /** Words this soon after a pause go on with the same request: people stop to breathe, and a transcript stalls, in the middle of a sentence. */
 const SAME_TALK_MS = 4_000;
 const MAX_STEPS = 12;
-/** Anything but punctuation. */
-const SAYS = /[\p{L}\p{N}]/u;
 
 export class Reflex {
   private words = "";

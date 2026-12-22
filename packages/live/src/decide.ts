@@ -63,6 +63,8 @@ const WRITE_FROM = 0.5;
 /** Now and then an answer takes three times as long as usual. From here on the same is asked once more, and the first of the two to come is taken. */
 const LATE_MS = 900;
 const LATE_TEXT_MS = 1_700;
+/** Anything but punctuation. */
+export const SAYS = /[\p{L}\p{N}]/u;
 /** From here on it is settled that they want something done here, and only what to write may still be open. */
 const SURELY_ASKS = 0.9;
 
@@ -203,6 +205,8 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
     const written = JSON.parse(body.choices?.[0]?.message?.content || "{}") as { text?: string; rest?: string; after?: StepAnswer["after"]; enter?: string };
     // Copied words that are not the end of what they said are no use: then nothing is known to be left.
     const rest = written.rest?.trim() && words.trim().endsWith(written.rest.trim()) ? written.rest.trim() : undefined;
+    // When everything they said comes after the text, the text is not from these words: it was written before, and there is nothing new to write.
+    if (rest && !SAYS.test(words.trim().slice(0, -rest.length))) return {};
     // Words after it mean it was said in full, whatever unfinished thing they have gone on to.
     const after = rest && written.after !== "taking_it_back" ? "something_else" : written.after;
     return { text: written.text?.trim() ?? "", ...(rest ? { rest } : {}), ...(after ? { after } : {}), enter: written.enter === "adds_or_finds" };
@@ -271,7 +275,7 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
     if (!wanted || field.ref !== likely?.ref) unwanted.abort();
     const written = !wanted ? undefined : early && field.ref === likely?.ref ? await early : await write(question, field, signal);
     return {
-      next: offer ? "act" : best.value === "done" || best.value === "theirs" ? best.value : "wait",
+      next: offer ? (wanted && !written?.text ? "wait" : "act") : best.value === "done" || best.value === "theirs" ? best.value : "wait",
       ...(step ? { step } : {}),
       ...(written?.text ? written : {}),
       confidence,
