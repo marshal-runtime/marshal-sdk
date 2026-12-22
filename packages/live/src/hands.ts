@@ -205,8 +205,9 @@ export class Hands {
     this.stopListening?.();
   }
 
-  run(goal: string, values: readonly HandsValue[] = [], signal?: AbortSignal): Promise<HandsResult> {
-    return this.own(goal, (own) => this.loop(goal, values, own), signal);
+  /** `window`: the one to work in, for a driver that reaches more than one. */
+  run(goal: string, values: readonly HandsValue[] = [], signal?: AbortSignal, window?: string): Promise<HandsResult> {
+    return this.own(goal, (own) => this.loop(goal, values, own, window), signal);
   }
 
   /**
@@ -256,13 +257,14 @@ export class Hands {
     });
   }
 
-  private async loop(goal: string, values: readonly HandsValue[], signal: AbortSignal): Promise<HandsResult> {
+  private async loop(goal: string, values: readonly HandsValue[], signal: AbortSignal, window?: string): Promise<HandsResult> {
     const { driver, decide } = this.options;
+    const lookNow = () => driver.look(signal, window ? { window } : undefined);
     const startedAt = this.now();
     const steps: string[] = [];
     // The reflex may have done part of this already: the goal's first decision has to know.
     const before = Math.min(this.history.length, LATELY);
-    let look = await driver.look(signal);
+    let look = await lookNow();
     const end = (state: HandsResult["state"], note?: string): HandsResult => ({ state, steps, ...(note ? { note } : {}), screen: { title: look.title, url: look.url, text: look.text.slice(0, 1_200) } });
     let unsure = 0;
     const { steers } = this;
@@ -272,7 +274,7 @@ export class Hands {
     for (let count = 0; count < MAX_STEPS; count += 1) {
       if (signal.aborted) return end("stopped");
       if (this.now() - startedAt > MAX_MS) return end("budget");
-      if (await this.yieldToPerson(signal)) look = await driver.look(signal);
+      if (await this.yieldToPerson(signal)) look = await lookNow();
       if (values.length && steers !== this.steers) return end("changed", changedNote([...this.steering.values()].join(" ")));
       const steered = this.steers;
       const words = this.wordsNow(goal);
@@ -290,7 +292,7 @@ export class Hands {
         unsure += 1;
         if (unsure > 3) return end("unsure", answer.step ? `Not sure enough to ${stepWords(answer.step, look)}.` : undefined);
         await sleep(250);
-        look = await driver.look(signal);
+        look = await lookNow();
         continue;
       }
       unsure = 0;
@@ -310,7 +312,7 @@ export class Hands {
       if (typeof outcome === "object") return end("failed", outcome.error);
       steps.push(this.history[this.history.length - 1]?.did ?? "");
       const was = look;
-      look = await driver.look(signal);
+      look = await lookNow();
       idle = step?.kind === "click" && look.text === was.text && look.url === was.url && JSON.stringify(look.controls) === JSON.stringify(was.controls) ? step.ref : undefined;
     }
     return end("budget");
