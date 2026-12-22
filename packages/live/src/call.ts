@@ -116,11 +116,11 @@ export const HANDS_TOOLS = [
     },
   },
   { name: "stop_hands", description: "Stops the hands at once.", parameters: { type: "object", properties: {} } },
-  { name: "read_screen", description: "What is on their screen now: its title and text, the controls, and the other things that can be pointed at (headings, rows, pictures), each with a ref.", parameters: { type: "object", properties: {} } },
+  { name: "read_screen", description: "What is on their screen now: its title and text, the controls, and the other things that can be pointed at (headings, rows, pictures), each with a ref. What is marked away is scrolled out of sight.", parameters: { type: "object", properties: {} } },
   {
     name: "point_at",
     description:
-      "Shows them something on their screen while they go on working: outlines it, with a few words next to it. The outline stays on that thing when they scroll. Name it by its ref from read_screen; for a part of a picture or a chart, or what has no ref, give box instead, on the latest picture you see. Without either the words are written on the screen. A new list replaces the old marks, and an empty one clears them.",
+      "Shows them something on their screen while they go on working: outlines it, with a few words next to it. The outline stays on that thing when they scroll, and what is out of sight is scrolled to first. Name it by its ref from read_screen; for a part of a picture or a chart, or what has no ref, give box instead, on the latest picture you see. Without either the words are written on the screen. A new list replaces the old marks, and an empty one clears them.",
     parameters: {
       type: "object",
       properties: { marks: { type: "array", items: { type: "object", properties: { ref: { type: "string" }, box: { type: "array", items: { type: "number" }, description: "[top, left, bottom, right], each 0 to 1000 across the picture" }, label: { type: "string", description: "A few words" } }, required: ["label"] } } },
