@@ -101,7 +101,7 @@ export class FrameLink {
     this.ready = false;
     this.port?.close();
     this.port = undefined;
-    for (const settle of [...this.waiting.values()]) settle({ error: "That view is no longer there." });
+    for (const settle of this.waiting.values()) settle({ error: "That view is no longer there." });
   }
 
   /** Says hello, for a frame that has no hands yet or was not ready for them. True once it answers, false when it takes longer than `ms`; a later answer still counts. */
