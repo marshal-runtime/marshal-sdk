@@ -14,8 +14,8 @@ export interface LiveSocket {
   readonly carriesSound?: boolean;
   /** Most bytes one message can have. A longer one is not sent, and whoever sends it is told. */
   readonly messageMax?: number;
-  /** With carriesSound: plays 16 kHz sound into the call in place of the microphone. */
-  play?(sound: Int16Array): void;
+  /** With carriesSound: plays 16 kHz sound into the call in place of the microphone. Resolves when it starts; false when it could not. */
+  play?(sound: Int16Array): Promise<boolean>;
   send(data: string): void;
   close(code?: number): void;
   onopen: ((event: Event) => void) | null;
@@ -120,8 +120,10 @@ export function openLine(options: LineOptions): Promise<Line> {
   };
   const playCue = () => {
     const sound = cueSound();
-    cueUntil = now() + (sound.length / CUE_BLOCK) * CUE_BLOCK_MS + CUE_HEARD_LATE_MS;
-    if (socket.carriesSound) return socket.play?.(sound);
+    const heard = () => void (cueUntil = now() + (sound.length / CUE_BLOCK) * CUE_BLOCK_MS + CUE_HEARD_LATE_MS);
+    // Words that come after a cue that never played are the person's own.
+    if (socket.carriesSound) return void socket.play?.(sound).then((started) => (started ? heard() : undefined));
+    heard();
     let at = 0;
     clearInterval(cueTimer);
     cueTimer = setInterval(() => {
