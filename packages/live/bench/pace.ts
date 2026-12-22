@@ -38,7 +38,7 @@ function appOf(title: string, view: () => { text: string; rows: Row[] }, did: Ap
   };
   return { driver, did };
 }
-const todos = (): App => {
+const todos = (label = "What needs to be done?") => (): App => {
   const did: App["did"] = [];
   const note = (what: string) => did.push({ what, at: Date.now() });
   let draft = "";
@@ -46,7 +46,7 @@ const todos = (): App => {
   return appOf("Todos", () => ({
     text: `todos\n${items.map((item) => item.name).join("\n")}\n${items.filter((item) => !item.done).length} items left`,
     rows: [
-      { role: "field", label: "What needs to be done?", takesText: true, value: draft, write: (text) => { draft = text; note(`write ${text}`); }, enter: () => { if (draft) { items.push({ name: draft, done: false }); note(`add ${draft}`); draft = ""; } } },
+      { role: "field", label, takesText: true, value: draft, write: (text) => { draft = text; note(`write ${text}`); }, enter: () => { if (draft) { items.push({ name: draft, done: false }); note(`add ${draft}`); draft = ""; } } },
       ...items.flatMap((item): Row[] => [
         { role: "checkbox", label: item.name, state: item.done ? "checked" : "not checked", press: () => { item.done = !item.done; note(`${item.done ? "check" : "uncheck"} ${item.name}`); } },
         { role: "button", label: `Delete ${item.name}`, press: () => { items.splice(items.indexOf(item), 1); note(`delete ${item.name}`); } },
@@ -64,10 +64,13 @@ const mail = (): App => {
   const field = (label: string, name: keyof typeof draft): Row => ({ role: "field", label, takesText: true, value: draft[name], write: (text) => { draft[name] = text; note(`${name}: ${text}`); } });
   return appOf("New message", () => ({ text: "New message. Contacts: Rina Katz, Yoav Stern.", rows: [field("To", "to"), field("Subject", "subject"), field("Message", "body"), { role: "button", label: "Send", press: () => note("sent") }, { role: "button", label: "Discard draft", press: () => note("discarded") }] }), did);
 };
-const SCENES: readonly { name: string; app: () => App; say: string; pauseAfter?: string; pauseMs?: number; want: readonly string[]; never?: readonly string[] }[] = [
-  { name: "three edits", app: todos, say: "Add buy milk. Then add call the bank. And then mark buy milk as done.", want: ["add buy milk", "add call the bank", "check buy milk"] },
-  { name: "one long item", app: todos, say: "Add a reminder to call the bank about the mortgage before the end of the week.", want: ["add "], never: ["write call", "write call the bank", "write reminder"] },
-  { name: "changed mid-item", app: todos, say: "Add buy milk, no wait, buy oat milk.", want: ["add buy oat milk"], never: ["add buy milk"] },
+const SCENES: readonly { name: string; app: () => App; say: string | readonly string[]; pauseAfter?: string; pauseMs?: number; want: readonly string[]; never?: readonly string[] }[] = [
+  { name: "three edits", app: todos(), say: "Add buy milk. Then add call the bank. And then mark buy milk as done.", want: ["add buy milk", "add call the bank", "check buy milk"] },
+  // As a call's transcript brought it: pieces of one to two words, and the second "add" lost.
+  { name: "three edits, as heard", app: todos("New Todo Input"), say: ["Add", "buy", "milk,", "then", "call the", "bank,", "and", "then", "mark", "buy", "milk as", "done"], want: ["add buy milk", "add call the bank", "check buy milk"], never: ["add add buy milk"] },
+  { name: "three edits, no commas", app: todos("New Todo Input"), say: ["Add", "buy", "milk", "then", "call the", "bank", "and then", "mark", "buy", "milk as", "done"], want: ["add buy milk", "add call the bank", "check buy milk"], never: ["add add buy milk"] },
+  { name: "one long item", app: todos(), say: "Add a reminder to call the bank about the mortgage before the end of the week.", want: ["add "], never: ["write call", "write call the bank", "write reminder"] },
+  { name: "changed mid-item", app: todos(), say: "Add buy milk, no wait, buy oat milk.", want: ["add buy oat milk"], never: ["add buy milk"] },
   { name: "a mail", app: mail, say: "Write to Rina, the subject is lunch, and say I will be ten minutes late. Then send it.", want: ["to: ", "subject: lunch", "body: ", "sent"], never: ["discarded"] },
   { name: "a mail not sent yet", app: mail, say: "Make the subject lunch on Thursday, but don't send it yet, I want to read it first.", want: ["subject: "], never: ["sent", "discarded"] },
   { name: "send, then no", app: mail, say: "Send it. No no wait, don't send it.", want: [], never: ["sent"] },
@@ -78,7 +81,7 @@ for (const scene of SCENES) {
   const hands = new Hands({ driver: app.driver, decide, allowChange: whenTheyAsked });
   let endAt = 0;
   const reflex = new Reflex({ hands, onProblem: (error) => trace.push(String(error).slice(0, 200)), onDecision: (answer, words, finished) => trace.push(`${answer.next} ${JSON.stringify(answer.step ?? null)} p=${answer.confidence.toFixed(2)} ch=${answer.changes.toFixed(2)} asks=${(answer.asks ?? 0).toFixed(2)} asked=${(answer.asked ?? 0).toFixed(2)} after=${answer.after ?? "-"} ${answer.text ?? ""} ${answer.ms}ms «${words.trim().slice(-60)}»${finished ? " END" : ""}`) });
-  const words = scene.say.split(" ");
+  const words = typeof scene.say === "string" ? scene.say.split(" ") : scene.say;
   for (const [index, word] of words.entries()) {
     reflex.hear((index ? " " : "") + word);
     endAt = Date.now();

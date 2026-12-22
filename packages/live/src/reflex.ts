@@ -25,7 +25,7 @@ export interface ReflexOptions {
 }
 
 const MIN_CONFIDENCE = 0.6;
-/** For a harmless step once they have stopped talking and surely asked for something: with two fields to fill, either may come first, and each gets half the share. */
+/** For a harmless step once they have stopped talking, or have said all of it, and surely asked for something: with two fields to fill, either may come first, and each gets half the share. */
 const MIN_CONFIDENCE_ASKED = 0.5;
 const SURELY_ASKS = 0.9;
 /** For a step that changes something: whether they ordered a change says nothing about which button is the right one. */
@@ -63,7 +63,7 @@ export class Reflex {
     if (this.finished && (this.spent || now - this.heardAt > SAME_TALK_MS)) this.begin();
     else if (this.finished) this.words += " ";
     this.heardAt = now;
-    this.words += piece;
+    this.words = (this.words + piece).replace(/\s+/g, " ");
     this.version += 1;
     // A decision under way is left to finish: a step that was clear from fewer words is still what they asked for, and dropping it on every new word
     // would mean nothing is done until they stop talking.
@@ -128,7 +128,7 @@ export class Reflex {
             return false;
           }
           this.options.onDecision?.(answer, words, finished);
-          const sure = this.options.minConfidence ?? (finished && answer.changes < CHANGES_FROM && (answer.asks ?? 0) >= SURELY_ASKS ? MIN_CONFIDENCE_ASKED : MIN_CONFIDENCE);
+          const sure = this.options.minConfidence ?? ((finished || answer.after === "something_else") && answer.changes < CHANGES_FROM && (answer.asks ?? 0) >= SURELY_ASKS ? MIN_CONFIDENCE_ASKED : MIN_CONFIDENCE);
           if (answer.next !== "act" || !answer.step || answer.confidence < sure) return false;
           const dictated = answer.step.kind === "type" && answer.step.value === THEIR_WORDS;
           // The same text again though they have said more since: what they said more belongs to something else, even if the writer saw nothing after it.
