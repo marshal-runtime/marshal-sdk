@@ -31,10 +31,11 @@ const SURELY_ASKS = 0.9;
 /** For a step that changes something: whether they ordered a change says nothing about which button is the right one. */
 const MIN_CONFIDENCE_CHANGES = 0.75;
 const FINISHED_AFTER_MS = 650;
-/** The ears say when a stretch of talk is over, but over a second late. They also punctuate as they go: after a full stop the short wait will do, and a pause after "then" is
- * no end. This long one is for ears that went away in the middle. */
+/** The ears say when a stretch of talk is over, but over a second late. The short wait will do once a decision has found the words said to their end, and a pause after "then"
+ * is no end. This long one is for ears that went away in the middle. */
 const EARS_SILENT_MS = 3_000;
-const FULL_STOP = /[.!?。！？؟]$/u;
+/** From here on what they ask for is said to its end. */
+const WHOLE_FROM = 0.5;
 /** Words this soon after a pause go on with the same request: people stop to breathe, and a transcript stalls, in the middle of a sentence. */
 const SAME_TALK_MS = 4_000;
 const MAX_STEPS = 12;
@@ -100,8 +101,7 @@ export class Reflex {
 
   /** Everything heard so far of one stretch of talk. It comes again and again, longer and better understood; only new words count as news. over: they stopped talking. */
   hearing(id: string, text: string, over = false): void {
-    const stops = FULL_STOP.test(text.trim());
-    if (this.off || (!over && id === this.from && stops === FULL_STOP.test(this.stretch.trim()) && bare(text) === bare(this.stretch))) return;
+    if (this.off || (!over && id === this.from && bare(text) === bare(this.stretch))) return;
     if (id !== this.from) {
       this.from = id;
       this.stretch = "";
@@ -111,9 +111,8 @@ export class Reflex {
     if (this.finished && (this.spent || Date.now() - this.heardAt > SAME_TALK_MS)) this.begin();
     this.stretch = text;
     const words = `${this.before} ${cut(text, this.skip)[1]}`.replace(/\s+/g, " ").trim();
-    if (words && bare(words) !== bare(this.words)) this.arrived(words, over, stops ? undefined : EARS_SILENT_MS);
+    if (words && bare(words) !== bare(this.words)) this.arrived(words, over, EARS_SILENT_MS);
     else if (over && !this.finished && this.words) this.arrived(this.words, true);
-    else if (!this.finished && this.words) this.endsAfter(stops ? undefined : EARS_SILENT_MS);
   }
 
   private arrived(words: string, complete: boolean, finishedAfterMs?: number): void {
@@ -198,6 +197,7 @@ export class Reflex {
             return false;
           }
           this.options.onDecision?.(answer, words, finished);
+          if (!finished && seen === this.version && (answer.whole ?? 0) >= WHOLE_FROM) this.endsAfter();
           const sure = this.options.minConfidence ?? ((finished || answer.after === "something_else") && answer.changes < CHANGES_FROM && (answer.asks ?? 0) >= SURELY_ASKS ? MIN_CONFIDENCE_ASKED : MIN_CONFIDENCE);
           if (answer.next !== "act" || !answer.step || answer.confidence < sure) return false;
           const dictated = answer.step.kind === "type" && answer.step.value === THEIR_WORDS;
