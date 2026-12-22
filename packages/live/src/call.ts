@@ -507,7 +507,7 @@ export class LiveCall {
     this.closeEyes();
     this.stopWork();
     this.closeLine();
-    this.hands?.options.driver.annotate?.([]);
+    void Promise.resolve(this.hands?.options.driver.annotate?.([])).catch((error: unknown) => this.options.onProblem?.(error));
     this.audio?.stop();
     this.audio = undefined;
     this.set({ phase, reason, speaking: false, eyes: undefined, eyesProblem: undefined, actions: this.current.actions.map((action) => (action.status === "running" ? { ...action, status: "failed" as const } : action)) });
