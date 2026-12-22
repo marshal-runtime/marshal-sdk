@@ -16,7 +16,7 @@ const VOICE_UNTIL = 0.006;
 const LOUD_TICKS = 2;
 const QUIET_TICKS = 14;
 
-/** `onProblem`: a microphone allowed later that could not be put on the line. The call goes on, but hears nothing. */
+/** `onProblem`: a microphone that could not be put on the line (the call goes on, but hears nothing), or a cue that did not play. */
 export function createRtcSocket(url: string, audio: WebAudio, onProblem?: (error: unknown) => void): LiveSocket {
   const token = new URL(url).searchParams.get("auth_token") ?? "";
   const waiting: string[] = [];
@@ -129,7 +129,11 @@ export function createRtcSocket(url: string, audio: WebAudio, onProblem?: (error
     },
     play(sound) {
       const sender = outgoing;
-      if (!sender) return;
+      const skipped = (why: string) => onProblem?.(new Error(`A note card's cue was not played: ${why}.`));
+      if (!sender) {
+        skipped("the line has no sound yet");
+        return Promise.resolve(false);
+      }
       const context = new AudioContext();
       const clip = context.createBuffer(1, sound.length, 16_000);
       clip.getChannelData(0).set(Float32Array.from(sound, (sample) => sample / 32_768));
@@ -139,9 +143,12 @@ export function createRtcSocket(url: string, audio: WebAudio, onProblem?: (error
       node.connect(out);
       const mine = {};
       let over = false;
+      let started: (played: boolean) => void = () => {};
+      const played = new Promise<boolean>((resolve) => void (started = resolve));
       const giveBack = () => {
         if (over) return;
         over = true;
+        started(false);
         void context.close();
         if (cue !== mine) return;
         cue = undefined;
@@ -154,16 +161,20 @@ export function createRtcSocket(url: string, audio: WebAudio, onProblem?: (error
         cue = mine;
         await sender.replaceTrack(out.stream.getAudioTracks()[0] ?? null);
         node.start();
+        started(true);
         setTimeout(giveBack, clip.duration * 1_000 + PLAYER_WAIT_MS);
       };
       // Without a click on the page a browser may never let the sound start: the line then keeps the microphone, and the card goes without its cue.
       setTimeout(() => {
-        if (cue !== mine) giveBack();
+        if (over || cue === mine) return;
+        giveBack();
+        skipped("the browser did not let sound start");
       }, PLAYER_WAIT_MS);
       start().catch((error: unknown) => {
         giveBack();
         onProblem?.(error);
       });
+      return played;
     },
     close: (code = 1000) => end(code, "closed here"),
   };
