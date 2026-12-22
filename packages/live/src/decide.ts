@@ -153,7 +153,7 @@ export function offersOf(look: Look, values: StepQuestion["values"]): Offer[] {
   const add = (value: string, step: Step, description: string) => offers.push({ value, description, step });
   for (const control of look.controls.slice(0, MAX_CONTROLS)) {
     const name = `${control.ref} ${control.role} "${control.label}"`;
-    if (control.options) for (const option of control.options.slice(0, MAX_OPTIONS)) add(`${control.ref} = ${option}`, { kind: "select", ref: control.ref, option }, `choose "${option}" in ${name}`);
+    if (control.options) for (const option of [...new Set(control.options)].slice(0, MAX_OPTIONS)) add(`${control.ref} = ${option}`, { kind: "select", ref: control.ref, option }, `choose "${option}" in ${name}`);
     else if (control.takesText) {
       if (control.secret) continue;
       for (const value of values) add(`${control.ref} = ${value.name}`, { kind: "type", ref: control.ref, value: value.name }, `write ${value.name} (${value.about}) in ${name}`);

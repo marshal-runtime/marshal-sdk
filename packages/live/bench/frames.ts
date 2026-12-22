@@ -86,6 +86,17 @@ try {
   await settled();
   results.personInView = (await tab.evaluate(() => (window as unknown as { person: number }).person)) > 0;
 
+  results.unanswered = await tab.evaluate(async () => {
+    const { postMessage } = MessagePort.prototype;
+    MessagePort.prototype.postMessage = () => undefined;
+    try {
+      const seen = await (window as unknown as { hands: Driver }).hands.look();
+      return [seen.text.slice(0, 80), seen.controls.some(({ ref }) => ref.includes(".")), seen.controls.some(({ label }) => label === "New chat")];
+    } finally {
+      MessagePort.prototype.postMessage = postMessage;
+    }
+  });
+
   const times: number[] = [];
   for (let count = 0; count < 20; count += 1) times.push(await tab.evaluate(async () => { const from = performance.now(); await (window as unknown as { hands: Driver }).hands.look(); return performance.now() - from; }));
   results.lookMs = [Math.min(...times), times.sort((a, b) => a - b)[10], Math.max(...times)].map((ms) => Math.round((ms ?? 0) * 10) / 10);
