@@ -44,6 +44,8 @@ const MAX_MS = 60_000;
 const MIN_CONFIDENCE = 0.3;
 /** From here on a goal counts as met before anything is done for it. */
 const SETTLED_FROM = 0.5;
+/** The same once something was taken out of the goal: it still names that thing, which leaves the decision less sure that nothing is left. */
+const SETTLED_WITHOUT_FROM = 0.3;
 /** How many of the last steps the next piece of work is told of. */
 const LATELY = 6;
 /** How long after a step the person's words may still be about it. */
@@ -148,11 +150,12 @@ export class Hands {
    * Whether what was done as they spoke already meets a goal the voice model hands over a moment later. For a host whose own engine carries goals out, asked
    * within `hold`: an engine that starts on a met goal does it a second time, and ticks off what was just ticked. The loop here asks this with its first step.
    */
-  async settled(goal: string, values: readonly HandsValue[] = [], signal?: AbortSignal): Promise<boolean> {
-    if (!this.history.slice(-LATELY).some(({ by }) => by === "heard")) return false;
+  async settled(goal: string, values: readonly HandsValue[] = [], signal?: AbortSignal): Promise<{ readonly met: boolean; /** Names of the values they took back: the engine is not to get them. */ readonly tookBack: readonly string[] }> {
+    if (!this.history.slice(-LATELY).some(({ by }) => by === "heard")) return { met: false, tookBack: [] };
     const look = await this.options.driver.look(signal);
     const answer = await this.options.decide({ from: "goal", words: goal, done: this.doneLately(values), values: this.valuesFor(values), look, ...(this.said ? { said: this.said } : {}) }, signal);
-    return answer.next === "done" && answer.confidence >= SETTLED_FROM;
+    const { tookBack = [] } = answer;
+    return { met: answer.next === "done" && answer.confidence >= (tookBack.length ? SETTLED_WITHOUT_FROM : SETTLED_FROM), tookBack };
   }
 
   /** A change of mind while a goal runs ("no, the other one"): the next decision reads it, and one already being made is dropped. */

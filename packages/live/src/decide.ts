@@ -50,6 +50,8 @@ export interface StepAnswer {
   readonly asked?: number;
   /** heard only, with `lately`: chance that their words take some of that back or change it. */
   readonly takesBack?: number;
+  /** goal only: the values they took back while speaking. The answer is for the goal without them. */
+  readonly tookBack?: readonly string[];
   /** With `text`: the words that come after it, as they stand in `words`. They are what is left to do once it is written. */
   readonly rest?: string;
   /** With `text`: what their words do after it. something_else: it is said in full, even while they are still talking. unfinished: a word of the text itself is missing. */
@@ -297,7 +299,7 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
       // What they took back is no part of the goal: decided again without it.
       unwanted.abort();
       const again = await decide({ ...question, values: question.values.filter((value) => !off.includes(value)), done: [...question.done.filter((line) => !off.some(({ name }) => line === notYet(name))), ...off.map(({ name }) => `the person took back the value ${name}, so nothing is to be done with it`)] }, signal);
-      return { ...again, ms: Date.now() - started };
+      return { ...again, tookBack: [...off.map(({ name }) => name), ...(again.tookBack ?? [])], ms: Date.now() - started };
     }
     if ((met ?? 0) >= MET_FROM) {
       unwanted.abort();

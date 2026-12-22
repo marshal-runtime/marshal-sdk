@@ -179,6 +179,10 @@ const TAKEN_BACK: readonly (readonly [string, "yes" | "no", string[], Look?])[] 
 const SAID: readonly Case[] = [
   [OAT_LIST, "Add two todos: first type the value item1 and press Enter, then type the value item2 and press Enter", "done", afterSaying("Add buy milk. No wait, buy oat milk.", added("buy oat milk"), { name: "item1", text: "buy milk" }, { name: "item2", text: "buy oat milk" })],
   [OAT_LIST, "Add the value item to the list", "done", afterSaying("Add buy milk, no, buy oat milk", added("buy oat milk"), { name: "item", text: "buy milk" })],
+  [OAT_LIST, "Type the value todo1 in the New todo field and press Enter.", "done", afterSaying("Add buy milk. No, wait. buy oat milk.", added("buy oat milk"), { name: "todo1", text: "buy milk" })],
+  [OAT_LIST, "Add two todos: first type the value todo1 and press Enter, then type the value todo2 and press Enter.", "done", afterSaying("Add buy milk. No, wait. buy oat milk.", added("buy oat milk"), { name: "todo1", text: "buy milk" }, { name: "todo2", text: "buy oat milk" })],
+  // Only the one thing is off; the rest of the goal still stands.
+  [OAT_LIST, "Add the value todo1 and tick off buy oat milk", { act: "buy oat milk" }, afterSaying("Add buy milk, no, oat milk, and tick it off, I have it", added("buy oat milk"), { name: "todo1", text: "buy milk" })],
   [OAT_LIST, "Add the value first and the value second", { write: "", in: "New todo" }, afterSaying("Add buy oat milk and buy eggs", added("buy oat milk"), { name: "first", text: "buy oat milk" }, { name: "second", text: "buy eggs" })],
   [OAT_LIST, "Add the value item to the list", { write: "", in: "New todo" }, afterSaying("And then add water the", added("buy oat milk"), { name: "item", text: "water the plants" })],
   [OAT_LIST, "tick off buy oat milk", { act: "buy oat milk" }, afterSaying("Yes please", added("buy oat milk"))],
