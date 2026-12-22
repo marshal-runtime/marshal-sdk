@@ -83,11 +83,13 @@ export function createWire(ticket: LiveTicket): Wire {
 }
 
 let utterances = 0;
-/** Twice a second all that was said since the last pause comes again, better understood; after a pause it comes one last time. */
+/**
+ * Twice a second all that was said since the last pause comes again, better understood; after a pause it comes one last time. Only the fact of that last one is
+ * used, never its words: it is written anew, and for "Search for Dana Levi" it read "I'm just a language model and can't help with that" (2 of 3 calls, 2026-12-22).
+ */
 function earsWire(ticket: LiveTicket): Wire {
   const { url, hello, audio } = bidiWire(ticket);
-  let id: string | undefined;
-  const said = (value: unknown): string => (isRecord(value) ? text(value.text).trim() : "");
+  let open: { id: string; words: string } | undefined;
   return {
     takesText: false,
     url,
@@ -103,12 +105,14 @@ function earsWire(ticket: LiveTicket): Wire {
       if (message.setupComplete !== undefined) out.push({ type: "ready" });
       if (message.goAway !== undefined) out.push({ type: "moving" });
       const content = isRecord(message.serverContent) ? message.serverContent : {};
-      const [guess, whole] = [said(content.interimInputTranscription), said(content.inputTranscription)];
-      if (guess) out.push({ type: "transcript", id: (id ??= `ears-${++utterances}`), who: "person", text: guess, interim: true });
-      if (whole) {
-        id ??= `ears-${++utterances}`;
-        out.push({ type: "transcript", id, who: "person", text: whole, interim: false }, { type: "transcript_end", id, who: "person" });
-        id = undefined;
+      const words = isRecord(content.interimInputTranscription) ? text(content.interimInputTranscription.text).trim() : "";
+      if (words) {
+        open = { id: open?.id ?? `ears-${++utterances}`, words };
+        out.push({ type: "transcript", id: open.id, who: "person", text: words, interim: true });
+      }
+      if (content.inputTranscription !== undefined && open) {
+        out.push({ type: "transcript", id: open.id, who: "person", text: open.words, interim: false }, { type: "transcript_end", id: open.id, who: "person" });
+        open = undefined;
       }
       return out;
     },
