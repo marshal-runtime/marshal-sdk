@@ -9,6 +9,7 @@ const ORIGIN = "https://generativelanguage.googleapis.com/v1beta/interactions";
 /** A data channel message is at most 64 KiB. */
 const MESSAGE_MAX = 62_000;
 const ICE_WAIT_MS = 4_000;
+const PLAYER_WAIT_MS = 1_000;
 const VOICE_FROM = 0.012;
 const VOICE_UNTIL = 0.006;
 /** 100 ms ticks: two loud ones open the voice's turn, fourteen quiet ones close it, so a pause inside a sentence does not. */
@@ -24,6 +25,8 @@ export function createRtcSocket(url: string, audio: WebAudio, onProblem?: (error
   let stopVoice: (() => void) | undefined;
   let state = 0;
   let outgoing: RTCRtpSender | undefined;
+  let theirMic: MediaStreamTrack | null = null;
+  let cue: object | undefined;
 
   const deliver = (data: string) => socket.onmessage?.({ data } as MessageEvent);
   const post = (raw: string) => {
@@ -57,11 +60,14 @@ export function createRtcSocket(url: string, audio: WebAudio, onProblem?: (error
     const track = microphone?.getAudioTracks()[0];
     const sender = microphone && track ? connection.addTrack(track, microphone) : connection.addTransceiver("audio", { direction: "sendrecv" }).sender;
     outgoing = sender;
+    theirMic = track ?? null;
     // A line that connected without a microphone sends the one the person allows later, on the same line.
     if (!track)
       void audio.microphoneLater?.().then((later) => {
         const allowed = later?.getAudioTracks()[0];
-        if (allowed && state !== 3) return sender.replaceTrack(allowed);
+        if (!allowed || state === 3) return;
+        theirMic = allowed;
+        if (!cue) return sender.replaceTrack(allowed);
       }).catch((error: unknown) => onProblem?.(error));
     connection.addTransceiver("video", { direction: "recvonly" });
     // The server opens the channel that carries events; ours only has to be in the offer.
@@ -124,7 +130,6 @@ export function createRtcSocket(url: string, audio: WebAudio, onProblem?: (error
     play(sound) {
       const sender = outgoing;
       if (!sender) return;
-      const microphone = sender.track;
       const context = new AudioContext();
       const clip = context.createBuffer(1, sound.length, 16_000);
       clip.getChannelData(0).set(Float32Array.from(sound, (sample) => sample / 32_768));
@@ -132,11 +137,33 @@ export function createRtcSocket(url: string, audio: WebAudio, onProblem?: (error
       const out = context.createMediaStreamDestination();
       node.buffer = clip;
       node.connect(out);
-      node.onended = () => {
-        if (state !== 3) void sender.replaceTrack(microphone);
+      const mine = {};
+      let over = false;
+      const giveBack = () => {
+        if (over) return;
+        over = true;
         void context.close();
+        if (cue !== mine) return;
+        cue = undefined;
+        if (state !== 3) sender.replaceTrack(theirMic).catch((error: unknown) => onProblem?.(error));
       };
-      void sender.replaceTrack(out.stream.getAudioTracks()[0] ?? null).then(() => node.start());
+      node.onended = giveBack;
+      const start = async () => {
+        await context.resume();
+        if (over || state === 3) return giveBack();
+        cue = mine;
+        await sender.replaceTrack(out.stream.getAudioTracks()[0] ?? null);
+        node.start();
+        setTimeout(giveBack, clip.duration * 1_000 + PLAYER_WAIT_MS);
+      };
+      // Without a click on the page a browser may never let the sound start: the line then keeps the microphone, and the card goes without its cue.
+      setTimeout(() => {
+        if (cue !== mine) giveBack();
+      }, PLAYER_WAIT_MS);
+      start().catch((error: unknown) => {
+        giveBack();
+        onProblem?.(error);
+      });
     },
     close: (code = 1000) => end(code, "closed here"),
   };

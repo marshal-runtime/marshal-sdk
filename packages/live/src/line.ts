@@ -91,6 +91,7 @@ export function openLine(options: LineOptions): Promise<Line> {
   const mic = createSpeechGate(now);
   let personAt = -Infinity;
   let agentAt = -Infinity;
+  let agentTalks = false;
   let cueTimer: ReturnType<typeof setInterval> | undefined;
   let cueUntil = -Infinity;
   const theirs = new Set<string>();
@@ -137,7 +138,7 @@ export function openLine(options: LineOptions): Promise<Line> {
     const next = notes[0];
     if (!next || closed) return;
     // Said over somebody's words, the cue is lost in them or cuts them off.
-    const waits = next.cue === "quiet" && now() - next.since < CUE_WAIT_MS && now() - Math.max(personAt, agentAt) < CUE_QUIET_MS;
+    const waits = next.cue === "quiet" && now() - next.since < CUE_WAIT_MS && (agentTalks || now() - Math.max(personAt, agentAt) < CUE_QUIET_MS);
     if (!waits && cueTimer === undefined && frame(next.jpeg, NOTE_STREAM)) {
       if (next.cue) playCue();
       next.cue = undefined;
@@ -261,7 +262,10 @@ export function openLine(options: LineOptions): Promise<Line> {
           }
           if (!loud) continue;
         }
-        if (event.type === "remote_voice" && event.speaking) agentAt = now();
+        if (event.type === "remote_voice") {
+          agentTalks = event.speaking;
+          agentAt = now();
+        }
         if (!isCue(event)) options.onEvent(event);
       }
     };
