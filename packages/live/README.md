@@ -16,14 +16,22 @@ No dependencies. Runs in a page, an extension, Electron and Node. Each host vend
 | `hands.ts` | look, decide, gate, act; the person's own input always wins |
 | `reflex.ts` | acts on the person's words while they are still talking |
 
-## Why the reflex
+## Why the reflex, and why it has its own ears
 
-The Live models call their tool 2.7 to 5.6 s after the person stops talking (`bench/reaction.ts`, 2026-12-22). `gemini-live-duplex-1` sends the words it hears while they are being said, so each new piece goes with the
-current screen to one fast decision (about 0.35 s) and a clear step is done at once. When the model's own `do` comes, the hands see the step in their history and answer that it is done. `gemini-4-live` sends its
-transcript only when the person stops, so the reflex gains nothing there.
+The Live models call their tool 2.7 to 5.6 s after the person stops talking (`bench/reaction.ts`, 2026-12-22). The hands don't wait for that: each new piece of what the person says goes with the current
+screen to one fast decision (about 0.35 s), and a clear step is done at once. When the model's own `do` comes, the hands first ask whether that goal is already met, so nothing is done twice.
+
+The words come from a second, listen-only line (`gemini-3.5-transcribe-live`; mint with `ears: true`). The transcript of `gemini-live-duplex-1` loses words, a different few each time, and the hands acted on what was left.
+The ears had every word of our recordings, about 0.3 s behind the speech. Their last message is used only as the end of the sentence: its text was sometimes something nobody said. If the ears can't open, the call goes on
+with the voice model's transcript.
 
 A step that submits, sends, buys, deletes or publishes waits for the end of the words and for the host's `allowChange`, which refuses unless the host says otherwise.
 
+Known gap: a request that is finished, then taken back after a pause of about two seconds, is done both ways ("Add buy milk… no wait, oat milk").
+
 ## Benches
 
-`bench/reaction.ts` times a tool call; `bench/talk.ts` runs a whole call in a real Chrome on `bench/shop.html`, where the page reports its own changes.
+- `bench/reaction.ts` times a tool call.
+- `bench/talk.ts` runs a whole call in a real Chrome on `bench/shop.html`, where the page reports its own changes.
+- `bench/decide.ts` asks the decisions alone, on written screens.
+- `bench/pace.ts <out> <label> bench/ears.json` replays nine recorded requests, with their real timing, against small simulated apps.
