@@ -43,6 +43,8 @@ const POINTER_MS = 1_500;
 const KNOCK_MS = 120;
 const FRAME_LOOK_MS = 400;
 const FRAME_ACT_MS = 8_000;
+/** Stands for a view that is there but did not answer a look, so nobody takes it for empty. */
+const UNSEEN = "This view did not answer, so what is in it is not known.";
 const COLOUR = "#635bff";
 /** An area belongs to the smallest thing that holds most of it. */
 const HOLDS = 0.6;
@@ -349,8 +351,9 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
         await Promise.all(
           (await framesIn(within ?? root)).map(async ({ link, clip }) => {
             const { name } = link;
-            // oxlint-disable-next-line landmines/no-silent-catch, zygstinct/no-swallowed-catch -- a view that went away or hangs is left out of this look; the page around it still counts
-            const look = await link.ask({ kind: "look", clip, ...(asked?.things ? { things: true } : {}) }, FRAME_LOOK_MS).catch(() => undefined);
+            const look = await link
+              .ask({ kind: "look", clip, ...(asked?.things ? { things: true } : {}) }, FRAME_LOOK_MS)
+              .catch(() => (link.element.isConnected ? { title: name, text: UNSEEN, controls: [], things: [] } : undefined));
             const own = <Entry extends Thing>(entries: readonly Entry[] = []): Entry[] => entries.map((entry) => ({ ...entry, ref: `${name}.${entry.ref}` }));
             return look && { title: clean(link.element.title) || look.title, text: look.text, controls: own(look.controls), things: own(look.things) };
           }),
