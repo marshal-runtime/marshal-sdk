@@ -34,8 +34,6 @@ const FINISHED_AFTER_MS = 650;
 /** Words this soon after a pause go on with the same request: people stop to breathe, and a transcript stalls, in the middle of a sentence. */
 const SAME_TALK_MS = 4_000;
 const MAX_STEPS = 12;
-/** Pressing one of these a second time takes the first press back. */
-const TWO_STATE = new Set(["checkbox", "switch", "radio"]);
 
 export class Reflex {
   private words = "";
@@ -150,7 +148,7 @@ export class Reflex {
           if (answer.changes >= CHANGES_FROM && answer.confidence < MIN_CONFIDENCE_CHANGES) return false;
           const { step } = answer;
           const on = "ref" in step ? look.controls.find(({ ref }) => ref === step.ref) : undefined;
-          const mark = on && (dictated || (step.kind === "click" && TWO_STATE.has(on.role))) ? JSON.stringify([step.kind, on.role, on.label, dictated ? answer.text?.toLowerCase() : ""]) : undefined;
+          const mark = on && (dictated || (step.kind === "click" && on.on !== undefined)) ? JSON.stringify([step.kind, on.role, on.label, dictated ? answer.text?.toLowerCase() : ""]) : undefined;
           if (mark && this.once.has(mark)) return false;
           const outcome = await hands.perform(answer, look, words, "heard", answer.text, deciding.signal);
           if (outcome !== "acted") return false;

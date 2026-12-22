@@ -9,6 +9,8 @@ export interface Control {
   readonly value?: string;
   /** checked, selected, expanded, disabled... in words. */
   readonly state?: string;
+  /** For what is either on or off (a checkbox, a switch): which one it is now. Pressing it again takes the first press back. */
+  readonly on?: boolean;
   /** The choices of a list to pick from. */
   readonly options?: readonly string[];
   /** The control takes text. */
@@ -64,10 +66,11 @@ export interface Driver {
 
 /** A step in the words a person would use, for the history a decision reads and the line on screen. `text` is what the person dictated. */
 export function stepWords(step: Step, look: Look, text?: string): string {
-  const name = "ref" in step && step.ref ? (look.controls.find((control) => control.ref === step.ref)?.label ?? "it") : "";
+  const control = "ref" in step && step.ref ? look.controls.find(({ ref }) => ref === step.ref) : undefined;
+  const name = "ref" in step && step.ref ? (control?.label ?? "it") : "";
   switch (step.kind) {
     case "click":
-      return `clicked "${name}"`;
+      return `${control?.on === undefined ? "clicked" : control.on ? "turned off" : "turned on"} "${name}"`;
     case "select":
       return `chose "${step.option}" in "${name}"`;
     case "type":

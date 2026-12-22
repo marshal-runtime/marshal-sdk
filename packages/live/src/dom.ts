@@ -68,8 +68,9 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
     const type = tag === "input" ? input.type : "";
     const takesText = tag === "textarea" || (element as HTMLElement).isContentEditable || (tag === "input" && !BUTTON_INPUTS.has(type));
     const secret = type === "password" || input.autocomplete === "one-time-code";
+    const on = type === "checkbox" ? input.checked : element.hasAttribute("aria-checked") ? element.getAttribute("aria-checked") === "true" : undefined;
     const state = [
-      input.checked === true || element.getAttribute("aria-checked") === "true" ? "checked" : type === "checkbox" ? "not checked" : "",
+      on || input.checked === true ? "checked" : on === false ? "not checked" : "",
       element.getAttribute("aria-selected") === "true" || element.getAttribute("aria-current") ? "current" : "",
       element.getAttribute("aria-expanded") === "true" ? "open" : "",
     ].filter(Boolean).join(", ");
@@ -80,6 +81,7 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
       label: labelOf(element),
       ...(value ? { value } : {}),
       ...(state ? { state } : {}),
+      ...(on === undefined ? {} : { on }),
       ...(tag === "select" ? { options: Array.from((element as unknown as HTMLSelectElement).options, (option) => clean(option.textContent)) } : {}),
       ...(takesText ? { takesText } : {}),
       ...(secret ? { secret } : {}),

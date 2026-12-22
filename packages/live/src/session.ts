@@ -25,14 +25,18 @@ export interface EngineSession {
 const DESCRIPTION = /^(\S+) "(.*?)"(?:, (.*))?$/s;
 const HIDDEN = 'value "(hidden)"';
 const TAKES_TEXT = "fill";
+/** How the engine writes a checkbox or switch, first in what it holds. */
+const ON: Readonly<Record<string, boolean>> = { checked: true, unchecked: false };
 
 function controlOf({ ref, kind, description, options }: NonNullable<SessionSnapshot["elements"]>[number]): Control {
   const [, role = kind, label = description, state = ""] = DESCRIPTION.exec(description) ?? [];
+  const on = ON[state.split(", ", 1)[0] ?? ""];
   return {
     ref,
     role,
     label,
     ...(state ? { state } : {}),
+    ...(on === undefined ? {} : { on }),
     ...(options?.length ? { options: options.map((option) => option.label) } : {}),
     ...(kind === TAKES_TEXT ? { takesText: true } : {}),
     ...(state.startsWith(HIDDEN) ? { secret: true } : {}),

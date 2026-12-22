@@ -48,7 +48,7 @@ const todos = (label = "What needs to be done?") => (): App => {
     rows: [
       { role: "field", label, takesText: true, value: draft, write: (text) => { draft = text; note(`write ${text}`); }, enter: () => { if (draft) { items.push({ name: draft, done: false }); note(`add ${draft}`); draft = ""; } } },
       ...items.flatMap((item): Row[] => [
-        { role: "checkbox", label: item.name, state: item.done ? "checked" : "not checked", press: () => { item.done = !item.done; note(`${item.done ? "check" : "uncheck"} ${item.name}`); } },
+        { role: "checkbox", label: item.name, state: item.done ? "checked" : "not checked", on: item.done, press: () => { item.done = !item.done; note(`${item.done ? "check" : "uncheck"} ${item.name}`); } },
         { role: "button", label: `Delete ${item.name}`, press: () => { items.splice(items.indexOf(item), 1); note(`delete ${item.name}`); } },
       ]),
       { role: "link", label: "All" },
