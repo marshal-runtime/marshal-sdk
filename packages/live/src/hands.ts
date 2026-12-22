@@ -3,7 +3,7 @@
  * person's own words as they say them. One pair of hands per interface: two pieces of work never press at the same time, the person's own mouse and
  * keyboard always come first, and a stop or a change of mind takes effect before the next press.
  */
-import type { DecideStep, StepAnswer } from "./decide.js";
+import { notYet, type DecideStep, type StepAnswer, type StepValue } from "./decide.js";
 import { stepWords, THEIR_WORDS, type Driver, type Look, type Step } from "./driver.js";
 
 export interface HandsValue {
@@ -46,6 +46,8 @@ const MIN_CONFIDENCE = 0.3;
 const SETTLED_FROM = 0.5;
 /** How many of the last steps the next piece of work is told of. */
 const LATELY = 6;
+/** How long after a step the person's words may still be about it. */
+const MOMENTS_MS = 20_000;
 /** At or above this chance that a step changes something, the gate is asked. */
 export const CHANGES_FROM = 0.3;
 /** For allowChange: a change goes ahead when the person's own finished words clearly asked for it, and otherwise waits for their yes. */
@@ -68,6 +70,8 @@ export class Hands {
   private attempt: AbortController | undefined;
   /** The goal being carried out now, for words said meanwhile to be judged against. */
   goal: string | undefined;
+  /** The person's own latest words, for a goal to be read against. */
+  said: string | undefined;
   /** Everything done on this call, for a decision to know what is already taken care of. */
   readonly history: HandsStep[] = [];
 
@@ -125,7 +129,19 @@ export class Hands {
       const whole = wrote && values.find(({ text }) => text.toLowerCase().startsWith(`${wrote.toLowerCase()} `));
       return whole ? `${did}, but that is only the beginning of ${whole.name}, which still has to be written there in full` : did;
     });
-    return steps.length && unwritten.length ? [...steps, `not written yet: ${unwritten.map(({ name }) => `the value ${name}`).join(", ")}`] : steps;
+    return steps.length && unwritten.length ? [...steps, ...unwritten.map(({ name }) => notYet(name))] : steps;
+  }
+
+  /** The values as a decision may know them. The text goes along only for one that is not written yet and that the person said aloud: they may have taken it back. */
+  valuesFor(values: readonly HandsValue[]): StepValue[] {
+    const said = (this.said ?? "").toLowerCase();
+    const lately = this.history.slice(-LATELY);
+    return values.map(({ name, about, text }) => ({ name, about, ...(text && said.includes(text.toLowerCase()) && !lately.some(({ wrote }) => wrote?.toLowerCase() === text.toLowerCase()) ? { aloud: text } : {}) }));
+  }
+
+  /** What was done moments ago, for words that may take it back. */
+  momentsAgo(): string[] {
+    return this.history.slice(-LATELY).filter(({ at }) => this.now() - at < MOMENTS_MS).map(({ did }) => did);
   }
 
   /**
@@ -135,7 +151,7 @@ export class Hands {
   async settled(goal: string, values: readonly HandsValue[] = [], signal?: AbortSignal): Promise<boolean> {
     if (!this.history.slice(-LATELY).some(({ by }) => by === "heard")) return false;
     const look = await this.options.driver.look(signal);
-    const answer = await this.options.decide({ from: "goal", words: goal, done: this.doneLately(values), values: values.map(({ name, about }) => ({ name, about })), look }, signal);
+    const answer = await this.options.decide({ from: "goal", words: goal, done: this.doneLately(values), values: this.valuesFor(values), look, ...(this.said ? { said: this.said } : {}) }, signal);
     return answer.next === "done" && answer.confidence >= SETTLED_FROM;
   }
 
@@ -229,7 +245,7 @@ export class Hands {
       const words = this.wordsNow(goal);
       let answer: StepAnswer;
       try {
-        answer = await decide({ from: "goal", words, done: this.doneLately(values, before + steps.length), values: values.map(({ name, about }) => ({ name, about })), look }, signal);
+        answer = await decide({ from: "goal", words, done: this.doneLately(values, before + steps.length), values: this.valuesFor(values), look, ...(this.said ? { said: this.said } : {}) }, signal);
       } catch (error) {
         return signal.aborted ? end("stopped") : end("failed", error instanceof Error ? error.message : "The decision failed.");
       }

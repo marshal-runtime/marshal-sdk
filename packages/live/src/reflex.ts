@@ -40,6 +40,8 @@ const SAME_TALK_MS = 4_000;
 const MAX_STEPS = 12;
 /** While they talk, one word more does not show that a text is over: it may as well be its next word. */
 const GONE_ON_WORDS = 2;
+/** From here on their words take back what was just entered. */
+const TAKES_BACK_FROM = 0.5;
 
 const bare = (text: string): string => text.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, "").replace(/\s+/g, " ").trim();
 const wordCount = (text: string): number => text.split(/\s+/).filter((part) => SAYS.test(part)).length;
@@ -117,6 +119,7 @@ export class Reflex {
   private arrived(words: string, complete: boolean, finishedAfterMs?: number): void {
     this.heardAt = Date.now();
     this.words = words;
+    this.options.hands.said = words;
     this.version += 1;
     // A decision under way is left to finish: a step that was clear from fewer words is still what they asked for, and dropping it on every new word
     // would mean nothing is done until they stop talking.
@@ -186,9 +189,10 @@ export class Reflex {
           const screen = JSON.stringify([look.url, look.controls]);
           const held = finished && this.held?.words === words && this.held.screen === screen ? this.held.answer : undefined;
           this.held = undefined;
+          const lately = hands.momentsAgo();
           let answer: StepAnswer;
           try {
-            answer = held ?? await hands.options.decide({ from: "heard", words, finished, done: this.done, values: [], look, ...(earlier ? { earlier } : {}), ...(this.field ? { field: this.field } : {}) }, deciding.signal);
+            answer = held ?? await hands.options.decide({ from: "heard", words, finished, done: this.done, values: [], look, ...(earlier ? { earlier } : {}), ...(this.field ? { field: this.field } : {}), ...(lately.length ? { lately } : {}) }, deciding.signal);
           } catch (error) {
             if (!deciding.signal.aborted) this.options.onProblem?.(error);
             return false;
@@ -202,6 +206,8 @@ export class Reflex {
           if (dictated && finished && answer.after === "unfinished") return false;
           // What they settled on instead is not known yet, or the writer missed it. The voice model heard the correction.
           if (dictated && finished && answer.after === "taking_it_back") return false;
+          // Entering the new text would leave the old one next to it. The voice model's call puts it in the old one's place.
+          if (dictated && answer.enter && (answer.takesBack ?? 0) >= TAKES_BACK_FROM) return false;
           const goneOn = answer.after === "something_else" && wordCount(answer.rest ?? "") >= GONE_ON_WORDS;
           if (!finished && ((dictated && !goneOn) || answer.changes >= CHANGES_FROM)) {
             this.held = { words, screen, answer };
