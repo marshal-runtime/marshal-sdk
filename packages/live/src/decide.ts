@@ -169,7 +169,7 @@ async function promptly<T>(lateMs: number, attempt: (signal: AbortSignal) => Pro
   try {
     const first = attempt(each);
     const second = new Promise<T>((resolve, reject) => {
-      late = setTimeout(() => attempt(each).then(resolve, reject), lateMs);
+      late = setTimeout(() => void attempt(each).then(resolve, reject), lateMs);
     });
     return await Promise.race([first, second]);
   } finally {
