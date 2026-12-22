@@ -33,8 +33,8 @@ export interface StepAnswer {
   readonly asks?: number;
   /** heard only: chance that the person themselves told the hands to make that very change now. A host's gate may go on it. */
   readonly asked?: number;
-  /** With `text`: they have gone on to something else after it, so it is said in full even while they are still talking. */
-  readonly said?: boolean;
+  /** With `text`: what their words do after it. something_else: it is said in full, even while they are still talking. */
+  readonly after?: "nothing" | "unfinished" | "taking_it_back" | "something_else";
   /** With `text`: it only takes effect once it is entered (added to a list, searched for, opened), and that sends nothing to anyone. */
   readonly enter?: boolean;
   readonly ms: number;
@@ -168,10 +168,10 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
       asked: answer("asked")?.probability,
     };
   };
-  const write = async ({ words, done, look }: StepQuestion, control: Look["controls"][number], signal: AbortSignal | undefined): Promise<{ text: string; said: boolean; enter: boolean }> => {
+  const write = async ({ words, done, look }: StepQuestion, control: Look["controls"][number], signal: AbortSignal | undefined): Promise<Pick<StepAnswer, "text" | "after" | "enter">> => {
     const body = (await post("/v1/chat/completions", { model, reasoning_effort: "none", service_tier: "priority", response_format: WRITTEN, messages: [{ role: "system", content: WRITER }, { role: "user", content: `Screen: ${look.title}\n${look.text.slice(0, SPELLING_MAX)}\nControls: ${look.controls.slice(0, 30).map(({ role, label }) => `${role} "${label}"`).join("; ")}\n\nField: "${control.label}"${control.value ? `, which now says "${control.value}"` : ""}\nAlready done: ${done.join("; ") || "nothing"}\nTheir words: ${words}` }] }, signal)) as { choices?: { message?: { content?: string } }[] };
-    const written = JSON.parse(body.choices?.[0]?.message?.content || "{}") as { text?: string; after?: string; enter?: string };
-    return { text: written.text?.trim() ?? "", said: written.after === "something_else", enter: written.enter === "adds_or_finds" };
+    const written = JSON.parse(body.choices?.[0]?.message?.content || "{}") as { text?: string; after?: StepAnswer["after"]; enter?: string };
+    return { text: written.text?.trim() ?? "", ...(written.after ? { after: written.after } : {}), enter: written.enter === "adds_or_finds" };
   };
   return async (question, signal) => {
     const started = Date.now();

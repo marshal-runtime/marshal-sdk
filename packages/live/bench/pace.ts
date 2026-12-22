@@ -77,7 +77,7 @@ for (const scene of SCENES) {
   const trace: string[] = [];
   const hands = new Hands({ driver: app.driver, decide, allowChange: whenTheyAsked });
   let endAt = 0;
-  const reflex = new Reflex({ hands, onProblem: (error) => trace.push(String(error).slice(0, 200)), onDecision: (answer, words, finished) => trace.push(`${answer.next} ${JSON.stringify(answer.step ?? null)} p=${answer.confidence.toFixed(2)} ch=${answer.changes.toFixed(2)} asks=${(answer.asks ?? 0).toFixed(2)} asked=${(answer.asked ?? 0).toFixed(2)} said=${answer.said ?? "-"} ${answer.text ?? ""} ${answer.ms}ms «${words.trim().slice(-60)}»${finished ? " END" : ""}`) });
+  const reflex = new Reflex({ hands, onProblem: (error) => trace.push(String(error).slice(0, 200)), onDecision: (answer, words, finished) => trace.push(`${answer.next} ${JSON.stringify(answer.step ?? null)} p=${answer.confidence.toFixed(2)} ch=${answer.changes.toFixed(2)} asks=${(answer.asks ?? 0).toFixed(2)} asked=${(answer.asked ?? 0).toFixed(2)} after=${answer.after ?? "-"} ${answer.text ?? ""} ${answer.ms}ms «${words.trim().slice(-60)}»${finished ? " END" : ""}`) });
   const words = scene.say.split(" ");
   for (const [index, word] of words.entries()) {
     reflex.hear((index ? " " : "") + word);

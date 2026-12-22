@@ -51,6 +51,9 @@ export class Reflex {
   /** A step that only waited for the end of the words: done without deciding again when no word was added and the screen is the same. */
   private held: { words: string; screen: string; answer: StepAnswer } | undefined;
 
+  /** The last text written down for a field, and the words it was taken from. */
+  private draft: { text: string; words: string } | undefined;
+
   constructor(private readonly options: ReflexOptions) {}
 
   /** Another piece of what the person is saying. */
@@ -81,6 +84,7 @@ export class Reflex {
     this.utterance += 1;
     this.spent = false;
     this.held = undefined;
+    this.draft = undefined;
     this.done = [];
     this.finished = false;
     this.version += 1;
@@ -127,7 +131,10 @@ export class Reflex {
           const sure = this.options.minConfidence ?? (finished && answer.changes < CHANGES_FROM && (answer.asks ?? 0) >= SURELY_ASKS ? MIN_CONFIDENCE_ASKED : MIN_CONFIDENCE);
           if (answer.next !== "act" || !answer.step || answer.confidence < sure) return false;
           const dictated = answer.step.kind === "type" && answer.step.value === THEIR_WORDS;
-          if (!finished && ((dictated && !answer.said) || answer.changes >= CHANGES_FROM)) {
+          // The same text again though they have said more since: what they said more belongs to something else, even if the writer saw nothing after it.
+          const moved = answer.after === "something_else" || (answer.after === "nothing" && this.draft !== undefined && this.draft.text === answer.text && this.draft.words !== words.trim());
+          if (dictated && answer.text) this.draft = { text: answer.text, words: words.trim() };
+          if (!finished && ((dictated && !moved) || answer.changes >= CHANGES_FROM)) {
             this.held = { words, screen, answer };
             return false;
           }
