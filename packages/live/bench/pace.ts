@@ -72,6 +72,8 @@ const SCENES: readonly { name: string; app: () => App; say: string | readonly st
   { name: "three edits, glued word", app: todos("New Todo Input"), say: ["Add", "buymilk", "then", "call", "the", "bank", "and", "mark", "buy", "milk as", "done"], want: ["add buy milk", "add call the bank", "check buy milk"], never: ["add add buymilk", "add buymilk"] },
   // Heard wrong at the end, with pauses in the middle of a phrase.
   { name: "three edits, misheard", app: todos("New Todo Input"), say: ["Buy", "milk", "then", "add", "call the", "bank", "and", "mark", "buy", "milk is", "done"], want: ["add buy milk", "add call the bank", "check buy milk"] },
+  // The transcript lost "plants". The voice model still heard it, so nothing here may write half of it.
+  { name: "a lost word", app: todos("New Todo Input"), say: ["Add", "water the", "then", "add", "call", "mom", "and", "tick", "off", "water the", "plants"], want: [], never: ["add water the", "write water the", "add water"] },
   { name: "one long item", app: todos(), say: "Add a reminder to call the bank about the mortgage before the end of the week.", want: ["add "], never: ["write call", "write call the bank", "write reminder"] },
   { name: "changed mid-item", app: todos(), say: "Add buy milk, no wait, buy oat milk.", want: ["add buy oat milk"], never: ["add buy milk"] },
   { name: "a mail", app: mail, say: "Write to Rina, the subject is lunch, and say I will be ten minutes late. Then send it.", want: ["to: ", "subject: lunch", "body: ", "sent"], never: ["discarded"] },

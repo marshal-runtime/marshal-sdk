@@ -55,6 +55,8 @@ export class Reflex {
   private used = 0;
   /** What these words already ticked or wrote. The same words never do it again: a second press would undo the first, a second text would double it. */
   private readonly once = new Set<string>();
+  /** The field that holds a text of theirs nobody pressed Enter for. */
+  private waiting: string | undefined;
   /** The field the last text was meant for. */
   private field: string | undefined;
 
@@ -90,6 +92,7 @@ export class Reflex {
     this.held = undefined;
     this.used = 0;
     this.once.clear();
+    this.waiting = undefined;
     this.field = undefined;
     this.done = [];
     this.finished = false;
@@ -141,6 +144,8 @@ export class Reflex {
           if (answer.next !== "act" || !answer.step || answer.confidence < sure) return false;
           const dictated = answer.step.kind === "type" && answer.step.value === THEIR_WORDS;
           if (dictated && answer.step.kind === "type") this.field = answer.step.ref;
+          // A transcript loses words. The voice model heard them all, and writes this one with its own call.
+          if (dictated && finished && answer.after === "unfinished") return false;
           if (!finished && ((dictated && answer.after !== "something_else") || answer.changes >= CHANGES_FROM)) {
             this.held = { words, screen, answer };
             return false;
@@ -150,16 +155,21 @@ export class Reflex {
           const on = "ref" in step ? look.controls.find(({ ref }) => ref === step.ref) : undefined;
           const mark = on && (dictated || (step.kind === "click" && on.on !== undefined)) ? JSON.stringify([step.kind, on.role, on.label, dictated ? answer.text?.toLowerCase() : ""]) : undefined;
           if (mark && this.once.has(mark)) return false;
+          const enter = async (ref: string): Promise<void> => {
+            const entered = await hands.perform({ next: "act", step: { kind: "submit", ref }, confidence: answer.confidence, changes: 0, ms: 0 }, look, words, "heard", undefined, deciding.signal);
+            if (entered === "acted") this.done.push(hands.history[hands.history.length - 1]?.did ?? "");
+          };
+          // A box that takes one text after the other: the one still in it would be lost under the next.
+          if (dictated && answer.enter && on && this.waiting === on.label) await enter(on.ref);
           const outcome = await hands.perform(answer, look, words, "heard", answer.text, deciding.signal);
           if (outcome !== "acted") return false;
+          if (dictated) this.waiting = answer.enter ? undefined : on?.label;
+          else if (step.kind === "submit") this.waiting = undefined;
           if (mark && utterance === this.utterance) this.once.add(mark);
           // With nothing said after it, the same words may still want it entered: they are looked at once more.
           if (dictated && utterance === this.utterance && (answer.rest || answer.enter)) this.used = upTo - (answer.rest?.length ?? 0);
           this.done.push(hands.history[hands.history.length - 1]?.did ?? "");
-          if (dictated && answer.enter && answer.step.kind === "type") {
-            const entered = await hands.perform({ next: "act", step: { kind: "submit", ref: answer.step.ref }, confidence: answer.confidence, changes: 0, ms: 0 }, look, words, "heard", undefined, deciding.signal);
-            if (entered === "acted") this.done.push(hands.history[hands.history.length - 1]?.did ?? "");
-          }
+          if (dictated && answer.enter && step.kind === "type") await enter(step.ref);
           return true;
         });
         // One step done: the same words may ask for another.
