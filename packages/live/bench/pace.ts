@@ -69,6 +69,7 @@ const SCENES: readonly { name: string; app: () => App; say: string | readonly st
   // As a call's transcript brought it: pieces of one to two words, and the second "add" lost.
   { name: "three edits, as heard", app: todos("New Todo Input"), say: ["Add", "buy", "milk,", "then", "call the", "bank,", "and", "then", "mark", "buy", "milk as", "done"], want: ["add buy milk", "add call the bank", "check buy milk"], never: ["add add buy milk"] },
   { name: "three edits, no commas", app: todos("New Todo Input"), say: ["Add", "buy", "milk", "then", "call the", "bank", "and then", "mark", "buy", "milk as", "done"], want: ["add buy milk", "add call the bank", "check buy milk"], never: ["add add buy milk"] },
+  { name: "three edits, glued word", app: todos("New Todo Input"), say: ["Add", "buymilk", "then", "call", "the", "bank", "and", "mark", "buy", "milk as", "done"], want: ["add buy milk", "add call the bank", "check buy milk"], never: ["add add buymilk", "add buymilk"] },
   { name: "one long item", app: todos(), say: "Add a reminder to call the bank about the mortgage before the end of the week.", want: ["add "], never: ["write call", "write call the bank", "write reminder"] },
   { name: "changed mid-item", app: todos(), say: "Add buy milk, no wait, buy oat milk.", want: ["add buy oat milk"], never: ["add buy milk"] },
   { name: "a mail", app: mail, say: "Write to Rina, the subject is lunch, and say I will be ten minutes late. Then send it.", want: ["to: ", "subject: lunch", "body: ", "sent"], never: ["discarded"] },

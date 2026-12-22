@@ -29,11 +29,13 @@ const MIN_CONFIDENCE = 0.6;
 const MIN_CONFIDENCE_ASKED = 0.5;
 const SURELY_ASKS = 0.9;
 /** For a step that changes something: whether they ordered a change says nothing about which button is the right one. */
-const MIN_CONFIDENCE_CHANGES = 0.85;
+const MIN_CONFIDENCE_CHANGES = 0.75;
 const FINISHED_AFTER_MS = 650;
 /** Words this soon after a pause go on with the same request: people stop to breathe, and a transcript stalls, in the middle of a sentence. */
 const SAME_TALK_MS = 4_000;
 const MAX_STEPS = 12;
+/** Anything but punctuation. */
+const SAYS = /[\p{L}\p{N}]/u;
 
 export class Reflex {
   private words = "";
@@ -51,8 +53,10 @@ export class Reflex {
   /** A step that only waited for the end of the words: done without deciding again when no word was added and the screen is the same. */
   private held: { words: string; screen: string; answer: StepAnswer } | undefined;
 
-  /** The last text written down for a field, and the words it was taken from. */
-  private draft: { ref: string; text: string; words: string } | undefined;
+  /** How much of the words was used up by what was written from them: only what comes after is still to be done. */
+  private used = 0;
+  /** The field the last text was meant for. */
+  private field: string | undefined;
 
   constructor(private readonly options: ReflexOptions) {}
 
@@ -84,7 +88,8 @@ export class Reflex {
     this.utterance += 1;
     this.spent = false;
     this.held = undefined;
-    this.draft = undefined;
+    this.used = 0;
+    this.field = undefined;
     this.done = [];
     this.finished = false;
     this.version += 1;
@@ -102,9 +107,12 @@ export class Reflex {
     const { hands } = this.options;
     try {
       let seen = -1;
-      while (!this.off && seen !== this.version && this.words.trim() && this.done.length < MAX_STEPS) {
+      while (!this.off && seen !== this.version && SAYS.test(this.words.slice(this.used)) && this.done.length < MAX_STEPS) {
         seen = this.version;
-        const words = this.words;
+        const { utterance } = this;
+        const words = this.words.slice(this.used).trim();
+        const earlier = this.words.slice(0, this.used).trim();
+        const upTo = this.words.trimEnd().length;
         const finished = this.finished;
         if (hands.goal !== undefined) {
           await this.during(hands.goal, words, finished);
@@ -122,7 +130,7 @@ export class Reflex {
           this.held = undefined;
           let answer: StepAnswer;
           try {
-            answer = held ?? await hands.options.decide({ from: "heard", words, finished, done: this.done, values: [], look, ...(this.draft ? { field: this.draft.ref } : {}) }, deciding.signal);
+            answer = held ?? await hands.options.decide({ from: "heard", words, finished, done: this.done, values: [], look, ...(earlier ? { earlier } : {}), ...(this.field ? { field: this.field } : {}) }, deciding.signal);
           } catch (error) {
             if (!deciding.signal.aborted) this.options.onProblem?.(error);
             return false;
@@ -131,16 +139,16 @@ export class Reflex {
           const sure = this.options.minConfidence ?? ((finished || answer.after === "something_else") && answer.changes < CHANGES_FROM && (answer.asks ?? 0) >= SURELY_ASKS ? MIN_CONFIDENCE_ASKED : MIN_CONFIDENCE);
           if (answer.next !== "act" || !answer.step || answer.confidence < sure) return false;
           const dictated = answer.step.kind === "type" && answer.step.value === THEIR_WORDS;
-          // The same text again though they have said more since: what they said more belongs to something else, even if the writer saw nothing after it.
-          const moved = answer.after === "something_else" || (answer.after === "nothing" && this.draft !== undefined && this.draft.text === answer.text && this.draft.words !== words.trim());
-          if (dictated && answer.text && answer.step.kind === "type") this.draft = { ref: answer.step.ref, text: answer.text, words: words.trim() };
-          if (!finished && ((dictated && !moved) || answer.changes >= CHANGES_FROM)) {
+          if (dictated && answer.step.kind === "type") this.field = answer.step.ref;
+          if (!finished && ((dictated && answer.after !== "something_else") || answer.changes >= CHANGES_FROM)) {
             this.held = { words, screen, answer };
             return false;
           }
           if (answer.changes >= CHANGES_FROM && answer.confidence < MIN_CONFIDENCE_CHANGES) return false;
           const outcome = await hands.perform(answer, look, words, "heard", answer.text, deciding.signal);
           if (outcome !== "acted") return false;
+          // With nothing said after it, the same words may still want it entered: they are looked at once more.
+          if (dictated && utterance === this.utterance && (answer.rest || answer.enter)) this.used = upTo - (answer.rest?.length ?? 0);
           this.done.push(hands.history[hands.history.length - 1]?.did ?? "");
           if (dictated && answer.enter && answer.step.kind === "type") {
             const entered = await hands.perform({ next: "act", step: { kind: "submit", ref: answer.step.ref }, confidence: answer.confidence, changes: 0, ms: 0 }, look, words, "heard", undefined, deciding.signal);
