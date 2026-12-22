@@ -35,6 +35,8 @@ export interface StepQuestion {
   readonly pointing?: string;
   readonly values: readonly StepValue[];
   readonly look: Look;
+  /** which only: `look` holds just what has a word of theirs on it. */
+  readonly narrowed?: true;
 }
 
 export interface StepAnswer {
@@ -100,6 +102,8 @@ const SURELY_ASKS = 0.9;
 const ASKED_FROM = 0.5;
 /** Below this it is a guess which thing they mean. */
 const FOUND_FROM = 0.6;
+/** Among those found by their own word (a row and the button in it, say) the likeliest will do from here on, when it is surely one of them. */
+const ONE_OF_FEW_FROM = 0.3;
 /** From here on a goal is met, whichever next step looks best: among many steps "done" is only one more choice. */
 const MET_FROM = 0.7;
 
@@ -275,12 +279,12 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
     const after = written.reads === "cut_off" ? "unfinished" : rest && written.after !== "taking_it_back" ? "something_else" : written.after === "unfinished" ? "nothing" : written.after;
     return { text: written.text?.trim() ?? "", ...(rest ? { rest } : {}), ...(after ? { after } : {}), enter: written.enter === "adds_or_finds" };
   };
-  const which = async ({ words, pointing, look }: StepQuestion, signal: AbortSignal | undefined): Promise<Pick<StepAnswer, "next" | "show" | "confidence">> => {
+  const which = async ({ words, pointing, look, narrowed }: StepQuestion, signal: AbortSignal | undefined): Promise<Pick<StepAnswer, "next" | "show" | "confidence">> => {
     const things = [...look.controls.slice(0, MAX_CONTROLS), ...(look.things ?? []).slice(0, MAX_THINGS)].filter(({ label }) => label);
     const others = look.windows && look.windows.length > 1 ? look.windows : undefined;
     const theirs = [...new Set(words.split(/\s+/).map((word) => word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "")).filter(Boolean))].slice(-MAX_WORDS);
     const likeliest = (chances: readonly { value?: string; probability?: number }[]) => chances.reduce<{ value?: string; probability?: number }>((top, entry) => ((entry.probability ?? 0) > (top.probability ?? 0) ? entry : top), {});
-    const { best, windows, findBy } = await ask(
+    const { best, chances, windows, findBy } = await ask(
       [`What they said: ${words}`, ...(pointing ? [`They are pointing at: ${pointing}`] : []), `The window they work in: ${look.title}`].join("\n"),
       [
         { type: "choice", name: "next", instructions: WHICH, choices: [...things.map(({ ref, role, label }) => ({ value: ref, description: `${role} "${label}"` })), { value: "elsewhere" }, { value: "several" }] },
@@ -293,6 +297,11 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
     if (window.value && !others?.find((one) => one.window === window.value)?.front) return { next: "act", show: { window: window.value }, confidence: window.probability ?? 0 };
     const found = things.find(({ ref }) => ref === best.value);
     if (found && (best.probability ?? 0) >= FOUND_FROM) return { next: "act", show: { ref: found.ref }, confidence: best.probability ?? 0 };
+    if (narrowed) {
+      const here = chances.filter(({ value }) => things.some(({ ref }) => ref === value));
+      const [top, surely] = [likeliest(here), here.reduce((sum, { probability = 0 }) => sum + probability, 0)];
+      return top.value && (top.probability ?? 0) >= ONE_OF_FEW_FROM ? { next: "act", show: { ref: top.value }, confidence: surely } : { next: "done", confidence: surely };
+    }
     // Not here, or many that are much alike: their own word tells which, also beyond what is listed.
     const word = best.value === "several" ? {} : likeliest(findBy);
     return { next: "done", ...(word.value ? { show: { find: word.value } } : {}), confidence: (word.value ? word : best).probability ?? 0 };

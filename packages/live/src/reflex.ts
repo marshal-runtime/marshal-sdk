@@ -53,7 +53,7 @@ const TAKES_BACK_FROM = 0.5;
 
 /** Surer than a guess, but a wrong outline costs only a look: the voice model's own marks replace it. */
 const SHOW_FROM = 0.6;
-/** Looking in another window, or for a word further down, only takes a moment. */
+/** Looking in another window, or for a word further down, only takes a moment; and what carries their own word is hardly the wrong thing. */
 const LOOK_FROM = 0.5;
 const LABEL_MAX = 60;
 const NOTHING: Look = { url: "", title: "", text: "", controls: [] };
@@ -301,7 +301,7 @@ export class Reflex {
         for (;;) {
           look = await driver.look(undefined, { things: true, ...where });
           const { windows, ...rest } = look;
-          answer = await decide({ from: "which", ...hands.pointing(), words, finished, done: [], values: [], look: where.window || !windows ? rest : look });
+          answer = await decide({ from: "which", ...hands.pointing(), words, finished, done: [], values: [], look: where.window || !windows ? rest : look, ...(where.find ? { narrowed: true } : {}) });
           this.options.onDecision?.(answer, words, finished);
           const { show } = answer;
           if (over() || !show || answer.confidence < LOOK_FROM) break;
@@ -309,7 +309,7 @@ export class Reflex {
           else if ("find" in show && !where.find) where = { ...where, find: show.find };
           else break;
         }
-        if (over() || !answer.show || !("ref" in answer.show) || answer.confidence < SHOW_FROM) continue;
+        if (over() || !answer.show || !("ref" in answer.show) || answer.confidence < (where.find ? LOOK_FROM : SHOW_FROM)) continue;
         const { ref } = answer.show;
         const label = [...look.controls, ...(look.things ?? [])].find((thing) => thing.ref === ref)?.label.slice(0, LABEL_MAX) ?? "";
         if ((await driver.annotate([{ kind: "outline", ref, label }])) !== 0 && !over()) this.shown = label;
