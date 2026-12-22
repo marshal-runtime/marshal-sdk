@@ -159,6 +159,9 @@ export class Reflex {
         // One step done: the same words may ask for another.
         if (acted) seen = -1;
       }
+    } catch (error) {
+      // A screen that can not be read or pressed any more (its page was closed, say). Nobody awaits this work, so it is reported here; the next words try again.
+      if (!this.off) this.options.onProblem?.(error);
     } finally {
       this.busy = false;
     }
