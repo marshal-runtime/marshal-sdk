@@ -48,6 +48,8 @@ export interface StepAnswer {
   readonly asks?: number;
   /** heard only: chance that the person themselves told the hands to make that very change now. A host's gate may go on it. */
   readonly asked?: number;
+  /** heard only, while they talk: chance that they have said what they ask for to its end. */
+  readonly whole?: number;
   /** heard only, with `lately`: chance that their words take some of that back or change it. */
   readonly takesBack?: number;
   /** goal only: the values they took back while speaking. The answer is for the goal without them. */
@@ -120,6 +122,9 @@ const takesBackOf = (lately: readonly string[]): string =>
 const GONE_FROM = 0.5;
 const goneOf = (said: string, text: string): string => `The person said: "${said}". Did they take back "${text}" while speaking, by calling it off or by correcting it to something else, so that it is not to be done any more?`;
 const ASKS = "Are the person's words a request to do something on this screen now, or their answer to what the screen asks them? No when they talk about something, ask the assistant a question, or give the assistant work to do elsewhere.";
+
+const WHOLE =
+  "Do the person's words so far end where a request ends, so that the last thing they asked for can be done as it was said? Whether they go on to ask for more does not matter. No when the last sentence is broken off and something in it is still to come.";
 
 const ASKED = "Did the person just give an order that changes something: send it, place it, pay it, delete it, publish it, turn it on or off, or the like? Yes when their words tell you to do it, however short they are. No when they mention it, ask about it, plan it, wonder aloud, or say not to.";
 
@@ -229,6 +234,7 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
       changes: answer("changes")?.probability,
       asked: answer("asked")?.probability,
       met: answer("met")?.probability,
+      whole: answer("whole")?.probability,
       takesBack: answer("takes_back")?.probability,
       gone: new Map((body.answers ?? []).flatMap(({ name = "", probability = 0 }) => (name.startsWith(GONE) ? [[name.slice(GONE.length), probability] as const] : []))),
     };
@@ -274,7 +280,7 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
     const lately = question.from === "heard" ? (question.lately ?? []) : [];
     const aloud = question.from === "goal" && question.said ? question.values.filter((value) => value.aloud) : [];
     const asSaid = question.from === "goal" && question.said ? AS_THEY_SAID : "";
-    const { best, chances, changes, asks, asked, met, takesBack, gone } = await ask(
+    const { best, chances, changes, asks, asked, met, whole, takesBack, gone } = await ask(
       look.picture ? [{ role: "user", content: [{ type: "input_text", text: state }, { type: "input_image", image_url: `data:image/jpeg;base64,${look.picture}` }] }] : state,
       [
         {
@@ -290,7 +296,7 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
           ],
         },
         { type: "predicate", name: "changes", instructions: CHANGES },
-        ...(question.from === "heard" ? [{ type: "predicate", name: "asks", instructions: ASKS }, { type: "predicate", name: "asked", instructions: ASKED }, ...(question.done.length ? [{ type: "predicate", name: "met", instructions: HEARD_MET }] : []), ...(lately.length ? [{ type: "predicate", name: "takes_back", instructions: takesBackOf(lately) }] : [])] : [{ type: "predicate", name: "met", instructions: MET + asSaid }, ...aloud.map(({ name, aloud: text = "" }) => ({ type: "predicate", name: GONE + name, instructions: goneOf(question.said ?? "", text) }))]),
+        ...(question.from === "heard" ? [{ type: "predicate", name: "asks", instructions: ASKS }, { type: "predicate", name: "asked", instructions: ASKED }, ...(question.finished ? [] : [{ type: "predicate", name: "whole", instructions: WHOLE }]), ...(question.done.length ? [{ type: "predicate", name: "met", instructions: HEARD_MET }] : []), ...(lately.length ? [{ type: "predicate", name: "takes_back", instructions: takesBackOf(lately) }] : [])] : [{ type: "predicate", name: "met", instructions: MET + asSaid }, ...aloud.map(({ name, aloud: text = "" }) => ({ type: "predicate", name: GONE + name, instructions: goneOf(question.said ?? "", text) }))]),
       ],
       signal,
     );
@@ -303,7 +309,7 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
     }
     if ((met ?? 0) >= MET_FROM) {
       unwanted.abort();
-      return { next: "done", confidence: met ?? 0, changes: 0, ...(asks === undefined ? {} : { asks }), ms: Date.now() - started };
+      return { next: "done", confidence: met ?? 0, changes: 0, ...(asks === undefined ? {} : { asks }), ...(whole === undefined ? {} : { whole }), ms: Date.now() - started };
     }
     if (best.value === "gesture") {
       const gesture = await gestureOf(state, question, signal);
@@ -331,6 +337,7 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
       changes: step && (step.kind === "select" || step.kind === "scroll" || step.kind === "type") ? 0 : (changes ?? 1),
       ...(asks === undefined ? {} : { asks }),
       ...(asked === undefined ? {} : { asked }),
+      ...(whole === undefined ? {} : { whole }),
       ...(takesBack === undefined ? {} : { takesBack }),
       ms: Date.now() - started,
     };
