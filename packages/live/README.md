@@ -41,6 +41,7 @@ of a chart or picture, by a box on the picture it sees; the box is then tied to 
 - `bench/frames.ts` checks hands in sealed frames, a frame in a frame, and marks that follow, in a headless Chromium. No model, no key.
 
 - `bench/reaction.ts` times a tool call.
+- `bench/greeting.ts` times the silence before a call that is to speak first does.
 - `bench/talk.ts` runs a whole call in a real Chrome on `bench/shop.html`, where the page reports its own changes.
 - `bench/decide.ts` asks the decisions alone, on written screens.
 - `bench/pace.ts <out> <label> bench/ears.json` replays nine recorded requests, with their real timing, against small simulated apps.
