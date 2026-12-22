@@ -11,6 +11,8 @@ export interface StepQuestion {
   readonly goal?: string;
   /** heard only: the person has stopped talking. */
   readonly finished?: boolean;
+  /** heard only: the field their last words were for. Its text is then drafted next to the decision instead of after it. */
+  readonly field?: string;
   /** What the hands already did for these words, oldest first. */
   readonly done: readonly string[];
   readonly values: readonly { readonly name: string; readonly about: string }[];
@@ -192,6 +194,13 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
       `Controls:\n${look.controls.slice(0, MAX_CONTROLS).map(describeControl).join("\n")}`,
       `Text on screen:\n${look.text.slice(0, TEXT_MAX)}`,
     ].join("\n\n");
+    // Deciding and writing down take longer in turn than side by side, so where the field is as good as known both start now.
+    const fields = question.from === "heard" && !question.values.length ? look.controls.filter((control) => control.takesText && !control.secret) : [];
+    const likely = fields.find(({ ref }) => ref === question.field) ?? (fields.length === 1 ? fields[0] : undefined);
+    const unwanted = new AbortController();
+    const early = likely && write(question, likely, signal ? AbortSignal.any([signal, unwanted.signal]) : unwanted.signal);
+    // oxlint-disable-next-line landmines/no-silent-catch, zygstinct/no-swallowed-catch -- a draft nobody waits for may fail; one that is waited for is awaited below and throws there
+    early?.catch(() => undefined);
     const { best, chances, changes, asks, asked } = await ask(
       look.picture ? [{ role: "user", content: [{ type: "input_text", text: state }, { type: "input_image", image_url: `data:image/jpeg;base64,${look.picture}` }] }] : state,
       [
@@ -222,7 +231,9 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
     const steps = chances.reduce((sum, entry) => sum + (offers.some(({ value }) => value === entry.value) ? (entry.probability ?? 0) : 0), 0);
     const confidence = step && question.from === "heard" ? Math.min(asks ?? 0, (best.probability ?? 0) / (steps || 1)) : (best.probability ?? 0);
     const field = step?.kind === "type" && step.value === THEIR_WORDS ? look.controls.find((control) => control.ref === step.ref) : undefined;
-    const written = field && confidence >= WRITE_FROM ? await write(question, field, signal) : undefined;
+    const wanted = field !== undefined && confidence >= WRITE_FROM;
+    if (!wanted || field.ref !== likely?.ref) unwanted.abort();
+    const written = !wanted ? undefined : early && field.ref === likely?.ref ? await early : await write(question, field, signal);
     return {
       next: offer ? "act" : best.value === "done" || best.value === "theirs" ? best.value : "wait",
       ...(step ? { step } : {}),

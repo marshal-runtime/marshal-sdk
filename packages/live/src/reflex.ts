@@ -52,7 +52,7 @@ export class Reflex {
   private held: { words: string; screen: string; answer: StepAnswer } | undefined;
 
   /** The last text written down for a field, and the words it was taken from. */
-  private draft: { text: string; words: string } | undefined;
+  private draft: { ref: string; text: string; words: string } | undefined;
 
   constructor(private readonly options: ReflexOptions) {}
 
@@ -122,7 +122,7 @@ export class Reflex {
           this.held = undefined;
           let answer: StepAnswer;
           try {
-            answer = held ?? await hands.options.decide({ from: "heard", words, finished, done: this.done, values: [], look }, deciding.signal);
+            answer = held ?? await hands.options.decide({ from: "heard", words, finished, done: this.done, values: [], look, ...(this.draft ? { field: this.draft.ref } : {}) }, deciding.signal);
           } catch (error) {
             if (!deciding.signal.aborted) this.options.onProblem?.(error);
             return false;
@@ -133,7 +133,7 @@ export class Reflex {
           const dictated = answer.step.kind === "type" && answer.step.value === THEIR_WORDS;
           // The same text again though they have said more since: what they said more belongs to something else, even if the writer saw nothing after it.
           const moved = answer.after === "something_else" || (answer.after === "nothing" && this.draft !== undefined && this.draft.text === answer.text && this.draft.words !== words.trim());
-          if (dictated && answer.text) this.draft = { text: answer.text, words: words.trim() };
+          if (dictated && answer.text && answer.step.kind === "type") this.draft = { ref: answer.step.ref, text: answer.text, words: words.trim() };
           if (!finished && ((dictated && !moved) || answer.changes >= CHANGES_FROM)) {
             this.held = { words, screen, answer };
             return false;
