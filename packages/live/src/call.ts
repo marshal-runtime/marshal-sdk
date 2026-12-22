@@ -84,7 +84,7 @@ export interface LiveCallOptions {
   /** Runs every tool not in `tools` (a host whose tools live on a server). */
   readonly otherTool?: (name: string, args: Record<string, unknown>, context: ToolContext) => Promise<Record<string, unknown>>;
   /** Hands on an interface. The call then also answers the tools in HANDS_TOOLS. */
-  readonly hands?: HandsOptions & { /** false: only the model's own tool calls move the hands. minConfidence: higher where most talk is not about the screen. */ readonly reflex?: false | Pick<ReflexOptions, "minConfidence" | "onDecision">; /** The eye whose pictures show exactly what these hands work on. With it, a part of the picture can be pointed at. */ readonly eye?: string };
+  readonly hands?: HandsOptions & { /** false: only the model's own tool calls move the hands. minConfidence: higher where most talk is not about the screen. */ readonly reflex?: false | Pick<ReflexOptions, "minConfidence" | "onDecision" | "when">; /** The eyes whose pictures show exactly what these hands work on. With one, a part of the picture can be pointed at. */ readonly eye?: string | readonly string[] };
   /** What the call can look at, by name. The name is also the picture stream's. */
   readonly eyes?: Readonly<Record<string, Eye>>;
   readonly drawNote?: DrawNote;
@@ -98,6 +98,8 @@ export interface LiveCallOptions {
   readonly frameEveryMs?: number;
   readonly retryDelay?: (failures: number) => Promise<void>;
 }
+
+const FIND = { type: "string", description: "A word or a number that is written on what you look for, as short as will tell it apart" } as const;
 
 /** The tools a call with hands declares to the model. Add them to the ticket's tools on the server. */
 export const HANDS_TOOLS = [
@@ -116,7 +118,7 @@ export const HANDS_TOOLS = [
     },
   },
   { name: "stop_hands", description: "Stops the hands at once.", parameters: { type: "object", properties: {} } },
-  { name: "read_screen", description: "What is on their screen now: its title and text, the controls, and the other things that can be pointed at (headings, rows, pictures), each with a ref. What is marked away is scrolled out of sight.", parameters: { type: "object", properties: {} } },
+  { name: "read_screen", description: "What is on their screen now: its title and text, the controls, and the other things that can be pointed at (headings, rows, pictures), each with a ref. What is marked away is scrolled out of sight. A long list or page has more than fits here: with find, it is searched to its end.", parameters: { type: "object", properties: { find: FIND } } },
   {
     name: "point_at",
     description:
@@ -128,6 +130,19 @@ export const HANDS_TOOLS = [
     },
   },
 ] as const;
+
+const WINDOW = { type: "string", description: "Which window, by its id from read_screen's windows. Without it, the one they work in" } as const;
+/** The same tools for hands that reach every window on the screen, not one page. */
+export const SCREEN_TOOLS = HANDS_TOOLS.map((tool) => {
+  if (tool.name === "do") return { ...tool, parameters: { ...tool.parameters, properties: { ...tool.parameters.properties, window: WINDOW } } };
+  if (tool.name === "read_screen")
+    return {
+      ...tool,
+      description: "What is in one window on their screen now: its title and text, the controls, and the other things that can be pointed at (headings, rows, pictures), each with a ref. What is marked away is scrolled out of sight. A long list or page has more than fits here: with find, it is searched to its end. windows names every window that is open there, in any app.",
+      parameters: { type: "object", properties: { find: FIND, window: WINDOW } },
+    };
+  return tool;
+});
 
 const IDLE: CallState = { phase: "idle", muted: false, speaking: false, lines: [], actions: [] };
 const CARRY_LINES = 30;
@@ -346,7 +361,7 @@ export class LiveCall {
           const values = (Array.isArray(args.values) ? args.values : []).flatMap((value) => (isRecord(value) && words(value.name) && words(value.text) ? [{ name: words(value.name), about: words(value.about), text: words(value.text) }] : []));
           this.changeOkay = args.their_yes === true;
           try {
-            const result = await hands.run(words(args.goal), values, signal);
+            const result = await hands.run(words(args.goal), values, signal, words(args.window) || undefined);
             const already = hands.history.filter((step) => step.by === "heard").slice(-4).map((step) => step.did);
             return { ok: result.state === "done", ...result, ...(already.length ? { already_done_as_they_spoke: already } : {}) };
           } finally {
@@ -365,8 +380,9 @@ export class LiveCall {
       read_screen: {
         parallel: true,
         doing: () => "Looking",
-        run: async (_args, { signal }) => {
-          const { picture: _picture, ...look } = await hands.options.driver.look(signal, { things: true });
+        run: async (args, { signal }) => {
+          const [window, find] = [words(args.window), words(args.find)];
+          const { picture: _picture, ...look } = await hands.options.driver.look(signal, { things: true, ...(find ? { find } : {}), ...(window ? { window } : {}) });
           return { ok: true, ...look };
         },
       },
@@ -376,13 +392,14 @@ export class LiveCall {
         run: async (args) => {
           if (!hands.options.driver.annotate) return { ok: false, error: "Nothing can be drawn on this screen." };
           const asked = (Array.isArray(args.marks) ? args.marks : []).filter(isRecord);
-          const seen = this.options.hands?.eye;
-          if (asked.some((mark) => mark.box && !words(mark.ref)) && (!seen || this.current.eyes !== seen)) return { ok: false, error: seen ? `A box needs your eyes on ${seen}: look there first, or use a ref from read_screen.` : "Use a ref from read_screen." };
+          const seen = [this.options.hands?.eye ?? []].flat();
+          const eye = seen.find((name) => name === this.current.eyes);
+          if (asked.some((mark) => mark.box && !words(mark.ref)) && !eye) return { ok: false, error: seen.length ? `A box needs your eyes on ${seen.join(" or ")}: look there first, or use a ref from read_screen.` : "Use a ref from read_screen." };
           const marks = asked.flatMap((mark): Mark[] => {
             const label = words(mark.label);
             if (words(mark.ref)) return [{ kind: "outline", ref: words(mark.ref), label }];
             const area = areaOf(mark.box);
-            return area ? [{ kind: "area", area, label }] : mark.box ? [] : [{ kind: "text", text: label }];
+            return area ? [{ kind: "area", area, label, ...(eye ? { eye } : {}) }] : mark.box ? [] : [{ kind: "text", text: label }];
           });
           const drawn = await hands.options.driver.annotate(marks);
           const missing = asked.length - (drawn ?? marks.length);

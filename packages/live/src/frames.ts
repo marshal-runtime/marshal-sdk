@@ -18,7 +18,7 @@ export interface Box {
 
 export type FrameAsk =
   /** clip: the part of the frame that can be seen. */
-  | { readonly kind: "look"; readonly clip: Box; readonly things?: boolean }
+  | { readonly kind: "look"; readonly clip: Box; readonly things?: boolean; readonly find?: string }
   | { readonly kind: "act"; readonly step: Step; readonly text?: string }
   | { readonly kind: "at"; readonly x: number; readonly y: number }
   | { readonly kind: "marks"; readonly marks: readonly Mark[] };
@@ -44,7 +44,7 @@ export function serveFrame(createDriver: (clip: () => Box | undefined) => Driver
   const answer = async (hands: Driver, ask: FrameAsk, signal: AbortSignal): Promise<unknown> => {
     if (ask.kind === "look") {
       clip = ask.clip;
-      return hands.look(signal, ask.things ? { things: true } : {});
+      return hands.look(signal, { ...(ask.things ? { things: true } : {}), ...(ask.find ? { find: ask.find } : {}) });
     }
     if (ask.kind === "act") return hands.act(ask.step, ask.text, signal);
     if (ask.kind === "at") return hands.at?.(ask.x, ask.y);

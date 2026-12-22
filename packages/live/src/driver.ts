@@ -33,6 +33,23 @@ export interface Spot extends Thing {
   readonly text: string;
 }
 
+/** One of the windows on the screen of a driver that reaches more than one. */
+export interface ScreenWindow {
+  readonly window: string;
+  readonly app: string;
+  readonly title?: string;
+  /** The one the person works in. */
+  readonly front?: true;
+}
+
+export interface LookOptions {
+  readonly things?: boolean;
+  /** With `things`: only those that have these words, from everywhere in it. A long list has more than one look can hold. */
+  readonly find?: string;
+  /** One of the look's windows. Without it, the one the person works in. */
+  readonly window?: string;
+}
+
 export interface Look {
   readonly url: string;
   readonly title: string;
@@ -40,6 +57,8 @@ export interface Look {
   readonly controls: readonly Control[];
   /** Only when asked for: a decision about a press has no use for them. */
   readonly things?: readonly Thing[];
+  /** Everything open on the screen, for a driver that reaches more than one window. */
+  readonly windows?: readonly ScreenWindow[];
   /** Base64 JPEG, when the driver has one at no extra wait. */
   readonly picture?: string;
 }
@@ -70,12 +89,12 @@ export type Area = readonly [number, number, number, number];
 export type Mark =
   | { readonly kind: "outline"; readonly ref: string; readonly label?: string }
   /** A part of a picture or a chart, or anything that has no ref. */
-  | { readonly kind: "area"; readonly area: Area; readonly label?: string }
+  | { readonly kind: "area"; readonly area: Area; readonly label?: string; /** The eye whose picture it is a part of, where the hands' own view has more than one. */ readonly eye?: string }
   | { readonly kind: "point"; readonly x: number; readonly y: number; readonly label?: string }
   | { readonly kind: "text"; readonly text: string; readonly ref?: string };
 
 export interface Driver {
-  look(signal?: AbortSignal, options?: { readonly things?: boolean }): Promise<Look>;
+  look(signal?: AbortSignal, options?: LookOptions): Promise<Look>;
   /** Resolves once the interface has settled. `text` is the words for a type step. */
   act(step: Step, text: string | undefined, signal?: AbortSignal): Promise<{ ok: boolean; error?: string }>;
   /** Draws on top of the interface; an empty list clears it. Answers how many of the marks are there, where it can tell. */

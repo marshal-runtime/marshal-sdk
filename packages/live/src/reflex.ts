@@ -19,6 +19,8 @@ export interface ReflexOptions {
   readonly minConfidence?: number;
   /** How long after the last word the words count as finished. */
   readonly finishedAfterMs?: number;
+  /** Whether their words may be about this interface right now: false while they work somewhere else, where the voice model's own calls reach. */
+  readonly when?: () => boolean;
   readonly onDecision?: (answer: StepAnswer, words: string, finished: boolean) => void;
   /** A decision that failed; the voice model's own tool call still does the step. */
   readonly onProblem?: (error: unknown) => void;
@@ -178,7 +180,7 @@ export class Reflex {
           await this.during(hands.goal, words, finished);
           continue;
         }
-        if (this.spent) return;
+        if (this.spent || this.options.when?.() === false) return;
         const acted = await hands.exclusive(async () => {
           if (await hands.yieldToPerson()) return false;
           const look = await hands.options.driver.look();

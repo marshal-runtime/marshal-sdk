@@ -257,7 +257,8 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
     element.dispatchEvent(new view.Event("change", { bubbles: true }));
   };
 
-  const thingsIn = (within: ParentNode): Thing[] => {
+  const thingsIn = (within: ParentNode, find = ""): Thing[] => {
+    const wanted = (label: string) => label.toLowerCase().includes(find.toLowerCase());
     const things: Thing[] = [];
     const further: Thing[] = [];
     for (const element of within.querySelectorAll(`${THINGS},${INTERACTIVE}`)) {
@@ -266,12 +267,12 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
       if (ignored(element) || element.closest(HIDDEN) || (!control && element.parentElement?.closest(`${INTERACTIVE},${THINGS}`))) continue;
       if (away(element)) {
         const { ref, role, label } = control ? describe(element) : thingOf(element);
-        if (label && further.length < MAX_AWAY) further.push({ ref, role, label, away: true });
+        if (label && wanted(label) && further.length < MAX_AWAY) further.push({ ref, role, label, away: true });
         continue;
       }
       if (control || things.length >= MAX_THINGS || !visible(element) || !seenOf(element)) continue;
       const thing = thingOf(element);
-      if (thing.label || thing.role === "picture") things.push(thing);
+      if (find ? wanted(thing.label) : thing.label || thing.role === "picture") things.push(thing);
     }
     return [...things, ...further];
   };
@@ -352,7 +353,7 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
           (await framesIn(within ?? root)).map(async ({ link, clip }) => {
             const { name } = link;
             const look = await link
-              .ask({ kind: "look", clip, ...(asked?.things ? { things: true } : {}) }, FRAME_LOOK_MS)
+              .ask({ kind: "look", clip, ...(asked?.things ? { things: true } : {}), ...(asked?.find ? { find: asked.find } : {}) }, FRAME_LOOK_MS)
               .catch(() => (link.element.isConnected ? { title: name, text: UNSEEN, controls: [], things: [] } : undefined));
             const own = <Entry extends Thing>(entries: readonly Entry[] = []): Entry[] => entries.map((entry) => ({ ...entry, ref: `${name}.${entry.ref}` }));
             return look && { title: clean(link.element.title) || look.title, text: look.text, controls: own(look.controls), things: own(look.things) };
@@ -370,7 +371,7 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
       }
       const shown = views.map(({ title, text }) => `[${title}] ${text.slice(0, FRAME_TEXT)}`).join(" ");
       const text = `${shown}${shown ? " " : ""}${clean(((within as HTMLElement | undefined) ?? root.body)?.innerText, 4_000)}`.slice(0, 4_000);
-      return { url: view.location.href, title: root.title, text, controls: [...controls, ...theirs], ...(asked?.things ? { things: [...thingsIn(within ?? root), ...views.flatMap((entry) => entry.things)].sort((one, other) => Number(one.away ?? false) - Number(other.away ?? false)).slice(0, MAX_THINGS + MAX_AWAY) } : {}) };
+      return { url: view.location.href, title: root.title, text, controls: [...controls, ...theirs], ...(asked?.things ? { things: [...thingsIn(within ?? root, asked.find), ...views.flatMap((entry) => entry.things)].sort((one, other) => Number(one.away ?? false) - Number(other.away ?? false)).slice(0, MAX_THINGS + MAX_AWAY) } : {}) };
     },
     async act(step: Step, text, signal) {
       if (signal?.aborted) return { ok: false, error: "Stopped." };
