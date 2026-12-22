@@ -35,6 +35,16 @@ const FINISHED_AFTER_MS = 650;
 const SAME_TALK_MS = 4_000;
 const MAX_STEPS = 12;
 
+const bare = (text: string): string => text.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, "").replace(/\s+/g, " ").trim();
+const wordCount = (text: string): number => text.split(/\s+/).filter((part) => SAYS.test(part)).length;
+/** A text cut after its first `count` words. */
+function cut(text: string, count: number): [string, string] {
+  const parts = text.trim().split(/\s+/);
+  let at = 0;
+  for (let left = count; left > 0 && at < parts.length; at += 1) if (SAYS.test(parts[at] ?? "")) left -= 1;
+  return [parts.slice(0, at).join(" "), parts.slice(at).join(" ")];
+}
+
 export class Reflex {
   private words = "";
   private done: string[] = [];
@@ -51,7 +61,14 @@ export class Reflex {
   /** A step that only waited for the end of the words: done without deciding again when no word was added and the screen is the same. */
   private held: { words: string; screen: string; answer: StepAnswer } | undefined;
 
-  /** How much of the words was used up by what was written from them: only what comes after is still to be done. */
+  /** The stretch of talk being heard, all of it so far, and how many of its first words belong to something dealt with before. */
+  private from: string | undefined;
+  private stretch = "";
+  private skip = 0;
+  /** The words that came before that stretch. */
+  private before = "";
+
+  /** How many of the words were used up by what was written from them: only what comes after is still to be done. */
   private used = 0;
   /** What these words already ticked or wrote. The same words never do it again: a second press would undo the first, a second text would double it. */
   private readonly once = new Set<string>();
@@ -68,8 +85,29 @@ export class Reflex {
     const now = Date.now();
     if (this.finished && (this.spent || now - this.heardAt > SAME_TALK_MS)) this.begin();
     else if (this.finished) this.words += " ";
-    this.heardAt = now;
-    this.words = (this.words + piece).replace(/\s+/g, " ");
+    this.before = (this.words + piece).replace(/\s+/g, " ");
+    this.skip = wordCount(this.stretch);
+    this.arrived(this.before, complete);
+  }
+
+  /** Everything heard so far of one stretch of talk. It comes again and again, longer and better understood; only new words count as news. */
+  hearing(id: string, text: string): void {
+    if (this.off || (id === this.from && bare(text) === bare(this.stretch))) return;
+    if (id !== this.from) {
+      this.from = id;
+      this.stretch = "";
+      this.skip = 0;
+      this.before = this.words;
+    }
+    if (this.finished && (this.spent || Date.now() - this.heardAt > SAME_TALK_MS)) this.begin();
+    this.stretch = text;
+    const words = `${this.before} ${cut(text, this.skip)[1]}`.replace(/\s+/g, " ").trim();
+    if (words && bare(words) !== bare(this.words)) this.arrived(words, false);
+  }
+
+  private arrived(words: string, complete: boolean): void {
+    this.heardAt = Date.now();
+    this.words = words;
     this.version += 1;
     // A decision under way is left to finish: a step that was clear from fewer words is still what they asked for, and dropping it on every new word
     // would mean nothing is done until they stop talking.
@@ -87,6 +125,8 @@ export class Reflex {
   begin(): void {
     clearTimeout(this.endTimer);
     this.words = "";
+    this.before = "";
+    this.skip = wordCount(this.stretch);
     this.utterance += 1;
     this.spent = false;
     this.held = undefined;
@@ -111,12 +151,11 @@ export class Reflex {
     const { hands } = this.options;
     try {
       let seen = -1;
-      while (!this.off && seen !== this.version && SAYS.test(this.words.slice(this.used)) && this.done.length < MAX_STEPS) {
+      while (!this.off && seen !== this.version && SAYS.test(cut(this.words, this.used)[1]) && this.done.length < MAX_STEPS) {
         seen = this.version;
         const { utterance } = this;
-        const words = this.words.slice(this.used).trim();
-        const earlier = this.words.slice(0, this.used).trim();
-        const upTo = this.words.trimEnd().length;
+        const [earlier, words] = cut(this.words, this.used);
+        const upTo = wordCount(this.words);
         const finished = this.finished;
         if (hands.goal !== undefined) {
           await this.during(hands.goal, words, finished);
@@ -167,7 +206,7 @@ export class Reflex {
           else if (step.kind === "submit") this.waiting = undefined;
           if (mark && utterance === this.utterance) this.once.add(mark);
           // With nothing said after it, the same words may still want it entered: they are looked at once more.
-          if (dictated && utterance === this.utterance && (answer.rest || answer.enter)) this.used = upTo - (answer.rest?.length ?? 0);
+          if (dictated && utterance === this.utterance && (answer.rest || answer.enter)) this.used = upTo - wordCount(answer.rest ?? "");
           this.done.push(hands.history[hands.history.length - 1]?.did ?? "");
           if (dictated && answer.enter && step.kind === "type") await enter(step.ref);
           return true;

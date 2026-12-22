@@ -132,6 +132,8 @@ const IDLE: CallState = { phase: "idle", muted: false, speaking: false, lines: [
 const CARRY_LINES = 30;
 const ACTIONS_KEPT = 6;
 const MAX_FAILED_REOPENS = 3;
+/** Ears that dropped sooner than this never really worked. */
+const EARS_STEADY_MS = 10_000;
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const words = (value: unknown): string => (typeof value === "string" ? value : "");
@@ -156,6 +158,10 @@ export class LiveCall {
   private answers: ToolResult[] = [];
   /** The transcript the newest words came from: a new one is a new turn, which starts a new sentence. */
   private wordsFrom = "";
+  /** The listen-only line. While it is open the person's words come from it, and the voice model's own version of them is not used. */
+  private ears: Line | undefined;
+  /** Where on the screen the words the ears are writing down belong. */
+  private caption: { id: string; line: string; before: string } | undefined;
   private agentTurnOpen = false;
   private actionSeq = 0;
   private eyesRun = 0;
@@ -204,7 +210,9 @@ export class LiveCall {
     try {
       // The microphone first: its prompt can take a while, and a ticket is short-lived.
       await audio.start((pcm) => {
-        if (!this.current.muted) this.line?.audio(pcm);
+        if (this.current.muted) return;
+        this.line?.audio(pcm);
+        this.ears?.audio(pcm);
       });
       if (run !== this.run) return audio.stop();
       await this.open();
@@ -352,6 +360,8 @@ export class LiveCall {
     const ticket = await this.options.ticket(carry);
     if (lineRun !== this.lineRun) return;
     this.ticket = ticket;
+    if (ticket.earsRefused) this.options.onProblem?.(new Error(`The call goes on without its ears: ${ticket.earsRefused}`));
+    if (ticket.ears) void this.listen(ticket.ears, lineRun);
     const line = await openLine({
       ticket,
       createSocket: (url) => this.options.socket?.(url, audio) ?? (new WebSocket(url) as unknown as LiveSocket),
@@ -370,8 +380,57 @@ export class LiveCall {
     this.lastPicture = undefined;
   }
 
+  /** Opens the ears, and again when they drop. Until then, and when they can not be opened, the voice model's transcript has to do. */
+  private async listen(ticket: LiveTicket, lineRun: number, failures = 0): Promise<void> {
+    const openedAt = Date.now();
+    const again = (error?: unknown) => {
+      if (lineRun !== this.lineRun) return;
+      this.ears = undefined;
+      const failed = Date.now() - openedAt < EARS_STEADY_MS ? failures + 1 : 0;
+      if (error) this.options.onProblem?.(error);
+      if (failed < MAX_FAILED_REOPENS) void sleep(500 * failed).then(() => (lineRun === this.lineRun ? this.listen(ticket, lineRun, failed) : undefined));
+    };
+    try {
+      const ears = await openLine({
+        ticket,
+        createSocket: (url) => new WebSocket(url) as unknown as LiveSocket,
+        onEvent: (event) => {
+          if (lineRun !== this.lineRun || this.ears !== ears) return;
+          if (event.type === "moving") {
+            ears.close();
+            again();
+          } else if (event.type === "transcript" || event.type === "transcript_end") {
+            this.options.onEvent?.(event);
+            if (event.type === "transcript") this.hearing(event.id, event.text);
+          }
+        },
+        onDrop: () => again(),
+      });
+      if (lineRun !== this.lineRun) return ears.close();
+      this.ears = ears;
+    } catch (error) {
+      again(error);
+    }
+  }
+
+  /** All that was heard so far of one stretch of talk; it replaces what was written for it before. */
+  private hearing(id: string, text: string): void {
+    this.reflex?.hearing(id, text);
+    const { lines } = this.current;
+    if (this.caption?.id !== id) {
+      const last = lines[lines.length - 1];
+      this.caption = last?.who === "person" ? { id, line: last.id, before: `${last.text.trimEnd()} ` } : { id, line: id, before: "" };
+    }
+    const { line, before } = this.caption;
+    const shown = { id: line, who: "person" as const, text: before + text };
+    this.set({ lines: lines.some((entry) => entry.id === line) ? lines.map((entry) => (entry.id === line ? shown : entry)) : [...lines, shown] });
+  }
+
   private closeLine(): void {
     this.lineRun += 1;
+    this.ears?.close();
+    this.ears = undefined;
+    this.caption = undefined;
     this.line?.close();
     this.line = undefined;
     this.answers = [];
@@ -417,6 +476,7 @@ export class LiveCall {
   }
 
   private onEvent(event: LiveEvent): void {
+    if (this.ears && (event.type === "transcript" || event.type === "transcript_end") && event.who === "person") return;
     this.options.onEvent?.(event);
     switch (event.type) {
       case "audio":

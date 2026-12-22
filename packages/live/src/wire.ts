@@ -3,6 +3,7 @@
  * - "interactions" (gemini-live-duplex-1): the server creates the interaction, the client attaches with a one-use token. JSON arrives as binary
  *   frames. The model takes no text once the call is open.
  * - "bidi" (gemini-4-live): BidiGenerateContentConstrained with a one-use token that already holds the setup.
+ * And "ears" (gemini-3.5-transcribe-live): only writes down what it hears, on a line of its own beside the call's.
  * Nothing here reads meaning out of what is said.
  */
 import { bytesFromBase64 } from "./pcm.js";
@@ -29,7 +30,7 @@ export type LiveEvent =
   /** The voice plays outside this client (a WebRTC track); only its start and end are known here. */
   | { type: "remote_voice"; speaking: boolean }
   | { type: "interrupted" }
-  /** interim: a guess at words still being said, replaced by the final text of the same id. */
+  /** interim: everything heard so far of words still being said, replaced by the next text of the same id. */
   | { type: "transcript"; id: string; who: Side; text: string; interim: boolean }
   | { type: "transcript_end"; id: string; who: Side }
   | { type: "tool_calls"; calls: ToolCall[] }
@@ -42,7 +43,7 @@ export type LiveEvent =
 
 /** What a server hands a client to open one line. It carries no key. */
 export interface LiveTicket {
-  readonly protocol: "interactions" | "bidi";
+  readonly protocol: "interactions" | "bidi" | "ears";
   readonly model: string;
   readonly socketUrl: string;
   readonly token: string;
@@ -50,6 +51,13 @@ export interface LiveTicket {
   readonly inputRate: number;
   readonly outputRate: number;
   readonly expiresAt?: string;
+  /**
+   * A second line that only writes down what the person says. The voice model's own transcript loses words (measured 2026-12-22: five plays of one recording, each
+   * with other words gone), and hands that act on it write half an item; this one had every word, and sooner.
+   */
+  readonly ears?: LiveTicket;
+  /** Why there is no such line when one was asked for. */
+  readonly earsRefused?: string;
 }
 
 type Json = Record<string, unknown>;
@@ -71,7 +79,40 @@ export interface Wire {
 }
 
 export function createWire(ticket: LiveTicket): Wire {
-  return ticket.protocol === "interactions" ? interactionsWire(ticket) : bidiWire(ticket);
+  return ticket.protocol === "interactions" ? interactionsWire(ticket) : ticket.protocol === "ears" ? earsWire(ticket) : bidiWire(ticket);
+}
+
+let utterances = 0;
+/** Twice a second all that was said since the last pause comes again, better understood; after a pause it comes one last time. */
+function earsWire(ticket: LiveTicket): Wire {
+  const { url, hello, audio } = bidiWire(ticket);
+  let id: string | undefined;
+  const said = (value: unknown): string => (isRecord(value) ? text(value.text).trim() : "");
+  return {
+    takesText: false,
+    url,
+    hello,
+    audio,
+    bye: null,
+    frame: () => ({}),
+    say: () => null,
+    results: () => [],
+    parse(message) {
+      if (!isRecord(message)) return [];
+      const out: LiveEvent[] = [];
+      if (message.setupComplete !== undefined) out.push({ type: "ready" });
+      if (message.goAway !== undefined) out.push({ type: "moving" });
+      const content = isRecord(message.serverContent) ? message.serverContent : {};
+      const [guess, whole] = [said(content.interimInputTranscription), said(content.inputTranscription)];
+      if (guess) out.push({ type: "transcript", id: (id ??= `ears-${++utterances}`), who: "person", text: guess, interim: true });
+      if (whole) {
+        id ??= `ears-${++utterances}`;
+        out.push({ type: "transcript", id, who: "person", text: whole, interim: false }, { type: "transcript_end", id, who: "person" });
+        id = undefined;
+      }
+      return out;
+    },
+  };
 }
 
 function interactionsWire(ticket: LiveTicket): Wire {
