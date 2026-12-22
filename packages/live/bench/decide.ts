@@ -188,7 +188,9 @@ const SAID: readonly Case[] = [
   [OAT_LIST, "tick off buy oat milk", { act: "buy oat milk" }, afterSaying("Yes please", added("buy oat milk"))],
   [SHOP, "Show the unpaid orders", { act: "Unpaid" }, { ...goal(), said: "Which ones haven't been paid yet? Show me" }],
 ];
-const chosen: readonly (readonly [...Case, ("go" | "no")?])[] = set === "back" ? SAID.map(([look, words, want, more]) => [look, words, want, more ?? {}] as const) : set === "again" ? AGAIN : set === "goals" ? GOALS : set === "heldout" ? HELDOUT : CASES.map(([look, words, want, more]) => [look, words, want, more ?? {}] as const);
+/** Heard right, written down as another word that sounds the same; and ones that only look odd, or are names, and stay. */
+const SOUNDS: readonly Case[] = ([["Add by milk.", "buy milk"], ["Add meat Dana at four", "meet Dana at four"], ["Add right the report", "write the report"], ["Then add male the letter", "mail the letter"], ["Add red wine", "red wine"], ["Add mail for Dana", "mail for Dana"], ["Add stand by me", "stand by me"], ["Add call Rite Aid", "call Rite Aid"], ["Add buy flour", "buy flour"]] as const).map(([said, text]) => [MILK_LIST, said, { write: text, in: "New todo" }, FINISHED]);
+const chosen: readonly (readonly [...Case, ("go" | "no")?])[] = set === "sounds" ? SOUNDS.map(([look, words, want, more]) => [look, words, want, more ?? {}] as const) : set === "back" ? SAID.map(([look, words, want, more]) => [look, words, want, more ?? {}] as const) : set === "again" ? AGAIN : set === "goals" ? GOALS : set === "heldout" ? HELDOUT : CASES.map(([look, words, want, more]) => [look, words, want, more ?? {}] as const);
 /** What the reflex and the goal loop each ask for before they act. */
 const SURE = set === "goals" || set === "again" || set === "back" ? 0.4 : 0.6;
 const runCase = async ([look, words, want, more, told]: (typeof chosen)[number], rep: number) => {
