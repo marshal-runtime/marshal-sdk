@@ -54,7 +54,9 @@ export function createSessionDriver(session: EngineSession): Driver {
         return { kind: step.gesture, ref: step.ref, ...(step.toRef ? { to: { ref: step.toRef } } : {}), ...(step.gesture === "set_value" ? { value: Number(text) } : {}) };
       case "type":
         return { kind: "type", ref: step.ref, text: text ?? "" };
-      default:
+      case "click":
+      case "submit":
+      case "scroll":
         return { ...step };
     }
   };
