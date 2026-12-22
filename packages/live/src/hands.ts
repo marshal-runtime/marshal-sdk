@@ -96,10 +96,15 @@ export class Hands {
     return next;
   }
 
+  /** The person used the mouse or keyboard themselves just now. */
+  private personIsAtIt(): boolean {
+    return this.now() - this.personAt < PERSON_QUIET_MS;
+  }
+
   /** Waits until the person has let go of the mouse and keyboard. True when they had been using them. */
   async yieldToPerson(signal?: AbortSignal): Promise<boolean> {
     let yielded = false;
-    while (!signal?.aborted && this.now() - this.personAt < PERSON_QUIET_MS) {
+    while (!signal?.aborted && this.personIsAtIt()) {
       yielded = true;
       await sleep(100);
     }
@@ -107,9 +112,11 @@ export class Hands {
   }
 
   /** Gates and performs one decided step. */
-  async perform(answer: StepAnswer, look: Look, words: string, by: HandsStep["by"], text?: string, signal?: AbortSignal): Promise<"acted" | "needs_ok" | "stopped" | { error: string }> {
+  async perform(answer: StepAnswer, look: Look, words: string, by: HandsStep["by"], text?: string, signal?: AbortSignal): Promise<"acted" | "needs_ok" | "stopped" | "yielded" | { error: string }> {
     const { step } = answer;
     if (!step) return { error: "There was no step to do." };
+    // They took over while it was being decided: the screen it was decided on is not theirs any more. Not asked again after the gate, where their input may be the yes.
+    if (this.personIsAtIt()) return "yielded";
     if (answer.changes >= CHANGES_FROM && !(await (this.options.allowChange?.(step, look, words, by === "heard" ? (answer.asked ?? 0) : 0) ?? false))) return "needs_ok";
     if (signal?.aborted) return "stopped";
     const outcome = await this.options.driver.act(step, text, signal);
@@ -260,7 +267,7 @@ export class Hands {
         return signal.aborted ? end("stopped") : end("failed", error instanceof Error ? error.message : "The decision failed.");
       }
       // Decided before the change of mind, or before the person took over: decide again on what is there now.
-      if (steered !== this.steers || this.now() - this.personAt < PERSON_QUIET_MS) continue;
+      if (steered !== this.steers || this.personIsAtIt()) continue;
       if (answer.next === "done") return end("done");
       if (answer.next === "theirs") return end("theirs");
       if (answer.next === "wait" || answer.confidence < MIN_CONFIDENCE) {
@@ -281,6 +288,7 @@ export class Hands {
       }
       const outcome = await this.perform(answer, look, words, "goal", text, signal);
       if (outcome === "stopped") return end("stopped");
+      if (outcome === "yielded") continue;
       if (outcome === "needs_ok") return end("needs_ok", answer.step ? `Not done yet, it needs their yes: ${stepWords(answer.step, look)}` : undefined);
       if (typeof outcome === "object") return end("failed", outcome.error);
       steps.push(this.history[this.history.length - 1]?.did ?? "");
