@@ -149,19 +149,20 @@ interface Offer {
 /** With no values named, what to write is in the words themselves. */
 export function offersOf(look: Look, values: StepQuestion["values"]): Offer[] {
   const offers: Offer[] = [];
-  const add = (step: Step, description: string) => offers.push({ value: `a${offers.length + 1}`, description, step });
+  // Each choice is called by the ref its control has in the list of controls. Numbered choices (a1, a2…) made the model answer with the number next to the one it meant.
+  const add = (value: string, step: Step, description: string) => offers.push({ value, description, step });
   for (const control of look.controls.slice(0, MAX_CONTROLS)) {
     const name = `${control.ref} ${control.role} "${control.label}"`;
-    if (control.options) for (const option of control.options.slice(0, MAX_OPTIONS)) add({ kind: "select", ref: control.ref, option }, `choose "${option}" in ${name}`);
+    if (control.options) for (const option of control.options.slice(0, MAX_OPTIONS)) add(`${control.ref} = ${option}`, { kind: "select", ref: control.ref, option }, `choose "${option}" in ${name}`);
     else if (control.takesText) {
       if (control.secret) continue;
-      for (const value of values) add({ kind: "type", ref: control.ref, value: value.name }, `write ${value.name} (${value.about}) in ${name}`);
-      if (!values.length) add({ kind: "type", ref: control.ref, value: THEIR_WORDS }, `fill in ${name} with what the words give for it`);
-      if (control.value) add({ kind: "submit", ref: control.ref }, `press Enter in ${name}`);
-    } else add({ kind: "click", ref: control.ref }, `click ${name}`);
+      for (const value of values) add(`${control.ref} = ${value.name}`, { kind: "type", ref: control.ref, value: value.name }, `write ${value.name} (${value.about}) in ${name}`);
+      if (!values.length) add(control.ref, { kind: "type", ref: control.ref, value: THEIR_WORDS }, `fill in ${name} with what the words give for it`);
+      if (control.value) add(`${control.ref} Enter`, { kind: "submit", ref: control.ref }, `press Enter in ${name}`);
+    } else add(control.ref, { kind: "click", ref: control.ref }, `click ${name}`);
   }
-  add({ kind: "scroll", direction: "down" }, "scroll down, when what is needed is not on screen");
-  add({ kind: "scroll", direction: "up" }, "scroll up");
+  add("scroll_down", { kind: "scroll", direction: "down" }, "scroll down, when what is needed is not on screen");
+  add("scroll_up", { kind: "scroll", direction: "up" }, "scroll up");
   return offers;
 }
 
@@ -292,7 +293,7 @@ export function createStepDecider(endpoint: DecisionsEndpoint, fetchFn: typeof f
           instructions: question.from === "heard" ? HEARD : GOAL + asSaid,
           choices: [
             ...offers.map(({ value, description }) => ({ value, description })),
-            ...(question.from === "goal" && look.controls.length > 1 ? [{ value: "gesture", description: "what no single click, writing or scrolling does: carry something to another place (drag), rest the pointer on it, press twice or with the other button, move a slider, press Escape" }] : []),
+            ...(question.from === "goal" && look.controls.length > 1 ? [{ value: "gesture", description: "move or drag something to another place, double-click or right-click it, rest the pointer on it, move a slider, or press Escape: what one click, writing or scrolling can't do" }] : []),
             { value: "wait", description: question.from === "heard" ? "the next step is not clear from the words yet" : "the page is still loading" },
             { value: "done", description: question.from === "heard" ? "nothing asked for is left to do here, or they are only talking" : "nothing asked for is left to do" },
             { value: "theirs", description: "only the person can do the next step" },

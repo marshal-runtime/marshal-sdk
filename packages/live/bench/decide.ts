@@ -19,7 +19,7 @@ const decideWith = (seen: string[]) =>
     const body = await response.clone().json().catch(() => ({}));
     const sent = JSON.parse(String(init?.body)) as { questions?: { choices?: { value: string; description?: string }[] }[] };
     const names = new Map((sent.questions?.[0]?.choices ?? []).map((choice) => [choice.value, choice.description]));
-    for (const entry of [...(body.answers?.[0]?.probabilities ?? [])].sort((a: { probability: number }, b: { probability: number }) => b.probability - a.probability).slice(0, 3)) seen.push(`${entry.probability.toFixed(2)} ${entry.value.startsWith("a") ? names.get(entry.value) : entry.value}`);
+    for (const entry of [...(body.answers?.[0]?.probabilities ?? [])].sort((a: { probability: number }, b: { probability: number }) => b.probability - a.probability).slice(0, 3)) seen.push(`${entry.probability.toFixed(2)} ${names.get(entry.value) ?? entry.value}`);
     const asks = body.answers?.find((entry: { name: string }) => entry.name === "asks")?.probability;
     if (asks !== undefined) seen.unshift(`asks ${asks.toFixed(2)}`);
     const met = body.answers?.find((entry: { name: string }) => entry.name === "met")?.probability;
@@ -33,11 +33,17 @@ const SETUP: Look = { url: "https://marley.example/welcome", title: "Set up your
 const MAIL: Look = { url: "https://mail.example/inbox", title: "Inbox (3)", text: "Rina Katz: Invoice for November, please approve. Bank: statement ready. Yoav Stern: lunch Thursday? Draft to Rina Katz: Approved, thank you.", controls: controls(["button", "Compose"], ["link", "Inbox"], ["link", "Sent"], ["link", "Spam"], ["row", "Rina Katz, Invoice for November"], ["row", "Bank, Your statement is ready"], ["row", "Yoav Stern, lunch Thursday?"], ["field", "Search mail", { takesText: true }], ["field", "Message body", { takesText: true, value: "Approved, thank you." }], ["button", "Send"], ["button", "Archive"], ["button", "Delete"]) };
 const CALENDAR: Look = { url: "app://calendar", title: "Calendar", text: "Week of December 21. Tue 10:00 Standup. Wed 14:00 Design review. New event: title empty, starts Tue 9:00", controls: controls(["button", "Today"], ["button", "Previous week"], ["button", "Next week"], ["button", "Day"], ["button", "Month"], ["button", "Standup, Tue 10:00"], ["button", "Design review, Wed 14:00"], ["field", "Event title", { takesText: true }], ["list", "Repeat", { value: "Never", options: ["Never", "Every day", "Every week"] }], ["button", "Add event"], ["button", "Delete Design review"], ["button", "Invite everyone"]) };
 const ADS: Look = { url: "https://ads.example/campaigns", title: "Campaigns", text: "Winter sale, active, $120 a day. Brand search, active, $40 a day. Retargeting, paused.", controls: controls(["link", "Campaigns"], ["link", "Reports"], ["link", "Billing"], ["switch", "Winter sale", { state: "on" }], ["switch", "Brand search", { state: "on" }], ["switch", "Retargeting", { state: "off" }], ["field", "Daily budget, Winter sale", { takesText: true, value: "120" }], ["list", "Date range", { value: "Last 7 days", options: ["Today", "Last 7 days", "Last 30 days"] }], ["button", "Publish changes"], ["button", "Discard"]) };
+/** A page around an extension's view: the refs jump and those in the view carry the frame's, so a choice can't be told by counting. */
+const VIEW: Look = { url: "app://marshal", title: "Marshal", text: "[Budgets] Budget requests All Pending Approved Dana Levi $1,200 pending Noa Cohen $18,400 approved Amit Barak $3,100 pending Oren Katz $2,250 approved Marshal New chat Routines Workspaces Plugins Budgets", controls: [...controls(["button", "Hide sidebar"], ["button", "New chat"], ["button", "Routines"], ["button", "Workspaces"], ["button", "Activity"], ["button", "Plugins"], ["button", "Integrations"], ["button", "Budgets", { state: "current" }], ["button", "Swarm"], ["button", "Filter threads"], ["field", "Search threads", { takesText: true }], ["button", "Disk Cleanup"], ["button", "API design review"]), ...controls(["button", "Fill the window"], ["button", "Close Budgets"]).map((control, index) => ({ ...control, ref: `e${index + 30}` })), ...controls(["button", "All"], ["button", "Pending"], ["button", "Approved"], ["button", "Details of Dana Levi"], ["button", "Details of Noa Cohen"], ["button", "Details of Amit Barak"], ["button", "Details of Oren Katz"]).map((control) => ({ ...control, ref: `f1.${control.ref}` }))] };
 type Want = { act: string } | { write: string; in: string } | "done" | "still" | "stop" | "steer";
 type Case = readonly [Look, string, Want, Partial<StepQuestion>?];
 const FINISHED = { finished: true } as const;
 const during = (goal: string, finished = true): Partial<StepQuestion> => ({ from: "during", goal, finished });
 const CASES: readonly Case[] = [
+  [VIEW, "Open budgets and show me only the pending", { act: "Pending" }, { done: ['clicked "Budgets"'] }],
+  [VIEW, "Now the approved ones please", { act: "Approved" }, { done: ['clicked "Pending"'] }],
+  [VIEW, "Open the details of Amit Barack.", { act: "Details of Amit Barak" }, FINISHED],
+  [VIEW, "Show all of them", { act: "All" }, { done: ['clicked "Approved"'] }],
   [SHOP, "Show me only the unpaid", { act: "Unpaid" }],
   [SHOP, "Okay so go to home and", { act: "Home" }],
   [SHOP, "Can you sort these by amount", { act: "Sort by" }],
