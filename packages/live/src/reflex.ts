@@ -34,6 +34,8 @@ const FINISHED_AFTER_MS = 650;
 /** Words this soon after a pause go on with the same request: people stop to breathe, and a transcript stalls, in the middle of a sentence. */
 const SAME_TALK_MS = 4_000;
 const MAX_STEPS = 12;
+/** Pressing one of these a second time takes the first press back. */
+const TWO_STATE = new Set(["checkbox", "switch", "radio"]);
 
 export class Reflex {
   private words = "";
@@ -53,6 +55,8 @@ export class Reflex {
 
   /** How much of the words was used up by what was written from them: only what comes after is still to be done. */
   private used = 0;
+  /** What these words already ticked or wrote. The same words never do it again: a second press would undo the first, a second text would double it. */
+  private readonly once = new Set<string>();
   /** The field the last text was meant for. */
   private field: string | undefined;
 
@@ -87,6 +91,7 @@ export class Reflex {
     this.spent = false;
     this.held = undefined;
     this.used = 0;
+    this.once.clear();
     this.field = undefined;
     this.done = [];
     this.finished = false;
@@ -143,8 +148,13 @@ export class Reflex {
             return false;
           }
           if (answer.changes >= CHANGES_FROM && answer.confidence < MIN_CONFIDENCE_CHANGES) return false;
+          const { step } = answer;
+          const on = "ref" in step ? look.controls.find(({ ref }) => ref === step.ref) : undefined;
+          const mark = on && (dictated || (step.kind === "click" && TWO_STATE.has(on.role))) ? JSON.stringify([step.kind, on.role, on.label, dictated ? answer.text?.toLowerCase() : ""]) : undefined;
+          if (mark && this.once.has(mark)) return false;
           const outcome = await hands.perform(answer, look, words, "heard", answer.text, deciding.signal);
           if (outcome !== "acted") return false;
+          if (mark && utterance === this.utterance) this.once.add(mark);
           // With nothing said after it, the same words may still want it entered: they are looked at once more.
           if (dictated && utterance === this.utterance && (answer.rest || answer.enter)) this.used = upTo - (answer.rest?.length ?? 0);
           this.done.push(hands.history[hands.history.length - 1]?.did ?? "");
