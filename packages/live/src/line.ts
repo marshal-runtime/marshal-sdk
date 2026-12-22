@@ -12,7 +12,7 @@ export interface LiveSocket {
   binaryType: BinaryType;
   /** The microphone and voice travel as media tracks, not messages. */
   readonly carriesSound?: boolean;
-  /** Longest message it can carry. A longer one is not sent, and whoever sends it is told. */
+  /** Most bytes one message can have. A longer one is not sent, and whoever sends it is told. */
   readonly messageMax?: number;
   /** With carriesSound: plays 16 kHz sound into the call in place of the microphone. */
   play?(sound: Int16Array): void;
@@ -48,11 +48,14 @@ export interface Line {
    * when nobody is talking. now: without waiting for that.
    */
   tell(words: string, options?: { turn?: boolean; now?: boolean }): void;
-  results(results: readonly ToolResult[]): void;
+  /** Answers the model's calls. One too long for the line goes as an error that says so, for the model waits for every answer. Returns the calls whose own answer did not go. */
+  results(results: readonly ToolResult[]): string[];
   close(): void;
 }
 
 const OPEN = 1;
+const TOO_LONG = { ok: false, error: "The answer was too long for this call and was left out. What was asked for may have been done. Ask for less at a time." };
+const encoder = new TextEncoder();
 const CONNECT_TIMEOUT_MS = 15_000;
 /** The Interactions API silently drops a stream's pictures sent faster than one a second. */
 export const FRAME_GAP_MS = 1_050;
@@ -94,10 +97,11 @@ export function openLine(options: LineOptions): Promise<Line> {
   const cues = new Set<string>();
   let unshown: string[] = [];
 
+  const fits = (raw: string): boolean => socket.messageMax === undefined || encoder.encode(raw).length <= socket.messageMax;
   const send = (message: Record<string, unknown> | null): boolean => {
     if (!message || closed || socket.readyState !== OPEN) return false;
     const raw = JSON.stringify(message);
-    if (raw.length > (socket.messageMax ?? Infinity)) return false;
+    if (!fits(raw)) return false;
     try {
       socket.send(raw);
       return true;
@@ -176,13 +180,19 @@ export function openLine(options: LineOptions): Promise<Line> {
       );
     },
     results(results) {
-      if (!results.length) return;
-      const told = unshown;
-      unshown = [];
+      if (!results.length) return [];
       // Where an answer can't carry a picture, it goes up just before the answer that speaks of it.
       if (!wire.takesText) for (const { picture } of results) if (picture) frame(picture, "screen");
-      const [first, ...rest] = results as [ToolResult, ...ToolResult[]];
-      for (const message of wire.results(told.length ? [{ ...first, result: { ...first.result, while_we_talked: told } }, ...rest] : results)) send(message);
+      const carried = (answer: ToolResult) => wire.results([answer]).every((message) => fits(JSON.stringify(message)));
+      const lost = results.filter((answer) => !carried(answer)).map(({ id }) => id);
+      const answers = results.map((answer) => (lost.includes(answer.id) ? { id: answer.id, name: answer.name, result: TOO_LONG } : answer));
+      const [first, ...rest] = answers as [ToolResult, ...ToolResult[]];
+      const telling = { ...first, result: { ...first.result, while_we_talked: unshown } };
+      const tells = unshown.length > 0 && carried(telling);
+      const sent = wire.results(tells ? [telling, ...rest] : answers).map(send);
+      if (sent.includes(false)) return results.map(({ id }) => id);
+      if (tells) unshown = [];
+      return lost;
     },
     close() {
       if (closed) return;

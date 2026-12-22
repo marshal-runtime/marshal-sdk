@@ -577,7 +577,8 @@ export class LiveCall {
     if (this.ticket?.protocol === "bidi" && this.agentTurnOpen) return;
     const answers = this.answers;
     this.answers = [];
-    this.line.results(answers);
+    const lost = this.line.results(answers);
+    if (lost.length) this.options.onProblem?.(new Error(`These answers did not reach the model: ${answers.filter(({ id }) => lost.includes(id)).map(({ name }) => name).join(", ")}.`));
   }
 
   /** Pieces of one side's turn become one line. */
