@@ -14,7 +14,7 @@ const attribute = (html: string) => html.replaceAll("&", "&amp;").replaceAll('"'
 const sealed = (title: string, html: string, style: string) => `<iframe title="${title}" sandbox="allow-scripts" style="${style}" srcdoc="${attribute(html)}"></iframe>`;
 const view = (body: string) => `<!doctype html><title>View</title><script>${bundle}</script><script>window.heard=[];addEventListener("message",(e)=>heard.push([typeof e.data==="string"?e.data:"object",e.ports.length]));function note(t){document.getElementById("log").textContent+=t+";"}</script><body style="margin:0;font:14px system-ui"><div id="log"></div>${body}`;
 const inner = view(`<button onclick="note('approved')">Approve budget</button><p id="p">Budget for March is 4,200 dollars</p>`);
-const outer = view(`<button onclick="note('refreshed')">Refresh board</button><input aria-label="Filter board" oninput="note('typed '+this.value)"><div id="pane" style="height:160px;overflow:auto;border:1px solid"><div style="height:120px">top</div><button id="deep" onclick="note('deep')">Open incident 7</button><div style="height:600px"></div></div>${sealed("Budget", inner, "width:300px;height:110px;border:2px solid")}`);
+const outer = view(`<button onclick="note('refreshed')">Refresh board</button><input aria-label="Filter board" oninput="note('typed '+this.value)"><div id="pane" style="height:160px;overflow:auto;border:1px solid"><div style="height:120px">top</div><button id="deep" onclick="note('deep')">Open incident 7</button><div style="height:600px"></div><h3>Incident 1</h3></div>${sealed("Budget", inner, "width:300px;height:110px;border:2px solid")}`);
 const page = `<!doctype html><title>Marshal</title><body style="margin:0;font:14px system-ui"><button data-call onclick="0">Hang up</button><button id="new" onclick="document.title='clicked'">New chat</button><div id="list" style="height:200px;overflow:auto;border:1px solid">${Array.from({ length: 40 }, (_, i) => `<div style="height:30px"><button class="row">Chat ${i}</button></div>`).join("")}</div>${sealed("Board", outer, "width:600px;height:380px;border:3px solid;margin:10px")}<canvas id="chart" width="200" height="100" style="background:#ddd"></canvas><script>${bundle}</script>`;
 
 const results: Record<string, unknown> = {};
@@ -69,6 +69,17 @@ try {
   const para = (await budget.evaluate(() => { const box = document.getElementById("p")!.getBoundingClientRect(); return [box.left + 10, box.top + 5]; })) as [number, number];
   results.at = await tab.evaluate(([x, y]: [number, number]) => (window as unknown as { hands: Driver }).hands.at?.(x, y), [spots[0] + inBudget[0] + para[0], spots[1] + inBudget[1] + para[1]]);
   results.things = (await look(true)).things?.map(({ ref, role, label }) => [ref, role, label.slice(0, 40)]).slice(0, 6);
+
+  const all = (await look(true)).things ?? [];
+  const far = (label: string) => all.find((thing) => thing.label === label && thing.away)?.ref ?? "";
+  results.away = [far("Chat 30"), far("Incident 1"), all.filter(({ away }) => away).length];
+  results.scrolledTo = [];
+  for (const [label, where] of [["Chat 30", tab], ["Incident 1", board]] as const) {
+    await mark([{ kind: "outline", ref: far(label), label }]);
+    await settled();
+    (results.scrolledTo as unknown[]).push(await rings(where));
+  }
+  await tab.evaluate(() => document.getElementById("list")?.scrollTo(0, 0));
 
   await tab.evaluate(() => { (window as unknown as { person: number }).person = 0; (window as unknown as { hands: Driver }).hands.onPersonInput?.(() => { (window as unknown as { person: number }).person += 1; }); });
   await tab.mouse.click(spots[0] + 300, spots[1] + 60);

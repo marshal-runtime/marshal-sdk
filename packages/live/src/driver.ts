@@ -24,6 +24,8 @@ export interface Thing {
   readonly ref: string;
   readonly role: string;
   readonly label: string;
+  /** Scrolled out of sight. */
+  readonly away?: true;
 }
 
 /** What is at one spot of the screen. */

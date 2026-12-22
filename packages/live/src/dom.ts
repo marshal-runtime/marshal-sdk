@@ -32,6 +32,8 @@ const HIDDEN = '[aria-hidden="true"],[inert]';
 const THINGS = 'h1,h2,h3,h4,[role="heading"],img,svg,canvas,video,figure,[role="img"],tr,[role="row"],li,[role="listitem"],p';
 const PICTURES = 'img,svg,canvas,video,figure,[role="img"]';
 const MAX_THINGS = 60;
+/** Of what is scrolled out of sight. */
+const MAX_AWAY = 80;
 /** The most controls a page gives up for those in its frames. */
 const FRAME_CONTROLS = 60;
 const FRAME_TEXT = 1_500;
@@ -70,10 +72,18 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
     const clip = options.clip?.();
     return clip ? overlap(all, clip) : all;
   };
+  const shows = (element: Element): boolean => element.checkVisibility?.({ opacityProperty: true, visibilityProperty: true } as CheckVisibilityOptions) ?? true;
   const visible = (element: Element): boolean => {
     const box = element.getBoundingClientRect();
     if (box.width < 2 || box.height < 2 || empty(overlap(box, inSight()))) return false;
-    return element.checkVisibility?.({ opacityProperty: true, visibilityProperty: true } as CheckVisibilityOptions) ?? true;
+    return shows(element);
+  };
+  /** Up or down from what is in sight. What waits beside the page (a closed drawer) is not something to scroll to. */
+  const away = (element: Element): boolean => {
+    const box = element.getBoundingClientRect();
+    const sight = inSight();
+    if (box.width < 2 || box.height < 2 || box.right <= sight.left || box.left >= sight.right) return false;
+    return !seenOf(element) && shows(element);
   };
   /** A styled checkbox keeps the real input see-through (or a pixel wide) next to the drawing or label the person sees. */
   const drawn = (element: Element): boolean =>
@@ -247,15 +257,26 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
 
   const thingsIn = (within: ParentNode): Thing[] => {
     const things: Thing[] = [];
-    for (const element of within.querySelectorAll(THINGS)) {
-      if (things.length >= MAX_THINGS) break;
+    const further: Thing[] = [];
+    for (const element of within.querySelectorAll(`${THINGS},${INTERACTIVE}`)) {
+      const control = element.matches(INTERACTIVE);
       // A picture inside a button is the button, and a passage inside a row is the row.
-      if (ignored(element) || element.closest(HIDDEN) || element.parentElement?.closest(`${INTERACTIVE},${THINGS}`) || !visible(element) || !seenOf(element)) continue;
+      if (ignored(element) || element.closest(HIDDEN) || (!control && element.parentElement?.closest(`${INTERACTIVE},${THINGS}`))) continue;
+      if (away(element)) {
+        const { ref, role, label } = control ? describe(element) : thingOf(element);
+        if (label && further.length < MAX_AWAY) further.push({ ref, role, label, away: true });
+        continue;
+      }
+      if (control || things.length >= MAX_THINGS || !visible(element) || !seenOf(element)) continue;
+      const thing = thingOf(element);
+      if (thing.label || thing.role === "picture") things.push(thing);
+    }
+    return [...things, ...further];
+  };
+  const thingOf = (element: Element): Thing => {
       const picture = element.matches(PICTURES);
       const label = labelOf(element) || (picture ? clean(element.querySelector("title,figcaption")?.textContent) : "");
-      if (label || picture) things.push({ ref: refOf(element), role: picture ? "picture" : element.matches('h1,h2,h3,h4,[role="heading"]') ? "heading" : element.matches('tr,li,[role="row"],[role="listitem"]') ? "row" : "passage", label });
-    }
-    return things;
+      return { ref: refOf(element), role: picture ? "picture" : element.matches('h1,h2,h3,h4,[role="heading"]') ? "heading" : element.matches('tr,li,[role="row"],[role="listitem"]') ? "row" : "passage", label };
   };
 
   /** What a mark is on, where it is on it, and what is drawn for it. */
@@ -346,7 +367,7 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
       }
       const shown = views.map(({ title, text }) => `[${title}] ${text.slice(0, FRAME_TEXT)}`).join(" ");
       const text = `${shown}${shown ? " " : ""}${clean(((within as HTMLElement | undefined) ?? root.body)?.innerText, 4_000)}`.slice(0, 4_000);
-      return { url: view.location.href, title: root.title, text, controls: [...controls, ...theirs], ...(asked?.things ? { things: [...thingsIn(within ?? root), ...views.flatMap((entry) => entry.things)].slice(0, MAX_THINGS * 2) } : {}) };
+      return { url: view.location.href, title: root.title, text, controls: [...controls, ...theirs], ...(asked?.things ? { things: [...thingsIn(within ?? root), ...views.flatMap((entry) => entry.things)].sort((one, other) => Number(one.away ?? false) - Number(other.away ?? false)).slice(0, MAX_THINGS + MAX_AWAY) } : {}) };
     },
     async act(step: Step, text, signal) {
       if (signal?.aborted) return { ok: false, error: "Stopped." };
@@ -411,6 +432,8 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
       for (const old of layer().querySelectorAll("[data-mark]")) old.remove();
       const theirs = new Map<FrameLink, Mark[]>([...links.values()].filter(({ ready }) => ready).map((link) => [link, []]));
       let count = 0;
+      let first: Element | undefined;
+      let inView = false;
       for (const mark of marks) {
         const ref = "ref" in mark ? mark.ref : undefined;
         const there = ref ? inFrame(ref) : undefined;
@@ -449,11 +472,15 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
           if (!on?.isConnected) continue;
           draw(on, [0, 0, 1, 1], mark.kind === "outline", words);
           count += 1;
+          first ??= on;
+          inView ||= seenOf(on) !== undefined;
         } else {
           node(`left:24px;top:24px;${TAG}`, words);
           count += 1;
         }
       }
+      // A mark nobody sees shows nothing.
+      if (first && !inView) first.scrollIntoView({ block: "center", behavior: "instant" });
       follow();
       // oxlint-disable-next-line landmines/no-silent-catch, zygstinct/no-swallowed-catch -- a view that went away has no marks: they are not counted, and the caller reads the count
       const inFrames = await Promise.all([...theirs].map(([link, own]) => link.ask({ kind: "marks", marks: own }, FRAME_LOOK_MS).catch(() => 0)));
