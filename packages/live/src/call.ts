@@ -84,7 +84,7 @@ export interface LiveCallOptions {
   /** Runs every tool not in `tools` (a host whose tools live on a server). */
   readonly otherTool?: (name: string, args: Record<string, unknown>, context: ToolContext) => Promise<Record<string, unknown>>;
   /** Hands on an interface. The call then also answers the tools in HANDS_TOOLS. */
-  readonly hands?: HandsOptions & { /** false: only the model's own tool calls move the hands. minConfidence: higher where most talk is not about the screen. */ readonly reflex?: false | Pick<ReflexOptions, "minConfidence" | "onDecision" | "when">; /** The eyes whose pictures show exactly what these hands work on. With one, a part of the picture can be pointed at. */ readonly eye?: string | readonly string[] };
+  readonly hands?: HandsOptions & { /** false: only the model's own tool calls move the hands. minConfidence: higher where most talk is not about the screen. */ readonly reflex?: false | Pick<ReflexOptions, "minConfidence" | "onDecision" | "when" | "show">; /** The eyes whose pictures show exactly what these hands work on. With one, a part of the picture can be pointed at. */ readonly eye?: string | readonly string[] };
   /** What the call can look at, by name. The name is also the picture stream's. */
   readonly eyes?: Readonly<Record<string, Eye>>;
   readonly drawNote?: DrawNote;
@@ -383,7 +383,8 @@ export class LiveCall {
         run: async (args, { signal }) => {
           const [window, find] = [words(args.window), words(args.find)];
           const { picture: _picture, ...look } = await hands.options.driver.look(signal, { things: true, ...(find ? { find } : {}), ...(window ? { window } : {}) });
-          return { ok: true, ...look };
+          const outlined = this.reflex?.outlined;
+          return { ok: true, ...look, ...(outlined ? { already_outlined_as_they_spoke: outlined } : {}) };
         },
       },
       point_at: {
@@ -401,6 +402,7 @@ export class LiveCall {
             const area = areaOf(mark.box);
             return area ? [{ kind: "area", area, label, ...(eye ? { eye } : {}) }] : mark.box ? [] : [{ kind: "text", text: label }];
           });
+          this.reflex?.marked();
           const drawn = await hands.options.driver.annotate(marks);
           const missing = asked.length - (drawn ?? marks.length);
           return missing > 0 ? { ok: missing < asked.length, marked: asked.length - missing, error: `${missing} of them could not be found on the screen now. Read the screen again.` } : { ok: true };
