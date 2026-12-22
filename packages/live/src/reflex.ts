@@ -31,9 +31,15 @@ const SURELY_ASKS = 0.9;
 /** For a step that changes something: whether they ordered a change says nothing about which button is the right one. */
 const MIN_CONFIDENCE_CHANGES = 0.75;
 const FINISHED_AFTER_MS = 650;
+/** The ears say when a stretch of talk is over, but over a second late. They also punctuate as they go: after a full stop the short wait will do, and a pause after "then" is
+ * no end. This long one is for ears that went away in the middle. */
+const EARS_SILENT_MS = 3_000;
+const FULL_STOP = /[.!?。！？؟]$/u;
 /** Words this soon after a pause go on with the same request: people stop to breathe, and a transcript stalls, in the middle of a sentence. */
 const SAME_TALK_MS = 4_000;
 const MAX_STEPS = 12;
+/** While they talk, one word more does not show that a text is over: it may as well be its next word. */
+const GONE_ON_WORDS = 2;
 
 const bare = (text: string): string => text.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, "").replace(/\s+/g, " ").trim();
 const wordCount = (text: string): number => text.split(/\s+/).filter((part) => SAYS.test(part)).length;
@@ -90,9 +96,10 @@ export class Reflex {
     this.arrived(this.before, complete);
   }
 
-  /** Everything heard so far of one stretch of talk. It comes again and again, longer and better understood; only new words count as news. */
-  hearing(id: string, text: string): void {
-    if (this.off || (id === this.from && bare(text) === bare(this.stretch))) return;
+  /** Everything heard so far of one stretch of talk. It comes again and again, longer and better understood; only new words count as news. over: they stopped talking. */
+  hearing(id: string, text: string, over = false): void {
+    const stops = FULL_STOP.test(text.trim());
+    if (this.off || (!over && id === this.from && stops === FULL_STOP.test(this.stretch.trim()) && bare(text) === bare(this.stretch))) return;
     if (id !== this.from) {
       this.from = id;
       this.stretch = "";
@@ -102,10 +109,12 @@ export class Reflex {
     if (this.finished && (this.spent || Date.now() - this.heardAt > SAME_TALK_MS)) this.begin();
     this.stretch = text;
     const words = `${this.before} ${cut(text, this.skip)[1]}`.replace(/\s+/g, " ").trim();
-    if (words && bare(words) !== bare(this.words)) this.arrived(words, false);
+    if (words && bare(words) !== bare(this.words)) this.arrived(words, over, stops ? undefined : EARS_SILENT_MS);
+    else if (over && !this.finished && this.words) this.arrived(this.words, true);
+    else if (!this.finished && this.words) this.endsAfter(stops ? undefined : EARS_SILENT_MS);
   }
 
-  private arrived(words: string, complete: boolean): void {
+  private arrived(words: string, complete: boolean, finishedAfterMs?: number): void {
     this.heardAt = Date.now();
     this.words = words;
     this.version += 1;
@@ -113,12 +122,18 @@ export class Reflex {
     // would mean nothing is done until they stop talking.
     clearTimeout(this.endTimer);
     this.finished = complete;
-    if (!complete) this.endTimer = setTimeout(() => {
+    if (!complete) this.endsAfter(finishedAfterMs);
+    void this.pump();
+  }
+
+  /** The words count as finished this long after the last of them. */
+  private endsAfter(ms = this.options.finishedAfterMs ?? FINISHED_AFTER_MS): void {
+    clearTimeout(this.endTimer);
+    this.endTimer = setTimeout(() => {
       this.finished = true;
       this.version += 1;
       void this.pump();
-    }, this.options.finishedAfterMs ?? FINISHED_AFTER_MS);
-    void this.pump();
+    }, Math.max(0, this.heardAt + ms - Date.now()));
   }
 
   /** The voice model answered or took the work over: what was said is dealt with. */
@@ -185,7 +200,10 @@ export class Reflex {
           if (dictated && answer.step.kind === "type") this.field = answer.step.ref;
           // A transcript loses words. The voice model heard them all, and writes this one with its own call.
           if (dictated && finished && answer.after === "unfinished") return false;
-          if (!finished && ((dictated && answer.after !== "something_else") || answer.changes >= CHANGES_FROM)) {
+          // What they settled on instead is not known yet, or the writer missed it. The voice model heard the correction.
+          if (dictated && finished && answer.after === "taking_it_back") return false;
+          const goneOn = answer.after === "something_else" && wordCount(answer.rest ?? "") >= GONE_ON_WORDS;
+          if (!finished && ((dictated && !goneOn) || answer.changes >= CHANGES_FROM)) {
             this.held = { words, screen, answer };
             return false;
           }

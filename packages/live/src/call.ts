@@ -401,7 +401,7 @@ export class LiveCall {
             again();
           } else if (event.type === "transcript" || event.type === "transcript_end") {
             this.options.onEvent?.(event);
-            if (event.type === "transcript") this.hearing(event.id, event.text);
+            if (event.type === "transcript") this.hearing(event.id, event.text, !event.interim);
           }
         },
         onDrop: () => again(),
@@ -414,8 +414,8 @@ export class LiveCall {
   }
 
   /** All that was heard so far of one stretch of talk; it replaces what was written for it before. */
-  private hearing(id: string, text: string): void {
-    this.reflex?.hearing(id, text);
+  private hearing(id: string, text: string, over: boolean): void {
+    this.reflex?.hearing(id, text, over);
     const { lines } = this.current;
     if (this.caption?.id !== id) {
       const last = lines[lines.length - 1];
