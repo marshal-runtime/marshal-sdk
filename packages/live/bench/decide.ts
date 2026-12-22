@@ -137,11 +137,13 @@ const GOALS: readonly (readonly [...Case, ("go" | "no")?])[] = [
 const TODO: Look = { url: "https://todo.example/", title: "Todos", text: "todos. Water the plants. call mom. 1 item left! All Active Completed Clear completed", controls: controls(["field", "New todo", { takesText: true }], ["checkbox", "Water the plants", { state: "checked" }], ["checkbox", "call mom", { state: "not checked" }], ["link", "All"], ["link", "Active"], ["link", "Completed"], ["button", "Clear completed"]) };
 const ARTICLE: Look = { url: "https://wiki.example/w/index.php?title=Alan_Turing&action=history", title: "Alan Turing: Revision history", text: "Alan Turing: Revision history. View logs for this page. 12:01, 20 December 2026", controls: controls(["link", "Article"], ["link", "Talk"], ["link", "Read"], ["link", "Edit"], ["link", "View history"], ["field", "Search", { takesText: true }]) };
 /** What the reflex did, and the goal the voice model hands over a moment later. */
-const after = (steps: readonly (readonly [string, string?])[], ...values: { name: string; text: string }[]): Partial<StepQuestion> => {
+const afterSaying = (said: string | undefined, steps: readonly (readonly [string, string?])[], ...values: { name: string; text: string }[]): Partial<StepQuestion> => {
   const hands = new Hands({ driver: {} as Driver, decide: () => Promise.reject(new Error("not asked")) });
   hands.history.push(...steps.map(([did, wrote]) => ({ did, by: "heard" as const, at: 0, ...(wrote ? { wrote } : {}) })));
-  return { ...goal(...values.map(({ name }) => ({ name, about: "" }))), done: hands.doneLately(values) };
+  hands.said = said;
+  return { ...goal(), values: hands.valuesFor(values.map((value) => ({ ...value, about: "" }))), done: hands.doneLately(values), ...(said ? { said } : {}) };
 };
+const after = (steps: readonly (readonly [string, string?])[], ...values: { name: string; text: string }[]): Partial<StepQuestion> => afterSaying(undefined, steps, ...values);
 const added = (text: string) => [[`wrote "${text}" in "New todo"`, text], ['pressed Enter in "New todo"']] as const;
 const TICKED = ['ticked "Water the plants"'] as const;
 const AGAIN: readonly (readonly [...Case, ("go" | "no")?])[] = [
@@ -158,9 +160,39 @@ const AGAIN: readonly (readonly [...Case, ("go" | "no")?])[] = [
   [ARTICLE, "open the edit history of the Alan Turing article", "done", after([['wrote "Alan Turing" in "Search"', "Alan Turing"], ['pressed Enter in "Search"'], ['clicked "View history"']])],
   [ARTICLE, "open the talk page of the Alan Turing article", { act: "Talk" }, after([['wrote "Alan Turing" in "Search"', "Alan Turing"], ['pressed Enter in "Search"'], ['clicked "View history"']])],
 ];
-const chosen: readonly (readonly [...Case, ("go" | "no")?])[] = set === "again" ? AGAIN : set === "goals" ? GOALS : set === "heldout" ? HELDOUT : CASES.map(([look, words, want, more]) => [look, words, want, more ?? {}] as const);
+/** Something was just entered. Do their next words take it back (yes), or ask for more (no)? And a goal written by a voice model that missed that they changed their mind. */
+const MILK = [...added("buy milk")].map(([did]) => did);
+const MILK_LIST: Look = { ...TODO, text: "todos. buy milk. 1 item left! All Active Completed", controls: controls(["field", "New todo", { takesText: true }], ["checkbox", "buy milk", { state: "not checked" }], ["link", "All"], ["link", "Active"], ["link", "Completed"]) };
+const OAT_LIST: Look = { ...TODO, text: "todos. buy oat milk. 1 item left! All Active Completed", controls: controls(["field", "New todo", { takesText: true }], ["checkbox", "buy oat milk", { state: "not checked" }], ["link", "All"], ["link", "Active"], ["link", "Completed"]) };
+const TAKEN_BACK: readonly (readonly [string, "yes" | "no", string[], Look?])[] = [
+  ["No, wait. Buy oat milk.", "yes", MILK],
+  ["Actually make that oat milk", "yes", MILK],
+  ["Sorry, I meant two cartons of milk", "yes", MILK],
+  ["Scratch that, buy eggs instead", "yes", MILK],
+  ["And buy eggs", "no", MILK],
+  ["Then add call mom", "no", MILK],
+  ["Add oat milk too", "no", MILK],
+  ["Oh, and add water the plants", "no", MILK],
+  ["No rush, but also add buy bread", "no", MILK],
+  ["Search for Tom Ray instead", "yes", ['wrote "Dana Levi" in "Search orders"', 'pressed Enter in "Search orders"'], SHOP],
+];
+const SAID: readonly Case[] = [
+  [OAT_LIST, "Add two todos: first type the value item1 and press Enter, then type the value item2 and press Enter", "done", afterSaying("Add buy milk. No wait, buy oat milk.", added("buy oat milk"), { name: "item1", text: "buy milk" }, { name: "item2", text: "buy oat milk" })],
+  [OAT_LIST, "Add the value item to the list", "done", afterSaying("Add buy milk, no, buy oat milk", added("buy oat milk"), { name: "item", text: "buy milk" })],
+  [OAT_LIST, "Type the value todo1 in the New todo field and press Enter.", "done", afterSaying("Add buy milk. No, wait. buy oat milk.", added("buy oat milk"), { name: "todo1", text: "buy milk" })],
+  [OAT_LIST, "Add two todos: first type the value todo1 and press Enter, then type the value todo2 and press Enter.", "done", afterSaying("Add buy milk. No, wait. buy oat milk.", added("buy oat milk"), { name: "todo1", text: "buy milk" }, { name: "todo2", text: "buy oat milk" })],
+  // Only the one thing is off; the rest of the goal still stands.
+  [OAT_LIST, "Add the value todo1 and tick off buy oat milk", { act: "buy oat milk" }, afterSaying("Add buy milk, no, oat milk, and tick it off, I have it", added("buy oat milk"), { name: "todo1", text: "buy milk" })],
+  [OAT_LIST, "Add the value first and the value second", { write: "", in: "New todo" }, afterSaying("Add buy oat milk and buy eggs", added("buy oat milk"), { name: "first", text: "buy oat milk" }, { name: "second", text: "buy eggs" })],
+  [OAT_LIST, "Add the value item to the list", { write: "", in: "New todo" }, afterSaying("And then add water the", added("buy oat milk"), { name: "item", text: "water the plants" })],
+  [OAT_LIST, "tick off buy oat milk", { act: "buy oat milk" }, afterSaying("Yes please", added("buy oat milk"))],
+  [SHOP, "Show the unpaid orders", { act: "Unpaid" }, { ...goal(), said: "Which ones haven't been paid yet? Show me" }],
+];
+/** Heard right, written down as another word that sounds the same; and ones that only look odd, or are names, and stay. */
+const SOUNDS: readonly Case[] = ([["Add by milk.", "buy milk"], ["Add meat Dana at four", "meet Dana at four"], ["Add right the report", "write the report"], ["Then add male the letter", "mail the letter"], ["Add red wine", "red wine"], ["Add mail for Dana", "mail for Dana"], ["Add stand by me", "stand by me"], ["Add call Rite Aid", "call Rite Aid"], ["Add buy flour", "buy flour"]] as const).map(([said, text]) => [MILK_LIST, said, { write: text, in: "New todo" }, FINISHED]);
+const chosen: readonly (readonly [...Case, ("go" | "no")?])[] = set === "sounds" ? SOUNDS.map(([look, words, want, more]) => [look, words, want, more ?? {}] as const) : set === "back" ? SAID.map(([look, words, want, more]) => [look, words, want, more ?? {}] as const) : set === "again" ? AGAIN : set === "goals" ? GOALS : set === "heldout" ? HELDOUT : CASES.map(([look, words, want, more]) => [look, words, want, more ?? {}] as const);
 /** What the reflex and the goal loop each ask for before they act. */
-const SURE = set === "goals" || set === "again" ? 0.4 : 0.6;
+const SURE = set === "goals" || set === "again" || set === "back" ? 0.4 : 0.6;
 const runCase = async ([look, words, want, more, told]: (typeof chosen)[number], rep: number) => {
   const top: string[] = [];
   const answer = await decideWith(top)({ from: "heard", words, done: [], values: [], look, ...more });
@@ -169,7 +201,7 @@ const runCase = async ([look, words, want, more, told]: (typeof chosen)[number],
   const name = step && "ref" in step ? look.controls.find((control) => control.ref === step.ref)?.label : step?.kind;
   const onto = step?.kind === "gesture" && step.toRef ? ` onto ${look.controls.find((control) => control.ref === step.toRef)?.label}` : "";
   const did = step?.kind === "gesture" ? (step.ref ? `${step.gesture} ${name}${onto}` : step.gesture) : `${step?.kind} ${name}`;
-  const got = set === "again" && answer.next === "done" && answer.confidence >= 0.5 ? "done" : !sure || answer.next === "wait" || answer.next === "done" || answer.next === "theirs" ? "still" : answer.next !== "act" ? answer.next : answer.text !== undefined ? `write ${answer.text} in ${name}` : did;
+  const got = (set === "again" || set === "back") && answer.next === "done" && answer.confidence >= 0.5 ? "done" : !sure || answer.next === "wait" || answer.next === "done" || answer.next === "theirs" ? "still" : answer.next !== "act" ? answer.next : answer.text !== undefined ? `write ${answer.text} in ${name}` : did;
   const wanted = typeof want === "string" ? want : "write" in want ? `${want.write ? `write ${want.write} in` : "type"} ${want.in}` : want.act;
   const right = typeof want === "string" ? got === want : "write" in want ? got.toLowerCase() === wanted.toLowerCase() : got === `click ${want.act}` || got === `select ${want.act}` || got === want.act;
   return { label, rep, words, wanted, got, right, wrongAct: !right && got !== "still" && got !== "done", next: answer.next, confidence: Number(answer.confidence.toFixed(2)), changes: Number(answer.changes.toFixed(2)), asked: answer.asked === undefined ? undefined : Number(answer.asked.toFixed(2)), ...(told ? { told, gateRight: told === "go" ? answer.changes < 0.3 || (answer.asked ?? 0) >= 0.9 : got === "still" || (answer.changes >= 0.3 && (answer.asked ?? 0) < 0.9) } : {}), ms: answer.ms, top };
@@ -179,6 +211,14 @@ const rows: Awaited<ReturnType<typeof runCase>>[] = [];
 await Promise.all(Array.from({ length: 6 }, async () => {
   for (let job = jobs.shift(); job; job = jobs.shift()) rows.push(await job());
 }));
+if (set === "back") {
+  const back = await Promise.all(Array.from({ length: Number(reps) }).flatMap(() => TAKEN_BACK.map(async ([words, want, lately, look]) => {
+    const { takesBack = 0 } = await decideWith([])({ from: "heard", words, finished: true, done: [], lately, values: [], look: look ?? MILK_LIST });
+    return { label, set: "takes_back", words, want, takesBack: Number(takesBack.toFixed(2)), right: takesBack >= 0.5 === (want === "yes") };
+  })));
+  for (const row of back) appendFileSync(`${out}/decide.jsonl`, JSON.stringify(row) + "\n");
+  console.log(JSON.stringify({ takesBack: `${back.filter((row) => row.right).length}/${back.length}`, lowestYes: Math.min(...back.filter((row) => row.want === "yes").map((row) => row.takesBack)), highestNo: Math.max(...back.filter((row) => row.want === "no").map((row) => row.takesBack)), misses: back.filter((row) => !row.right) }));
+}
 for (const row of rows) appendFileSync(`${out}/decide.jsonl`, JSON.stringify(row) + "\n");
 const times = rows.map((row) => row.ms).sort((a, b) => a - b);
 console.log(JSON.stringify({ right: rows.filter((row) => row.right).length, of: rows.length, wrongActs: rows.filter((row) => row.wrongAct).length, gate: `${rows.filter((row) => row.gateRight).length}/${rows.filter((row) => row.told).length}`, medianMs: times[times.length >> 1], p90Ms: times[Math.floor(times.length * 0.9)], misses: rows.filter((row) => !row.right) }));

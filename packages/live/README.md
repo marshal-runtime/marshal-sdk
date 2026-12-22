@@ -13,6 +13,7 @@ No dependencies. Runs in a page, an extension, Electron and Node. Each host vend
 | `driver.ts` | what an interface implements once to be driven |
 | `dom.ts` | that driver for any web page the code runs in |
 | `decide.ts` (server) | one typed decision: the next step on this screen |
+| `question.ts` (server) | reads that decision's question from a page or phone; every server uses it |
 | `hands.ts` | look, decide, gate, act; the person's own input always wins |
 | `reflex.ts` | acts on the person's words while they are still talking |
 
@@ -27,7 +28,7 @@ with the voice model's transcript.
 
 A step that submits, sends, buys, deletes or publishes waits for the end of the words and for the host's `allowChange`, which refuses unless the host says otherwise.
 
-Known gap: a request that is finished, then taken back after a pause of about two seconds, is done both ways ("Add buy milk… no wait, oat milk").
+When the person takes back something already entered ("Add buy milk… no wait, oat milk"), the hands don't enter the new text next to the old one: the voice model's own call replaces it.
 
 ## Benches
 
