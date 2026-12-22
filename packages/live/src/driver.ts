@@ -70,7 +70,8 @@ export function stepWords(step: Step, look: Look, text?: string): string {
   const name = "ref" in step && step.ref ? (control?.label ?? "it") : "";
   switch (step.kind) {
     case "click":
-      return `${control?.on === undefined ? "clicked" : control.on ? "turned off" : "turned on"} "${name}"`;
+      if (control?.on === undefined) return `clicked "${name}"`;
+      return control.role === "checkbox" ? `${control.on ? "unticked" : "ticked"} "${name}"` : `turned ${control.on ? "off" : "on"} "${name}"`;
     case "select":
       return `chose "${step.option}" in "${name}"`;
     case "type":

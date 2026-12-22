@@ -42,6 +42,10 @@ export interface HandsOptions {
 const MAX_STEPS = 14;
 const MAX_MS = 60_000;
 const MIN_CONFIDENCE = 0.3;
+/** From here on a goal counts as met before anything is done for it. */
+const SETTLED_FROM = 0.5;
+/** How many of the last steps the next piece of work is told of. */
+const LATELY = 6;
 /** At or above this chance that a step changes something, the gate is asked. */
 export const CHANGES_FROM = 0.3;
 /** For allowChange: a change goes ahead when the person's own finished words clearly asked for it, and otherwise waits for their yes. */
@@ -108,13 +112,31 @@ export class Hands {
 
   /**
    * What was done lately, for the next piece of work to know. A transcript can lose the end of what was said: a text that is only the beginning of one of these
-   * values was written before all of it came, and is not done.
+   * values was written before all of it came, and is not done. A decision knows a value by its name only, so it is told
+   * which of them were written and which were not.
    */
-  doneLately(values: readonly { readonly name: string; readonly text: string }[] = []): string[] {
-    return this.history.slice(-6).map(({ did, wrote }) => {
+  doneLately(values: readonly { readonly name: string; readonly text: string }[] = [], last = LATELY): string[] {
+    const plain = (text: string) => text.toLowerCase().replace(/\s+/g, "");
+    const lately = this.history.slice(-last);
+    const unwritten = values.filter(({ text }) => !lately.some(({ wrote }) => wrote && plain(wrote) === plain(text)));
+    const steps = lately.map(({ did, wrote }) => {
+      const same = wrote && values.find(({ text }) => plain(text) === plain(wrote));
+      if (same) return `${did}, which is the value ${same.name}`;
       const whole = wrote && values.find(({ text }) => text.toLowerCase().startsWith(`${wrote.toLowerCase()} `));
       return whole ? `${did}, but that is only the beginning of ${whole.name}, which still has to be written there in full` : did;
     });
+    return steps.length && unwritten.length ? [...steps, `not written yet: ${unwritten.map(({ name }) => `the value ${name}`).join(", ")}`] : steps;
+  }
+
+  /**
+   * Whether what was done as they spoke already meets a goal the voice model hands over a moment later. For a host whose own engine carries goals out, asked
+   * within `hold`: an engine that starts on a met goal does it a second time, and ticks off what was just ticked. The loop here asks this with its first step.
+   */
+  async settled(goal: string, values: readonly HandsValue[] = [], signal?: AbortSignal): Promise<boolean> {
+    if (!this.history.slice(-LATELY).some(({ by }) => by === "heard")) return false;
+    const look = await this.options.driver.look(signal);
+    const answer = await this.options.decide({ from: "goal", words: goal, done: this.doneLately(values), values: values.map(({ name, about }) => ({ name, about })), look }, signal);
+    return answer.next === "done" && answer.confidence >= SETTLED_FROM;
   }
 
   /** A change of mind while a goal runs ("no, the other one"): the next decision reads it, and one already being made is dropped. */
@@ -195,7 +217,7 @@ export class Hands {
     const startedAt = this.now();
     const steps: string[] = [];
     // The reflex may have done part of this already: the goal's first decision has to know.
-    const before = this.doneLately(values);
+    const before = Math.min(this.history.length, LATELY);
     let look = await driver.look(signal);
     const end = (state: HandsResult["state"], note?: string): HandsResult => ({ state, steps, ...(note ? { note } : {}), screen: { title: look.title, url: look.url, text: look.text.slice(0, 1_200) } });
     let unsure = 0;
@@ -207,7 +229,7 @@ export class Hands {
       const words = this.wordsNow(goal);
       let answer: StepAnswer;
       try {
-        answer = await decide({ from: "goal", words, done: [...before, ...steps], values: values.map(({ name, about }) => ({ name, about })), look }, signal);
+        answer = await decide({ from: "goal", words, done: this.doneLately(values, before + steps.length), values: values.map(({ name, about }) => ({ name, about })), look }, signal);
       } catch (error) {
         return signal.aborted ? end("stopped") : end("failed", error instanceof Error ? error.message : "The decision failed.");
       }

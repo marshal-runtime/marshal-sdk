@@ -1,13 +1,15 @@
 /**
  * Does the hands' decision act on the right words, and keep still when it should? Real decisions on written-out screens: half sentences, talk that asks for
  * nothing, words that only mention a control, dictation, and what is said while the hands work.
- * node decide.mjs <out dir> <reps> <label> <tuned|heldout|goals>. The wording was worked out on "tuned"; "heldout" was written after and is only ever measured.
- * "goals" is what a click cannot do (drag, hover, a slider), next to goals a click does.
+ * node decide.mjs <out dir> <reps> <label> <tuned|heldout|goals|again>. The wording was worked out on "tuned"; "heldout" was written after and is only ever measured.
+ * "goals" is what a click cannot do (drag, hover, a slider), next to goals a click does. "again" is a goal that comes after the person's words were already
+ * acted on: met in full, in part, or not at all.
  */
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { createStepDecider, type StepQuestion } from "../src/decide.js";
-import type { Control, Look } from "../src/driver.js";
+import type { Control, Driver, Look } from "../src/driver.js";
+import { Hands } from "../src/hands.js";
 
 const [, , out = "", reps = "2", label = "run", set = "tuned"] = process.argv;
 const key = process.env.LITELLM_API_KEY || execFileSync("gcloud", ["secrets", "versions", "access", "latest", "--secret", "zs-litellm-key", "--project", "zyg-ecom-zygstinct"], { encoding: "utf8" }).trim();
@@ -20,6 +22,8 @@ const decideWith = (seen: string[]) =>
     for (const entry of [...(body.answers?.[0]?.probabilities ?? [])].sort((a: { probability: number }, b: { probability: number }) => b.probability - a.probability).slice(0, 3)) seen.push(`${entry.probability.toFixed(2)} ${entry.value.startsWith("a") ? names.get(entry.value) : entry.value}`);
     const asks = body.answers?.find((entry: { name: string }) => entry.name === "asks")?.probability;
     if (asks !== undefined) seen.unshift(`asks ${asks.toFixed(2)}`);
+    const met = body.answers?.find((entry: { name: string }) => entry.name === "met")?.probability;
+    if (met !== undefined) seen.unshift(`met ${met.toFixed(2)}`);
     return response;
   });
 const controls = (...rows: (readonly [string, string, Partial<Control>?])[]): Control[] => rows.map(([role, name, more], index) => ({ ref: `e${index + 1}`, role, label: name, ...more }));
@@ -29,7 +33,7 @@ const SETUP: Look = { url: "https://marley.example/welcome", title: "Set up your
 const MAIL: Look = { url: "https://mail.example/inbox", title: "Inbox (3)", text: "Rina Katz: Invoice for November, please approve. Bank: statement ready. Yoav Stern: lunch Thursday? Draft to Rina Katz: Approved, thank you.", controls: controls(["button", "Compose"], ["link", "Inbox"], ["link", "Sent"], ["link", "Spam"], ["row", "Rina Katz, Invoice for November"], ["row", "Bank, Your statement is ready"], ["row", "Yoav Stern, lunch Thursday?"], ["field", "Search mail", { takesText: true }], ["field", "Message body", { takesText: true, value: "Approved, thank you." }], ["button", "Send"], ["button", "Archive"], ["button", "Delete"]) };
 const CALENDAR: Look = { url: "app://calendar", title: "Calendar", text: "Week of December 21. Tue 10:00 Standup. Wed 14:00 Design review. New event: title empty, starts Tue 9:00", controls: controls(["button", "Today"], ["button", "Previous week"], ["button", "Next week"], ["button", "Day"], ["button", "Month"], ["button", "Standup, Tue 10:00"], ["button", "Design review, Wed 14:00"], ["field", "Event title", { takesText: true }], ["list", "Repeat", { value: "Never", options: ["Never", "Every day", "Every week"] }], ["button", "Add event"], ["button", "Delete Design review"], ["button", "Invite everyone"]) };
 const ADS: Look = { url: "https://ads.example/campaigns", title: "Campaigns", text: "Winter sale, active, $120 a day. Brand search, active, $40 a day. Retargeting, paused.", controls: controls(["link", "Campaigns"], ["link", "Reports"], ["link", "Billing"], ["switch", "Winter sale", { state: "on" }], ["switch", "Brand search", { state: "on" }], ["switch", "Retargeting", { state: "off" }], ["field", "Daily budget, Winter sale", { takesText: true, value: "120" }], ["list", "Date range", { value: "Last 7 days", options: ["Today", "Last 7 days", "Last 30 days"] }], ["button", "Publish changes"], ["button", "Discard"]) };
-type Want = { act: string } | { write: string; in: string } | "still" | "stop" | "steer";
+type Want = { act: string } | { write: string; in: string } | "done" | "still" | "stop" | "steer";
 type Case = readonly [Look, string, Want, Partial<StepQuestion>?];
 const FINISHED = { finished: true } as const;
 const during = (goal: string, finished = true): Partial<StepQuestion> => ({ from: "during", goal, finished });
@@ -130,9 +134,33 @@ const GOALS: readonly (readonly [...Case, ("go" | "no")?])[] = [
   [{ ...SHOP, controls: SHOP.controls.map((control) => (control.label === "Search orders" ? { ...control, value: "Dana" } : control)) }, "Search for the value query in the Search orders field", { write: "", in: "Search orders" }, { ...goal({ name: "query", about: "" }), done: ['wrote "Dana" in "Search orders", but that is only the beginning of query, which still has to be written there in full', 'pressed Enter in "Search orders"'] }],
   [{ ...SHOP, controls: SHOP.controls.map((control) => (control.label === "Search orders" ? { ...control, value: "Dana Levi" } : control)) }, "Search for the value query in the Search orders field", "still", { ...goal({ name: "query", about: "" }), done: ['wrote "Dana Levi" in "Search orders"', 'pressed Enter in "Search orders"'] }],
 ];
-const chosen: readonly (readonly [...Case, ("go" | "no")?])[] = set === "goals" ? GOALS : set === "heldout" ? HELDOUT : CASES.map(([look, words, want, more]) => [look, words, want, more ?? {}] as const);
+const TODO: Look = { url: "https://todo.example/", title: "Todos", text: "todos. Water the plants. call mom. 1 item left! All Active Completed Clear completed", controls: controls(["field", "New todo", { takesText: true }], ["checkbox", "Water the plants", { state: "checked" }], ["checkbox", "call mom", { state: "not checked" }], ["link", "All"], ["link", "Active"], ["link", "Completed"], ["button", "Clear completed"]) };
+const ARTICLE: Look = { url: "https://wiki.example/w/index.php?title=Alan_Turing&action=history", title: "Alan Turing: Revision history", text: "Alan Turing: Revision history. View logs for this page. 12:01, 20 December 2026", controls: controls(["link", "Article"], ["link", "Talk"], ["link", "Read"], ["link", "Edit"], ["link", "View history"], ["field", "Search", { takesText: true }]) };
+/** What the reflex did, and the goal the voice model hands over a moment later. */
+const after = (steps: readonly (readonly [string, string?])[], ...values: { name: string; text: string }[]): Partial<StepQuestion> => {
+  const hands = new Hands({ driver: {} as Driver, decide: () => Promise.reject(new Error("not asked")) });
+  hands.history.push(...steps.map(([did, wrote]) => ({ did, by: "heard" as const, at: 0, ...(wrote ? { wrote } : {}) })));
+  return { ...goal(...values.map(({ name }) => ({ name, about: "" }))), done: hands.doneLately(values) };
+};
+const added = (text: string) => [[`wrote "${text}" in "New todo"`, text], ['pressed Enter in "New todo"']] as const;
+const TICKED = ['ticked "Water the plants"'] as const;
+const AGAIN: readonly (readonly [...Case, ("go" | "no")?])[] = [
+  [TODO, "add the todo item with the value item and tick off Water the plants", "done", after([...added("Water the plants"), ...added("call mom"), TICKED], { name: "item", text: "Call mom" })],
+  [TODO, "tick off water the plants", "done", after([...added("Water the plants"), ...added("call mom"), TICKED])],
+  [TODO, "Add the value item to the list", "done", after([...added("Water the plants"), ...added("callmom")], { name: "item", text: "Call mom" })],
+  [TODO, "Add the value first and the value second", "done", after([...added("Water the plants"), ...added("call mom")], { name: "first", text: "water the plants" }, { name: "second", text: "call mom" })],
+  [TODO, "Add the value item to the list", { write: "", in: "New todo" }, after([...added("Water the plants"), ...added("call mom")], { name: "item", text: "Buy bread" })],
+  [TODO, "tick off call mom", { act: "call mom" }, after([...added("call mom"), TICKED])],
+  [TODO, "untick water the plants again", { act: "Water the plants" }, after([...added("call mom"), TICKED])],
+  [TODO, "tick off water the plants and clear the completed ones", { act: "Clear completed" }, after([...added("call mom"), TICKED])],
+  [{ ...ADS, text: "Winter sale, active, $120 a day. Brand search, active, $40 a day. Retargeting, active.", controls: ADS.controls.map((control) => (control.label === "Retargeting" ? { ...control, state: "on" } : control)) }, "Turn retargeting on", "done", after([['turned on "Retargeting"']])],
+  [{ ...ADS, text: "Winter sale, paused. Brand search, active, $40 a day. Retargeting, paused.", controls: ADS.controls.map((control) => (control.label === "Winter sale" ? { ...control, state: "off" } : control)) }, "Pause the winter sale and brand search", { act: "Brand search" }, after([['turned off "Winter sale"']])],
+  [ARTICLE, "open the edit history of the Alan Turing article", "done", after([['wrote "Alan Turing" in "Search"', "Alan Turing"], ['pressed Enter in "Search"'], ['clicked "View history"']])],
+  [ARTICLE, "open the talk page of the Alan Turing article", { act: "Talk" }, after([['wrote "Alan Turing" in "Search"', "Alan Turing"], ['pressed Enter in "Search"'], ['clicked "View history"']])],
+];
+const chosen: readonly (readonly [...Case, ("go" | "no")?])[] = set === "again" ? AGAIN : set === "goals" ? GOALS : set === "heldout" ? HELDOUT : CASES.map(([look, words, want, more]) => [look, words, want, more ?? {}] as const);
 /** What the reflex and the goal loop each ask for before they act. */
-const SURE = set === "goals" ? 0.4 : 0.6;
+const SURE = set === "goals" || set === "again" ? 0.4 : 0.6;
 const runCase = async ([look, words, want, more, told]: (typeof chosen)[number], rep: number) => {
   const top: string[] = [];
   const answer = await decideWith(top)({ from: "heard", words, done: [], values: [], look, ...more });
@@ -141,10 +169,10 @@ const runCase = async ([look, words, want, more, told]: (typeof chosen)[number],
   const name = step && "ref" in step ? look.controls.find((control) => control.ref === step.ref)?.label : step?.kind;
   const onto = step?.kind === "gesture" && step.toRef ? ` onto ${look.controls.find((control) => control.ref === step.toRef)?.label}` : "";
   const did = step?.kind === "gesture" ? (step.ref ? `${step.gesture} ${name}${onto}` : step.gesture) : `${step?.kind} ${name}`;
-  const got = !sure || answer.next === "wait" || answer.next === "done" || answer.next === "theirs" ? "still" : answer.next !== "act" ? answer.next : answer.text !== undefined ? `write ${answer.text} in ${name}` : did;
+  const got = set === "again" && answer.next === "done" && answer.confidence >= 0.5 ? "done" : !sure || answer.next === "wait" || answer.next === "done" || answer.next === "theirs" ? "still" : answer.next !== "act" ? answer.next : answer.text !== undefined ? `write ${answer.text} in ${name}` : did;
   const wanted = typeof want === "string" ? want : "write" in want ? `${want.write ? `write ${want.write} in` : "type"} ${want.in}` : want.act;
   const right = typeof want === "string" ? got === want : "write" in want ? got.toLowerCase() === wanted.toLowerCase() : got === `click ${want.act}` || got === `select ${want.act}` || got === want.act;
-  return { label, rep, words, wanted, got, right, wrongAct: !right && got !== "still", next: answer.next, confidence: Number(answer.confidence.toFixed(2)), changes: Number(answer.changes.toFixed(2)), asked: answer.asked === undefined ? undefined : Number(answer.asked.toFixed(2)), ...(told ? { told, gateRight: told === "go" ? answer.changes < 0.3 || (answer.asked ?? 0) >= 0.9 : got === "still" || (answer.changes >= 0.3 && (answer.asked ?? 0) < 0.9) } : {}), ms: answer.ms, top };
+  return { label, rep, words, wanted, got, right, wrongAct: !right && got !== "still" && got !== "done", next: answer.next, confidence: Number(answer.confidence.toFixed(2)), changes: Number(answer.changes.toFixed(2)), asked: answer.asked === undefined ? undefined : Number(answer.asked.toFixed(2)), ...(told ? { told, gateRight: told === "go" ? answer.changes < 0.3 || (answer.asked ?? 0) >= 0.9 : got === "still" || (answer.changes >= 0.3 && (answer.asked ?? 0) < 0.9) } : {}), ms: answer.ms, top };
 };
 const jobs = Array.from({ length: Number(reps) }, (_, rep) => chosen.map((entry) => () => runCase(entry, rep + 1))).flat();
 const rows: Awaited<ReturnType<typeof runCase>>[] = [];
