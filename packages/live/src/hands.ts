@@ -267,6 +267,8 @@ export class Hands {
     let unsure = 0;
     const { steers } = this;
     const wrote = new Map<string, number>();
+    /** The last press when it left the screen as it was: pressing there again does nothing more. */
+    let idle: string | undefined;
     for (let count = 0; count < MAX_STEPS; count += 1) {
       if (signal.aborted) return end("stopped");
       if (this.now() - startedAt > MAX_MS) return end("budget");
@@ -300,13 +302,16 @@ export class Hands {
         wrote.set(same, (wrote.get(same) ?? 0) + 1);
         if ((wrote.get(same) ?? 0) > SAME_WORDS_MAX) return end("unsure", `The same words went into the same field ${SAME_WORDS_MAX} times and the goal is still not met.`);
       }
+      if (step?.kind === "click" && step.ref === idle) return end("unsure", `Doing this changed nothing on the screen: ${stepWords(step, look)}. It may be done already, so look before saying either way.`);
       const outcome = await this.perform(answer, look, words, "goal", text, signal);
       if (outcome === "stopped") return end("stopped");
       if (outcome === "yielded") continue;
       if (outcome === "needs_ok") return end("needs_ok", answer.step ? `Not done yet, it needs their yes: ${stepWords(answer.step, look)}` : undefined);
       if (typeof outcome === "object") return end("failed", outcome.error);
       steps.push(this.history[this.history.length - 1]?.did ?? "");
+      const was = look;
       look = await driver.look(signal);
+      idle = step?.kind === "click" && look.text === was.text && look.url === was.url && JSON.stringify(look.controls) === JSON.stringify(was.controls) ? step.ref : undefined;
     }
     return end("budget");
   }
