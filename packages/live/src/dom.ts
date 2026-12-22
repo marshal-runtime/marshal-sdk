@@ -35,6 +35,8 @@ const MAX_THINGS = 60;
 /** The most controls a page gives up for those in its frames. */
 const FRAME_CONTROLS = 60;
 const FRAME_TEXT = 1_500;
+/** The hands' pointer stays this long where they last pressed. */
+const POINTER_MS = 1_500;
 /** A frame seen for the first time gets this long to answer; after that it is asked again at every look, without waiting. */
 const KNOCK_MS = 120;
 const FRAME_LOOK_MS = 400;
@@ -215,15 +217,21 @@ export function createDomDriver(options: DomDriverOptions = {}): Driver {
     return made;
   };
   let pointer: HTMLElement | undefined;
+  let fade: ReturnType<typeof setTimeout> | undefined;
   const showPointer = (element: Element) => {
     if (options.pointer === false) return;
     const box = element.getBoundingClientRect();
     if (!pointer?.isConnected) {
       pointer = root.createElement("div");
-      pointer.style.cssText = "position:absolute;left:0;top:0;width:22px;height:22px;margin:-11px;border-radius:50%;background:rgba(99,91,255,.35);border:2px solid #635bff;transition:transform .12s ease-out";
+      pointer.style.cssText = "position:absolute;left:0;top:0;width:22px;height:22px;margin:-11px;border-radius:50%;background:rgba(99,91,255,.35);border:2px solid #635bff;transition:transform .12s ease-out,opacity .3s";
       layer().append(pointer);
     }
-    pointer.style.transform = `translate(${box.left + box.width / 2}px,${box.top + box.height / 2}px)`;
+    const shown = pointer;
+    shown.style.transform = `translate(${box.left + box.width / 2}px,${box.top + box.height / 2}px)`;
+    shown.style.opacity = "1";
+    // Gone once the hands are done here: the page scrolls on under it, and in another frame they have a pointer of their own.
+    clearTimeout(fade);
+    fade = setTimeout(() => (shown.style.opacity = "0"), POINTER_MS);
   };
   const setText = (element: Element, text: string) => {
     if ((element as HTMLElement).isContentEditable) {
