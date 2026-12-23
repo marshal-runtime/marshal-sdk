@@ -20,7 +20,7 @@ async function startCall(notOverThem = true, playing?: () => boolean) {
   const flushed: number[] = [];
   const socket: LiveSocket = { readyState: 1, binaryType: "arraybuffer", onopen: null, onmessage: null, onclose: null, onerror: null, send: (data) => void sent.push(JSON.parse(data)), close: () => {} };
   const receive = (message: Message) => socket.onmessage?.({ data: JSON.stringify(message) } as MessageEvent);
-  let mic: (pcm: Int16Array) => void = () => {};
+  let mic: (pcm: Int16Array, taken?: Int16Array) => void = () => {};
   const notes: string[] = [];
   const call = new LiveCall({
     ticket: async () => ({ protocol: "interactions", model: "model", socketUrl: "wss://line.test", token: "t", interactionId: "i", inputRate: 16_000, outputRate: 24_000 }),
@@ -44,11 +44,13 @@ async function startCall(notOverThem = true, playing?: () => boolean) {
     receive({ event_type: "output.transcript.stop", transcript_id });
   };
   /** For this long: how loud the microphone is, whether the voice sounds, and a word of theirs every 400 ms, written down 600 ms after it was said. */
-  const go = async (ms: number, { room = 0, voice = false, talks = false }: { room?: number | ((at: number) => number); voice?: boolean; talks?: boolean } = {}) => {
+  const go = async (ms: number, { room = 0, voice = false, talks = false, blanks = false }: { room?: number | ((at: number) => number); voice?: boolean; talks?: boolean; blanks?: boolean } = {}) => {
     for (let at = 0; at < ms; at += 40) {
       // Speech falls between the syllables.
       const level = talks ? (at % 240 < 160 ? 6_000 : 40) : 0;
-      mic(sound(Math.max(level, typeof room === "function" ? room(at) : room), 640));
+      const taken = sound(Math.max(level, typeof room === "function" ? room(at) : room), 640);
+      if (blanks) mic(at % 400 < 200 ? sound(0, 640) : taken, taken);
+      else mic(taken);
       spoke = talks ? spoke + 40 : 0;
       if (spoke >= 600 && spoke % 400 === 200) words("user", " word");
       receive({ event_type: "output.audio.append", data: voice ? VOICE : QUIET });
@@ -198,6 +200,17 @@ test("news waits for what the speakers still owe, though the voice was handed on
   assert.deepEqual(it.notes, []);
   await it.go(2_000);
   assert.equal(it.notes.length, 1);
+  it.done();
+});
+
+// Real calls through a page that blanks the echo, 2026-12-23: in a loud fan answers came 2 to 7 s late.
+test("a host that blanks the echo in the microphone hands on what it took, so a loud fan is still the room", async () => {
+  const it = await startCall();
+  await it.go(4_000, { room: 1_500 });
+  // It is blanked only while the voice plays.
+  await it.go(3_000, { voice: true, room: 1_500, blanks: true });
+  assert.deepEqual(it.flushed, []);
+  assert.ok(it.played.length >= 70, String(it.played.length));
   it.done();
 });
 

@@ -39,8 +39,11 @@ export interface CallState {
 }
 
 export interface CallAudio {
-  /** Opens the microphone (its permission prompt may take a while) and hands on 40 ms blocks of 16 kHz mono PCM. */
-  start(onBlock: (pcm: Int16Array) => void): Promise<void>;
+  /**
+   * Opens the microphone (its permission prompt may take a while) and hands on 40 ms blocks of 16 kHz mono PCM. A host that silences the echo in them hands on what the
+   * microphone took as well (`taken`): with stretches of it blanked, a loud fan stands out of the room and passes for the person (notOverThem).
+   */
+  start(onBlock: (pcm: Int16Array, taken?: Int16Array) => void): Promise<void>;
   play(pcm: ArrayBuffer, sampleRate: number): void;
   /** The person cut in: drop everything not yet heard. */
   flush(): void;
@@ -293,9 +296,9 @@ export class LiveCall {
     this.audio = audio;
     try {
       // The microphone first: its prompt can take a while, and a ticket is short-lived.
-      await audio.start((pcm) => {
+      await audio.start((pcm, taken) => {
         if (this.current.muted) return;
-        this.held?.mic(pcm);
+        this.held?.mic(taken ?? pcm);
         this.line?.audio(pcm);
         this.ears?.audio(pcm);
       });
