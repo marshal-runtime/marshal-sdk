@@ -179,6 +179,12 @@ test("they go on after a pause to think: it stays quiet, though their next words
   it.done();
 });
 
+test("a click in their pause does not make what they say next a clatter", () => {
+  const thinks = (at: number) => between(1_000, 3_000)(at) || (at === 4_000 ? 0.2 : between(4_880, 7_000)(at));
+  // `left` checks that it is never let go while they talk.
+  assert.deepEqual(left(9_000, thinks, [2_000, 3_000, 6_280], phrase(4_600, 6_000)), []);
+});
+
 // A real call, 2026-12-23: it talked for 5.2 s into what they said, was taken to talk over a television, and was let go before they were done.
 test("however long it talks into their words, none of it is played before they are done", async () => {
   const it = await startCall();

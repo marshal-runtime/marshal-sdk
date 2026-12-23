@@ -149,10 +149,7 @@ export function createVoiceHold(): VoiceHold {
         begun = 1;
         stretch = null;
         sounds = [{ from: now, to: now, ms: spokeMs - step, written: false }];
-      } else if (now - soundAt > SOUND_GAP_MS) {
-        begun += 1;
-        sounds.push({ from: now, to: now, ms: 0, written: false });
-      }
+      } else if (now - soundAt > SOUND_GAP_MS) sounds.push({ from: now, to: now, ms: 0, written: false });
       soundAt = now;
       const sound = sounds.at(-1);
       if (sound) {
@@ -160,6 +157,7 @@ export function createVoiceHold(): VoiceHold {
         sound.to = now;
         // A click in their quiet is not them speaking again: he waits no longer for it.
         if (sound.ms < WORD_MS) return false;
+        if (sounds.length > 1 && sound.ms - step < WORD_MS) begun += 1;
       }
       ownerAt = now;
       return true;
