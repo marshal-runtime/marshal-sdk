@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 
 import { LiveCall } from "../src/call.js";
+import { createVoiceHold } from "../src/hold-voice.js";
 import type { LiveSocket } from "../src/line.js";
+import type { AskTurnOver } from "../src/turn-over.js";
 
 type Message = Record<string, any>;
 const sound = (level: number, samples: number) => Int16Array.from({ length: samples }, (_, at) => (at % 8 < 4 ? level : -level));
@@ -13,7 +15,7 @@ const settle = async () => {
 };
 
 /** A Duplex call that holds its voice while they speak. Every step is 40 ms: a block from the microphone and one of the voice. */
-async function startCall(notOverThem = true, playing?: () => boolean) {
+async function startCall(notOverThem = true, playing?: () => boolean, askTurnOver?: AskTurnOver) {
   mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_000_000 });
   const sent: Message[] = [];
   const played: number[] = [];
@@ -28,6 +30,8 @@ async function startCall(notOverThem = true, playing?: () => boolean) {
     socket: () => socket,
     reopen: false,
     notOverThem,
+    ...(askTurnOver ? { askTurnOver } : {}),
+    onProblem: () => {},
     drawNote: (words) => void notes.push(words),
   });
   const started = call.start();
@@ -290,5 +294,81 @@ test("they go on after a long pause: what it began in the pause is not played ov
   await it.go(4_000);
   assert.deepEqual(it.played, []);
   assert.match(it.notes[0] ?? "", /Got it\./);
+  it.done();
+});
+
+// The voice agent's site calls, 2026-12-23: they stopped to think for 2.5 s, and what they went on with was taken for sound without words.
+test("the quiet of a long pause is not sound without words", () => {
+  const hold = createVoiceHold();
+  let wentOn = 0;
+  for (let at = 40; at <= 5_600; at += 40) {
+    const speaks = at < 1_600 || at >= 4_100;
+    if (at === 1_000 || at === 1_800 || at === 5_400) hold.words(at);
+    hold.heard({ micRms: speaks ? 0.1 * Math.max(0.05, Math.abs(Math.sin((at / 310) * Math.PI))) : 0.0005, playedRms: 0, at }, at);
+    if (hold.wordless(at)) wentOn += 1;
+  }
+  assert.equal(wentOn, 0);
+});
+
+/** They talk for 2 s and are quiet; its answer begins 1.1 s into the quiet. How long after their last sound it was played. */
+async function answerAfter(ask?: AskTurnOver): Promise<number> {
+  const it = await startCall(true, undefined, ask);
+  await it.go(2_000, { talks: true });
+  const quietFrom = it.now();
+  await it.go(400);
+  it.words("user", " word");
+  await it.go(700);
+  it.words("model", "Eleven thousand.");
+  await it.go(1_000, { voice: true });
+  await it.go(3_000);
+  assert.equal(it.played.length, 25, "none of it is lost");
+  const after = (it.played[0] ?? Infinity) - quietFrom;
+  it.done();
+  return after;
+}
+
+test("sure that they have finished, it answers as soon as it has an answer; unsure, or without one, it waits as before", async () => {
+  const asked: { said: string; before: string }[] = [];
+  const sure = await answerAfter(async (said, before) => {
+    asked.push({ said, before });
+    return 0.93;
+  });
+  assert.ok(sure <= 1_200, `${sure} ms`);
+  assert.equal(asked.at(-1)?.said, "word word word word word");
+  const unasked = await answerAfter();
+  assert.ok(unasked >= 1_900 && unasked <= 2_200, `${unasked} ms`);
+  for (const ask of [async () => 0.5, async () => null, async () => Promise.reject(new Error("down"))]) assert.equal(await answerAfter(ask), unasked);
+});
+
+test("sure that they stopped in the middle of a thought, it waits longer than their pause", async () => {
+  for (const [done, quiet] of [[0.05, true], [undefined, false]] as const) {
+    const it = await startCall(true, undefined, done === undefined ? undefined : async () => done);
+    await it.go(2_000, { talks: true });
+    await it.go(400);
+    it.words("user", " and then");
+    it.words("model", "Got it.");
+    await it.go(2_100, { voice: true });
+    assert.equal(it.played.length === 0, quiet);
+    await it.go(2_000, { talks: true });
+    it.done();
+  }
+});
+
+test("a yes is judged with what it answers, and only with what they heard of it", async () => {
+  const asked: { said: string; before: string }[] = [];
+  const it = await startCall(true, undefined, async (said, before) => {
+    asked.push({ said, before });
+    return null;
+  });
+  it.words("model", "Shall I send it?");
+  await it.go(1_000, { voice: true });
+  await it.go(1_000);
+  await it.go(800, { talks: true });
+  it.words("model", "Not heard.");
+  await it.go(200, { talks: true, voice: true });
+  await it.go(600);
+  it.words("user", " word");
+  await it.go(400);
+  assert.equal(asked.at(-1)?.before, "Shall I send it?");
   it.done();
 });

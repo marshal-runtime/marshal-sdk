@@ -7,6 +7,7 @@ import { Hands, type HandsOptions, type HandsStep } from "./hands.js";
 import { FRAME_GAP_MS, openLine, type DrawNote, type Line, type LiveSocket } from "./line.js";
 import { answersWaitMs, LINE_QUIET_MS, newsMayGo, PERSON_WAITS_MS, SENTENCE_OVER_MS, type QuietLine } from "./moments.js";
 import { Reflex, type ReflexOptions } from "./reflex.js";
+import { TurnOver, type AskTurnOver } from "./turn-over.js";
 import type { Area, Mark, Spot } from "./driver.js";
 import type { LiveEvent, LiveTicket, Side, ToolCall, ToolResult } from "./wire.js";
 
@@ -107,6 +108,11 @@ export interface LiveCallOptions {
    * Interactions line, which sends no event when it is interrupted; not for a voice that arrives as a media track.
    */
   readonly notOverThem?: boolean;
+  /**
+   * With notOverThem: asked once they go quiet, whether they have finished. Sure that they have, the voice waits 0.9 s of quiet instead of 2 s; sure that they stopped
+   * in the middle of a thought, 3.2 s (hold-voice.ts waitFor). Without it, or without an answer, it is always 2 s.
+   */
+  readonly askTurnOver?: AskTurnOver;
   /** How the agent is told that these words of its own were not played. */
   readonly unheardWords?: (said: string) => string;
   /** The person is asked something outside the talk (a yes to a press): news waits as it does for their words. */
@@ -221,6 +227,7 @@ export class LiveCall {
   /** Where on the screen the words the ears are writing down belong. */
   private caption: { id: string; line: string; before: string } | undefined;
   private readonly held: HeldVoice | undefined;
+  private readonly turnOver: TurnOver | undefined;
   private agentTurnOpen = false;
   /** When its last sound arrived, when each side was last heard, and when something last went to the agent that it owes a turn for. */
   private soundAt = 0;
@@ -265,6 +272,14 @@ export class LiveCall {
         flush: () => this.audio?.flush(),
         inputRate: () => this.ticket?.inputRate ?? 16_000,
         outputRate: () => this.ticket?.outputRate ?? 24_000,
+      });
+    const { held } = this;
+    if (held && options.askTurnOver)
+      this.turnOver = new TurnOver({
+        held: () => held.held(),
+        personDone: (done, since) => held.personDone(done, since),
+        ask: options.askTurnOver,
+        ...(options.onProblem ? { onProblem: options.onProblem } : {}),
       });
     this.tools = { ...(this.hands ? this.handsTools(this.hands) : {}), ...options.tools };
   }
@@ -609,6 +624,7 @@ export class LiveCall {
   private hearing(id: string, text: string, over: boolean): void {
     // The last one of a stretch says it again.
     if (!over) this.held?.heardWords();
+    this.turnOver?.heard(text, id);
     this.personSpoke();
     this.reflex?.hearing(id, text, over);
     const { lines } = this.current;
@@ -682,6 +698,7 @@ export class LiveCall {
     this.stopWork();
     this.closeLine();
     void Promise.resolve(this.hands?.options.driver.annotate?.([])).catch((error: unknown) => this.options.onProblem?.(error));
+    this.turnOver?.close();
     this.held?.stop();
     this.audio?.stop();
     this.audio = undefined;
@@ -722,8 +739,9 @@ export class LiveCall {
         if (event.interim) return;
         if (event.who === "person") {
           this.personSpoke();
+          this.turnOver?.heard(event.text);
           this.reflex?.hear(event.text);
-        }
+        } else this.turnOver?.said(event.text);
         this.addWords(event.id, event.who, event.text);
         return;
       case "tool_calls":

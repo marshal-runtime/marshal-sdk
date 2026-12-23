@@ -22,6 +22,15 @@ import { createOwnerVoice, WORD_MS, type OwnerBlock } from "./owner-voice.js";
  * the two apart: on Marley's signed-in call he began in 16 of 48 pauses at 1.5 s and in 8 of 48 at 2 s (all of them 2.5 s long). The price is an answer 0.9 s later.
  */
 export const WAITS_MS = 2_000;
+/**
+ * What a judge of their words says about the quiet (turn-over.ts): from this sure on they have finished, and the agent begins about when the model would by itself;
+ * under MID_BELOW they stopped in the middle of a thought, and it waits longer than WAITS_MS. In between ("yeah") it stays WAITS_MS, as it does without an answer.
+ */
+const DONE_FROM = 0.8;
+const MID_BELOW = 0.2;
+export const DONE_WAITS_MS = 900;
+export const MID_WAITS_MS = 3_200;
+export const waitFor = (done: number): number => (done >= DONE_FROM ? DONE_WAITS_MS : done < MID_BELOW ? MID_WAITS_MS : WAITS_MS);
 /** Less voice than this in all was a short word ("yeah", "right"), not something he has to answer. */
 export const SHORT_WORD_MS = 480;
 /** What he began this little before their last sound ended is an answer to all they said. */
@@ -42,7 +51,7 @@ export const WORDLESS_MS = 1_600;
 /** Sounds further apart than this are not one: after a pause of theirs the wait for words begins again. */
 const SOUND_GAP_MS = 700;
 /** Single sounds that keep coming without a word for this long are not them either. */
-const WORDLESS_AT_MOST_MS = 3_000;
+export const WORDLESS_AT_MOST_MS = 3_000;
 /** Words are written down about this long after they were said. */
 const WORDS_LATE_MS = 500;
 /** Words of his that come this close together are one stretch of his. */
@@ -88,7 +97,9 @@ export interface VoiceHold {
   arrived(piece: HisSound): boolean;
   /** While they still speak: what may yet be said. The rest will not be, whatever they do. */
   mayStill(held: readonly HisSound[], now: number): HisSound[];
-  /** They have been quiet for WAITS_MS: hands back what he still says. */
+  /** While he is held: when this hold began, and when they last sounded. */
+  now(): { readonly since: number; readonly ownerAt: number } | null;
+  /** They have been quiet long enough: hands back what he still says. */
   over(held: readonly HisSound[]): HisSound[];
 }
 
@@ -102,6 +113,8 @@ export function createVoiceHold(): VoiceHold {
   let heldFrom = 0;
   /** When the sound that goes on now began. */
   let soundFrom = 0;
+  /** Sounds that began since words were last written: one is them speaking again after a pause, more than one are knocks. */
+  let begun = 0;
   let wordsAt = Number.NEGATIVE_INFINITY;
   /** Sounds here have no words: until it has been quiet for a while, only new words show that they speak. */
   let noise = false;
@@ -117,23 +130,28 @@ export function createVoiceHold(): VoiceHold {
       if (!holding) {
         if (spokeMs < WORD_MS) return false;
         holding = true;
-        heldFrom = soundFrom = now;
+        heldFrom = soundFrom = ownerAt = now;
+        begun = 1;
         stretch = null;
         saidMs = spokeMs - step;
       }
-      if (now - ownerAt > SOUND_GAP_MS) soundFrom = now;
       saidMs += step;
+      if (now - ownerAt > SOUND_GAP_MS) {
+        soundFrom = now;
+        begun += 1;
+      }
       ownerAt = now;
       return true;
     },
     words(now) {
       wordsAt = now;
+      begun = 0;
       noise = false;
     },
     wordless(now) {
       if (!holding || now - ownerAt > SOUND_GAP_MS) return false;
       const oneSound = now - soundFrom >= WORDLESS_MS && now - wordsAt >= WORDLESS_MS;
-      if (!oneSound && now - Math.max(heldFrom, wordsAt) < WORDLESS_AT_MOST_MS) return false;
+      if (!oneSound && (begun < 2 || now - Math.max(heldFrom, wordsAt) < WORDLESS_AT_MOST_MS)) return false;
       noise = true;
       // What they said ended with their last words; the sound since then was not theirs.
       if (wordsAt < heldFrom) saidMs = 0;
@@ -147,6 +165,9 @@ export function createVoiceHold(): VoiceHold {
       room = true;
       holding = false;
       return true;
+    },
+    now() {
+      return holding ? { since: heldFrom, ownerAt } : null;
     },
     mayStill(held, now) {
       return holding ? stillToSay(held, { saidMs, ownerAt: Math.min(ownerAt, now - WORDS_LATE_MS) }) : [...held];
@@ -233,6 +254,18 @@ export class HeldVoice {
     if (this.heldTimer !== undefined) this.leave(this.hold.mayStill(this.pending, now));
   }
 
+  /** While he is held: when that began, and how long they have been quiet. */
+  held(): { readonly since: number; readonly quietMs: number } | null {
+    const now = this.heldTimer === undefined ? null : this.hold.now();
+    return now && { since: now.since, quietMs: Date.now() - now.ownerAt };
+  }
+
+  /** How sure it is that they have finished, for the hold that began at `since`: it sets how much of their quiet he still waits (waitFor). */
+  personDone(done: number, since: number): void {
+    const held = this.held();
+    if (held?.since === since) this.waitMore(Math.max(0, waitFor(done) - held.quietMs));
+  }
+
   /** What comes of his voice over the line. */
   voice(event: VoiceEvent): void {
     const at = Date.now();
@@ -293,13 +326,17 @@ export class HeldVoice {
   }
 
   private holdBack(): void {
-    if (this.heldTimer !== undefined) clearTimeout(this.heldTimer);
-    else {
+    if (this.heldTimer === undefined) {
       clearTimeout(this.pumpTimer);
       this.pending = [...this.takeBack(), ...this.pending];
     }
     // By the clock: a microphone that stops, or is muted, lets him go on as well.
-    this.heldTimer = setTimeout(() => this.goOn(), WAITS_MS);
+    this.waitMore(WAITS_MS);
+  }
+
+  private waitMore(ms: number): void {
+    clearTimeout(this.heldTimer);
+    this.heldTimer = setTimeout(() => this.goOn(), ms);
   }
 
   private goOn(left = this.hold.over(this.pending)): void {
