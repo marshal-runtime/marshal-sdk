@@ -17,6 +17,7 @@ const settle = async () => {
 
 /** A Duplex call that holds its voice while they speak. Every step is 40 ms: a block from the microphone and one of the voice. */
 async function startCall(notOverThem = true, playing?: () => boolean, askTurnOver?: AskTurnOver, onEvent?: (event: LiveEvent) => void, ears = false) {
+  let finish = () => {};
   mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_000_000 });
   const sent: Message[] = [];
   const played: number[] = [];
@@ -33,6 +34,7 @@ async function startCall(notOverThem = true, playing?: () => boolean, askTurnOve
     notOverThem,
     ...(askTurnOver ? { askTurnOver } : {}),
     ...(onEvent ? { onEvent } : {}),
+    otherTool: () => new Promise((resolve) => (finish = () => resolve({ ok: true }))),
     onProblem: () => {},
     drawNote: (words) => void notes.push(words),
   });
@@ -64,7 +66,7 @@ async function startCall(notOverThem = true, playing?: () => boolean, askTurnOve
       mock.timers.tick(40);
     }
   };
-  return { call, hear: (pcm: Int16Array) => mic(pcm), say: () => receive({ event_type: "output.audio.append", data: VOICE }), over: () => receive({ event_type: "interaction.status_update", status: "idle" }), tick: async (ms: number) => (await settle(), mock.timers.tick(ms)), go, words, notes, played, flushed, now: () => Date.now(), lines: () => call.getState().lines.filter(({ who }) => who === "agent").map(({ text }) => text), done: () => (call.end(), mock.timers.reset()) };
+  return { call, receive, finish: () => finish(), hear: (pcm: Int16Array) => mic(pcm), say: () => receive({ event_type: "output.audio.append", data: VOICE }), over: () => receive({ event_type: "interaction.status_update", status: "idle" }), tick: async (ms: number) => (await settle(), mock.timers.tick(ms)), go, words, notes, played, flushed, now: () => Date.now(), lines: () => call.getState().lines.filter(({ who }) => who === "agent").map(({ text }) => text), done: () => (call.end(), mock.timers.reset()) };
 }
 
 test("a word said into their pause is dropped, kept off the screen, and told to the agent", async () => {
@@ -434,7 +436,14 @@ test("only a sound with words drops what it says", () => {
 // The set-up call had this fault (zygstinct #4655): the ears write the same words again after he answered them.
 test("a cough is not what they say because the ears write their earlier words again; new words over it are", async () => {
   const real = globalThis.WebSocket;
-  for (const [again, whole] of [["How did we do?", true], ["How did we do? Wait", false]] as const) {
+  // Chinese and Thai put no space between words.
+  for (const [first, again, whole] of [
+    ["how did we do", "How did we do?", true],
+    ["how did we do", "How did we do? Wait", false],
+    ["我们做得怎么样", "我们做得怎么样？", true],
+    ["我们做得怎么样", "我们做得怎么样？等一下", false],
+    ["เราทำได้ดีไหม", "เราทำได้ดีไหมรอก่อน", false],
+  ] as const) {
     let ears: { onopen?: (event: unknown) => void; onmessage?: (event: unknown) => void } = {};
     globalThis.WebSocket = class {
       readyState = 1;
@@ -452,7 +461,7 @@ test("a cough is not what they say because the ears write their earlier words ag
       await settle();
       const talk = (at: number) => (at % 240 < 160 ? 6_000 : 40);
       await it.go(1_200, { room: talk });
-      writes("how did we do");
+      writes(first);
       await it.go(2_400);
       await it.go(2_000, { voice: true });
       await it.go(600, { room: talk, voice: true });
@@ -627,3 +636,34 @@ for (const [how, before] of [["came faster than it plays", 0], ["was held back b
     assert.equal(seen.length, ends, "told once");
     it.done();
   });
+
+test("the host is told of the end of a reply once: not in a pause of it, not while a tool of it runs, and not before what is held has played", async () => {
+  const seen: string[] = [];
+  const it = await startCall(true, undefined, undefined, ({ type }) => void ((type === "turn_complete" || type === "remote_voice") && seen.push(type)));
+  await it.go(1_000);
+  it.words("model", "First we pick the dates.");
+  await it.go(1_000, { voice: true });
+  // The words of the next phrase are there, its sound comes later.
+  it.words("model", "Then the offer.");
+  await it.go(2_500);
+  assert.deepEqual(seen, []);
+  await it.go(1_000, { voice: true });
+  it.receive({ event_type: "function_call", call_id: "c1", name: "look", arguments: {} });
+  await it.go(4_000);
+  assert.deepEqual(seen, [], "the tool of it still runs");
+  it.finish();
+  await it.go(3_000);
+  assert.deepEqual(seen, [], "and what it brought is not told yet");
+  it.words("model", "Seven parcels.");
+  for (let piece = 0; piece < 50; piece += 1) it.say();
+  it.over();
+  await it.go(1_000);
+  assert.deepEqual(seen, []);
+  await it.go(3_000);
+  assert.deepEqual(seen, ["turn_complete"]);
+  it.over();
+  await it.go(3_000);
+  assert.deepEqual(seen, ["turn_complete"]);
+  it.done();
+});
+

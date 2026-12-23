@@ -549,3 +549,185 @@ for (const protocol of ["bidi", "interactions"] as const)
     assert.deepEqual(it.told(), ["news"]);
     it.done();
   });
+
+/** A call whose lines are each a socket of their own, the microphone at work all along. */
+async function movingCall(protocol: "bidi" | "interactions", options: Partial<LiveCallOptions> = {}) {
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_000_000 });
+  const lines: { socket: LiveSocket; sent: Message[]; closed: boolean }[] = [];
+  const asked: { carry: string[]; atPause: boolean }[] = [];
+  const flushed: number[] = [];
+  let mic: (pcm: Int16Array) => void = () => {};
+  const ticket: LiveTicket = { protocol, model: "model", socketUrl: "wss://line.test", token: "t", interactionId: "i", inputRate: 16_000, outputRate: 24_000 };
+  const call = new LiveCall({
+    ticket: async (carry, how) => (asked.push({ carry: (carry ?? []).map(({ text }) => text), atPause: how?.atPause === true }), ticket),
+    audio: () => ({ start: async (onBlock) => void (mic = onBlock), play: () => {}, flush: () => void flushed.push(Date.now()), stop: () => {} }),
+    socket: () => {
+      const line = { sent: [] as Message[], closed: false } as (typeof lines)[number];
+      line.socket = { readyState: 1, binaryType: "arraybuffer", onopen: null, onmessage: null, onclose: null, onerror: null, send: (data) => void line.sent.push(JSON.parse(data)), close: () => void (line.closed = true) };
+      lines.push(line);
+      return line.socket;
+    },
+    drawNote: () => null,
+    notOverThem: true,
+    ...options,
+  });
+  const receive = (message: Message, line = lines.length - 1) => lines[line]?.socket.onmessage?.({ data: JSON.stringify(message) } as MessageEvent);
+  const up = async () => {
+    lines.at(-1)?.socket.onopen?.({} as Event);
+    receive(protocol === "bidi" ? { setupComplete: {} } : { event_type: "interaction.connected" });
+    await flush();
+  };
+  const started = call.start();
+  await flush();
+  await up();
+  await started;
+  const go = async (ms: number, { speaks = false, voice = -1, on = lines.length - 1 } = {}) => {
+    for (let at = 0; at < ms; at += 40) {
+      const level = speaks && at % 240 < 160 ? 6_000 : 40;
+      mic(Int16Array.from({ length: 640 }, (_, sample) => (sample % 8 < 4 ? level : -level)));
+      if (voice >= 0) receive(protocol === "bidi" ? { serverContent: { modelTurn: { parts: [{ inlineData: { data: loud } }] } } } : { event_type: "output.audio.append", data: loud }, voice);
+      else if (protocol === "interactions") receive({ event_type: "output.audio.append", data: Buffer.alloc(1_920).toString("base64") }, on);
+      await flush();
+      mock.timers.tick(40);
+    }
+    await flush();
+  };
+  let said = 0;
+  return {
+    call,
+    lines,
+    asked,
+    flushed,
+    receive,
+    up,
+    go,
+    says: (who: "user" | "model", text: string) => {
+      if (protocol === "bidi") return receive({ serverContent: { [who === "user" ? "inputTranscription" : "outputTranscription"]: { text } } });
+      const transcript_id = `t${(said += 1)}`;
+      receive({ event_type: "output.transcript.start", transcript_id, source: who });
+      receive({ event_type: "output.transcript.delta", transcript_id, text });
+    },
+    over: () => receive(protocol === "bidi" ? { serverContent: { turnComplete: true } } : { event_type: "interaction.status_update", status: "idle" }),
+    notice: (timeLeft = "300s") => receive(protocol === "bidi" ? { goAway: { timeLeft } } : { event_type: "interaction.requires_reconnection" }),
+    asks: (id: string, name: string) => receive(protocol === "bidi" ? { toolCall: { functionCalls: [{ id, name, args: {} }] } } : { event_type: "function_call", call_id: id, name, arguments: {} }),
+    answers: (line: number) => lines[line]?.sent.filter((message) => message.toolResponse || message.event_type === "function_result") ?? [],
+    sound: (line: number) => lines[line]?.sent.filter((message) => message.realtimeInput?.audio || message.event_type === "input.audio.append") ?? [],
+    done: () => {
+      call.end();
+      mock.timers.reset();
+    },
+  };
+}
+
+for (const protocol of ["bidi", "interactions"] as const) {
+  test(`a line that is about to be dropped is left at a pause, with the talk so far and the microphone still muted (${protocol})`, async () => {
+    const it = await movingCall(protocol);
+    it.says("user", "How do I plan a sale?");
+    it.says("model", "First you pick the dates.");
+    await it.go(1_000, { voice: 0 });
+    it.notice();
+    await it.go(2_000, { voice: 0 });
+    assert.equal(it.asked.length, 1, "not into his sentence");
+    assert.deepEqual(it.flushed, []);
+    it.over();
+    it.call.setMuted(true);
+    await it.go(4_000);
+    assert.equal(it.lines.length, 2);
+    assert.deepEqual(it.asked[1], { carry: ["How do I plan a sale?", "First you pick the dates."], atPause: true });
+    assert.equal(it.lines[0]?.closed, false, "the old line listens until the new one is up");
+    await it.up();
+    assert.deepEqual([it.lines[0]?.closed, it.call.getState().phase, it.call.getState().muted], [true, "live", true]);
+    assert.deepEqual(it.flushed, []);
+    it.call.setMuted(false);
+    const before = it.sound(1).length;
+    await it.go(400);
+    assert.equal(it.sound(1).length - before, 10, "the new line hears them");
+    await it.go(60_000);
+    assert.equal(it.lines.length, 2, "moved once");
+    it.done();
+  });
+
+  test(`the line is not left while a tool runs, and its answer goes to the line that asked (${protocol})`, async () => {
+    let finish = () => {};
+    let stopped = false;
+    const it = await movingCall(protocol, { otherTool: (_name, _args, { signal }) => (signal.addEventListener("abort", () => (stopped = true)), new Promise((resolve) => (finish = () => resolve({ ok: true })))) });
+    it.asks("1", "look");
+    await it.go(400);
+    it.notice();
+    await it.go(6_000);
+    assert.equal(it.lines.length, 1);
+    finish();
+    await it.go(400);
+    assert.deepEqual([it.answers(0).length, stopped], [1, false]);
+    await it.go(4_000);
+    assert.equal(it.lines.length, 1, "nor before it has said what the tool brought");
+    it.says("model", "Seven parcels.");
+    await it.go(1_000, { voice: 0 });
+    it.over();
+    await it.go(4_000);
+    assert.equal(it.lines.length, 2);
+    it.done();
+  });
+
+  test(`somebody who speaks while the next line opens is heard by the old one, and the next pause is used (${protocol})`, async () => {
+    const it = await movingCall(protocol);
+    it.says("model", "What shall we do?");
+    await it.go(1_000, { voice: 0 });
+    it.over();
+    it.notice();
+    await it.go(4_000);
+    assert.equal(it.lines.length, 2);
+    await it.go(800, { speaks: true });
+    await it.up();
+    assert.deepEqual([it.lines[0]?.closed, it.lines[1]?.closed], [false, true]);
+    it.receive(protocol === "bidi" ? { serverContent: { inputTranscription: { text: "Open my goals." } } } : { event_type: "output.transcript.start", transcript_id: "u", source: "user" }, 0);
+    it.receive({ event_type: "output.transcript.delta", transcript_id: "u", text: "Open my goals." }, 0);
+    it.receive(protocol === "bidi" ? { serverContent: { outputTranscription: { text: "Here they are." } } } : { event_type: "output.transcript.start", transcript_id: "m", source: "model" }, 0);
+    it.receive({ event_type: "output.transcript.delta", transcript_id: "m", text: "Here they are." }, 0);
+    await it.go(4_000, { on: 0 });
+    await it.go(1_000, { voice: 0 });
+    it.receive(protocol === "bidi" ? { serverContent: { turnComplete: true } } : { event_type: "interaction.status_update", status: "idle" }, 0);
+    await it.go(8_000, { on: 0 });
+    assert.equal(it.lines.length, 3);
+    await it.up();
+    assert.equal(it.lines[0]?.closed, true);
+    assert.deepEqual(it.asked[2]?.carry, ["What shall we do?", "Open my goals.", "Here they are."]);
+    it.done();
+  });
+
+  test(`with no pause the line is left in time, and a tool goes on working (${protocol})`, async () => {
+    let finish = () => {};
+    let stopped = false;
+    const told: string[] = [];
+    const it = await movingCall(protocol, {
+      drawNote: (words) => (told.push(words), null),
+      lateWords: (tool) => `LATE ${tool}`,
+      otherTool: (_name, _args, { signal }) => (signal.addEventListener("abort", () => (stopped = true)), new Promise((resolve) => (finish = () => resolve({ ok: true })))),
+    });
+    it.asks("1", "browse");
+    it.notice("60s");
+    await it.go(49_000);
+    assert.equal(it.lines.length, 1);
+    await it.go(2_000);
+    assert.equal(it.lines.length, 2);
+    await it.up();
+    assert.equal(it.call.getState().phase, "live");
+    finish();
+    await it.go(400);
+    const words = [...told, ...(it.lines[1]?.sent.flatMap((message) => message.clientContent?.turns?.[0]?.parts?.[0]?.text ?? []) ?? [])];
+    assert.equal(stopped, false);
+    assert.match(words[0] ?? "", /do not start it again: browse/);
+    assert.equal(words[1], "LATE browse");
+    it.done();
+  });
+}
+
+test("a muted microphone is made up for with as much silence as time goes by", async () => {
+  const it = await movingCall("interactions");
+  it.call.setMuted(true);
+  const before = it.sound(0).length;
+  await it.go(10_000);
+  const bytes = it.sound(0).slice(before).reduce((sum, { data }) => sum + Buffer.from(data, "base64").length, 0);
+  assert.ok(Math.abs(bytes / 32 - 10_000) <= 300, `${bytes / 32} ms of sound in 10 s`);
+  it.done();
+});

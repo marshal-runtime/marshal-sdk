@@ -40,6 +40,8 @@ export interface LineOptions {
 
 export interface Line {
   readonly takesText: boolean;
+  /** The microphone and voice travel as media tracks, which only one line at a time can have. */
+  readonly carriesSound: boolean;
   audio(pcm: Int16Array): void;
   /** Sends a picture unless the stream's last one was under a second ago or it is too long for the line. Says whether it went. */
   frame(base64Jpeg: string, stream?: string): boolean;
@@ -59,9 +61,13 @@ const encoder = new TextEncoder();
 const CONNECT_TIMEOUT_MS = 15_000;
 /** The Interactions API silently drops a stream's pictures sent faster than one a second. */
 export const FRAME_GAP_MS = 1_050;
-/** A quiet WebSocket line is dropped after 60 s, and the model hears time pass only through sound. */
+/**
+ * A quiet WebSocket line is dropped after 60 s, and the model hears time pass only through sound: a muted or missing microphone is made up for with as much silence
+ * as time went by. With 100 ms of it for every 250 the voice came in pieces, 200 ms in every 500 (real calls, 2026-12-24).
+ */
 const SILENCE_EVERY_MS = 250;
-const SILENCE = new Uint8Array(3_200);
+/** Timers of a page in the background run late: this much is made up for at once, no more. */
+const SILENCE_MOST_MS = 2_000;
 const NOTE_STREAM = "notes";
 /** A note's picture is repeated so the model reliably reads it, then never again: an old note must not come back later in the call. */
 const NOTE_REPEATS = 2;
@@ -80,7 +86,7 @@ export function openLine(options: LineOptions): Promise<Line> {
   socket.binaryType = "arraybuffer";
   const decoder = new TextDecoder();
   const speech = createSpeechGate(now);
-  const silence = base64FromBytes(SILENCE);
+  const silence = (ms: number) => base64FromBytes(new Uint8Array(Math.round((Math.min(ms, SILENCE_MOST_MS) * options.ticket.inputRate) / 1_000) * 2));
   const lastFrameAt = new Map<string, number>();
   let closed = false;
   let speaking = false;
@@ -163,6 +169,7 @@ export function openLine(options: LineOptions): Promise<Line> {
 
   const line: Line = {
     takesText: wire.takesText,
+    carriesSound: socket.carriesSound === true,
     audio(pcm) {
       if (mic(pcm)) personAt = now();
       if (socket.carriesSound || cueTimer !== undefined) return;
@@ -250,7 +257,8 @@ export function openLine(options: LineOptions): Promise<Line> {
           clearTimeout(timeout);
           if (!socket.carriesSound)
             keepAlive = setInterval(() => {
-              if (now() - lastAudioAt >= SILENCE_EVERY_MS && send(wire.audio(silence))) lastAudioAt = now();
+              const missing = now() - lastAudioAt;
+              if (missing >= SILENCE_EVERY_MS && send(wire.audio(silence(missing)))) lastAudioAt = now();
             }, SILENCE_EVERY_MS / 2);
           resolve(line);
           continue;

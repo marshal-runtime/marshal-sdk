@@ -18,6 +18,8 @@ export const PERSON_WAITS_MS = 20_000;
 export const LINE_QUIET_MS = { bidi: 8_000, interactions: 20_000 } as const;
 /** No sound for this long inside an open turn: the sentence is over, whatever the line says of the turn (a tool call can cut one off for good). */
 export const SENTENCE_OVER_MS = 1_200;
+/** Nobody heard for this long is a pause in which the call can move to another line. */
+export const MOVE_QUIET_MS = 1_500;
 /** Tool answers never wait longer than this for a sentence to end. */
 export const ANSWER_HOLD_MAX_MS = 8_000;
 
