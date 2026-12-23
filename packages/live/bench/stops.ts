@@ -12,7 +12,7 @@ import { NOTE_INSTRUCTIONS } from "../src/note-card.js";
 const [, , out = "", wav = "", line = "ws", reps = "1", news = "", seconds = "38"] = process.argv;
 const { chromium } = createRequire(process.env.PLAYWRIGHT ?? "/Users/omer/marshal/marshal/package.json")("playwright-core");
 const key = process.env.LITELLM_API_KEY ?? "";
-const instructions = "When the call begins, speak first: tell the person a story about a lighthouse keeper, in full detail, for at least two minutes, without pausing for an answer. If they take the talk, stop, listen and answer them in a few words. A short yeah only means they are listening: go on. " + NOTE_INSTRUCTIONS;
+const instructions = "When the call begins, speak first: tell the person a story about a lighthouse keeper, in full detail, for at least two minutes, without pausing for an answer. If they take the talk, stop, listen and answer them in a few words. Any word of theirs, a short yeah too, takes the talk: stop at once and wait until they have finished. " + NOTE_INSTRUCTIONS;
 for (let rep = 1; rep <= Number(reps); rep += 1) {
   const row: Record<string, unknown> = { line, rep };
   const browser = await chromium.launch({

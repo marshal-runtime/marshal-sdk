@@ -285,3 +285,16 @@ test("news a dropped line cut off waits while the person's own words are unanswe
   assert.deepEqual(it.told(), ["news", "news"]);
   it.done();
 });
+
+test("news never starts while the person talks, however long it has waited", async () => {
+  const it = await startCall("bidi");
+  it.call.tellWhenQuiet("news");
+  for (let second = 0; second < 120; second += 2) {
+    it.heard("and then ");
+    it.pass(2_000);
+  }
+  assert.deepEqual(it.told(), []);
+  it.pass(1_600);
+  assert.deepEqual(it.told(), ["news"]);
+  it.done();
+});
