@@ -9,13 +9,13 @@ const theirs = (at: number) => syllables(at, 310, 0.1);
 const his = (at: number) => syllables(at, 230, 0.12);
 
 /** The microphone for so long: whether his sound is held at each block. `playing`: his voice, played until the owner is heard; `echo`: how much of it comes back 80 ms later. */
-function listen(ms: number, { owner = () => 0, playing = () => 0, echo = 0, room = 0.0005 }: { owner?: (at: number) => number; playing?: (at: number) => number; echo?: number; room?: number }) {
+function listen(ms: number, { owner = () => 0, playing = () => 0, echo = 0, room = 0.0005 }: { owner?: (at: number) => number; playing?: (at: number) => number; echo?: number | ((at: number) => number); room?: number }) {
   const hold = createVoiceHold();
   const played: number[] = [];
   const held: number[] = [];
   for (let at = BLOCK; at <= ms; at += BLOCK) {
     const playedRms = held.length > 0 ? 0 : playing(at);
-    const micRms = Math.hypot(room, owner(at), echo * (played.at(-2) ?? 0));
+    const micRms = Math.hypot(room, owner(at), (typeof echo === "number" ? echo : echo(at)) * (played.at(-2) ?? 0));
     played.push(playedRms);
     if (hold.heard({ micRms, playedRms, at }, at)) held.push(at);
   }
@@ -47,6 +47,31 @@ describe("holding his voice while the owner speaks", () => {
     it(`is not held for his own voice, ${echo} of it coming back through the speakers`, () => {
       assert.deepEqual(listen(20_000, { playing: his, echo }).held, []);
     });
+
+  it("is held at once for an owner speaking softly once less of his voice comes back than before", () => {
+    const { held } = listen(26_500, { owner: (at) => (at >= 25_000 ? 0.4 * theirs(at) : 0), playing: his, echo: (at) => (at < 10_000 ? 0.7 : 0.03) });
+    assert.ok(held[0]! >= 25_000, String(held[0]!));
+    assert.ok(held[0]! <= 25_320, String(held[0]!));
+  });
+
+  it("stops being held for his own voice within a few tries when far more of it comes back than before, as when the headphones come off", () => {
+    const loud = (at: number) => syllables(at, 230, 0.4);
+    const hold = createVoiceHold();
+    const played: number[] = [];
+    let quietUntil = 0;
+    let lastHeldAt = 0;
+    for (let at = BLOCK; at <= 60_000; at += BLOCK) {
+      const playedRms = at < quietUntil ? 0 : loud(at);
+      const micRms = Math.hypot(0.0005, (at < 20_000 ? 0 : 0.2) * (played.at(-2) ?? 0));
+      played.push(playedRms);
+      if (hold.heard({ micRms, playedRms, at }, at)) {
+        lastHeldAt = at;
+        quietUntil = at + WAITS_MS;
+      } else if (at >= quietUntil) hold.over([]);
+    }
+    assert.ok(lastHeldAt > 20_000, String(lastHeldAt));
+    assert.ok(lastHeldAt < 35_000, String(lastHeldAt));
+  });
 
   for (const room of [0.01, 0.03, 0.08])
     it(`is not held for a steady room of ${room}`, () => {
@@ -115,6 +140,17 @@ describe("a sound with no words is not the owner", () => {
 
   it("waits out the whole quiet after a word that was never written down", () => {
     assert.deepEqual(room(6_000, between(1_000, 1_300), () => false).wentOn, []);
+  });
+
+  it("takes words that are written down late for those of the question, not of a click since then", () => {
+    const answer = phrase(2_200, 5_000);
+    const hold = createVoiceHold();
+    for (let at = BLOCK; at <= 4_400; at += BLOCK) {
+      if (at === 3_400) hold.words(at);
+      hold.heard({ micRms: between(1_000, 1_800)(at) || (at === 2_800 ? 0.2 : 0.0005), playedRms: 0, at }, at);
+      assert.equal(hold.wordless(at), false);
+    }
+    assert.deepEqual(hold.over([...phrase(1_000, 1_400), ...answer]), answer);
   });
 
   it("listens again at once when words come over the clatter, and once it has been quiet", () => {
