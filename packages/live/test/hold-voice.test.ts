@@ -58,7 +58,7 @@ async function startCall(notOverThem = true, playing?: () => boolean) {
       mock.timers.tick(40);
     }
   };
-  return { call, hear: (pcm: Int16Array) => mic(pcm), go, words, notes, played, flushed, now: () => Date.now(), lines: () => call.getState().lines.filter(({ who }) => who === "agent").map(({ text }) => text), done: () => (call.end(), mock.timers.reset()) };
+  return { call, hear: (pcm: Int16Array) => mic(pcm), say: () => receive({ event_type: "output.audio.append", data: VOICE }), tick: async (ms: number) => (await settle(), mock.timers.tick(ms)), go, words, notes, played, flushed, now: () => Date.now(), lines: () => call.getState().lines.filter(({ who }) => who === "agent").map(({ text }) => text), done: () => (call.end(), mock.timers.reset()) };
 }
 
 test("a word said into their pause is dropped, kept off the screen, and told to the agent", async () => {
@@ -211,6 +211,32 @@ test("a host that blanks the echo in the microphone hands on what it took, so a 
   await it.go(3_000, { voice: true, room: 1_500, blanks: true });
   assert.deepEqual(it.flushed, []);
   assert.ok(it.played.length >= 70, String(it.played.length));
+  it.done();
+});
+
+test("blocks a little longer than a slice leave no sliver that is loud by chance: a fan is not the person", async () => {
+  const it = await startCall();
+  let seed = 7;
+  let low = 0;
+  const fan = () => {
+    seed = (seed * 48_271) % 2_147_483_647;
+    low = 0.9 * low + 0.1 * (seed / 1_073_741_824 - 1);
+    return Math.round(low * 14_000);
+  };
+  const hear = async (blocks: number, { talks = false, voice = false } = {}) => {
+    for (let block = 0; block < blocks; block += 1) {
+      it.hear(Int16Array.from({ length: 645 }, (_, at) => fan() + (talks && block % 6 < 4 ? (at % 8 < 4 ? 6_000 : -6_000) : 0)));
+      if (talks && block % 10 === 9) it.words("user", " word");
+      if (voice) it.say();
+      await it.tick(40);
+    }
+  };
+  await hear(70);
+  await hear(70, { talks: true });
+  const from = it.now();
+  await hear(28);
+  await hear(70, { voice: true });
+  assert.ok((it.played[0] ?? Infinity) - from <= 2_300, `${(it.played[0] ?? Infinity) - from} ms after they stopped`);
   it.done();
 });
 
