@@ -23,8 +23,9 @@ async function startCall(protocol: "bidi" | "interactions", options: Partial<Liv
     close: () => {},
   };
   const receive = (message: Message) => socket.onmessage?.({ data: JSON.stringify(message) } as MessageEvent);
+  let mic: (pcm: Int16Array) => void = () => {};
   const ticket: LiveTicket = { protocol, model: "model", socketUrl: "wss://line.test", token: "t", interactionId: "i", inputRate: 16_000, outputRate: 24_000 };
-  const call = new LiveCall({ ticket: async () => ticket, audio: () => ({ start: async () => {}, play: () => {}, flush: () => {}, stop: () => {}, ...audio }), socket: () => socket, reopen: false, ...options });
+  const call = new LiveCall({ ticket: async () => ticket, audio: () => ({ start: async (onBlock) => void (mic = onBlock), play: () => {}, flush: () => {}, stop: () => {}, ...audio }), socket: () => socket, reopen: false, ...options });
   const started = call.start();
   await flush();
   socket.onopen?.({} as Event);
@@ -38,6 +39,15 @@ async function startCall(protocol: "bidi" | "interactions", options: Partial<Liv
     told: () => sent.flatMap((message) => message.clientContent?.turns?.[0]?.parts?.[0]?.text ?? []) as string[],
     answers: () => sent.filter((message) => message.toolResponse || message.event_type === "function_result"),
     pass: (ms: number) => mock.timers.tick(ms),
+    /** The microphone for this long: they speak, in syllables, or a sound without a break in it. */
+    mic: (ms: number, speaks = true) => {
+      for (let at = 0; at < ms; at += 40) {
+        const level = speaks && at % 240 < 160 ? 6_000 : 40;
+        mic(Int16Array.from({ length: 640 }, (_, sample) => (sample % 8 < 4 ? level : -level)));
+        mock.timers.tick(40);
+      }
+    },
+    interrupted: () => receive({ serverContent: { interrupted: true } }),
     heard: (text: string) => receive({ serverContent: { inputTranscription: { text } } }),
     voice: () => receive({ serverContent: { modelTurn: { parts: [{ inlineData: { data: loud } }] } } }),
     turnOver: () => receive({ serverContent: { turnComplete: true } }),
@@ -60,7 +70,7 @@ const flush = async () => {
 };
 
 test("news waits longer after the agent's own turn than after the person's words", () => {
-  const at = { now: 100_000, agentTurn: false, personTurn: false, since: 99_000 };
+  const at = { now: 100_000, agentTurn: false, personTurn: false, unanswered: false, since: 99_000 };
   assert.equal(newsMayGo({ ...at, agentAt: 96_000, personAt: 90_000 }), false);
   assert.equal(newsMayGo({ ...at, agentAt: 92_000, personAt: 90_000 }), true);
   assert.equal(newsMayGo({ ...at, agentAt: 90_000, personAt: 97_000 }), true);
@@ -294,7 +304,108 @@ test("news never starts while the person talks, however long it has waited", asy
     it.pass(2_000);
   }
   assert.deepEqual(it.told(), []);
-  it.pass(1_600);
+  it.pass(10_000);
+  assert.deepEqual(it.told(), [], "nor while they wait for the answer");
+  it.voice();
+  it.pass(1_000);
+  it.turnOver();
+  it.pass(3_000);
+  assert.deepEqual(it.told(), ["news"]);
+  it.done();
+});
+
+// A real call, 2026-12-23: news went out as they asked something, and was told in place of the answer.
+for (const protocol of ["bidi", "interactions"] as const)
+  test(`news waits from the first sound of a question until it is answered, though its words come after it (${protocol})`, async () => {
+    const it = await startCall(protocol);
+    const voice = () => (protocol === "bidi" ? it.voice() : it.receive({ event_type: "output.audio.append", data: loud }));
+    const over = () => (protocol === "bidi" ? it.turnOver() : it.receive({ event_type: "interaction.status_update", status: "idle" }));
+    const words = (text: string) => {
+      if (protocol === "bidi") return it.heard(text);
+      it.receive({ event_type: "output.transcript.start", transcript_id: "q", source: "user" });
+      it.receive({ event_type: "output.transcript.delta", transcript_id: "q", text });
+    };
+    const silent = () => protocol === "interactions" && it.receive({ event_type: "output.audio.append", data: Buffer.alloc(1_920).toString("base64") });
+    voice();
+    over();
+    it.mic(1_000, false);
+    silent();
+    it.mic(6_500, false);
+    it.call.tellWhenQuiet("news");
+    it.mic(5_000);
+    assert.deepEqual(it.told(), [], "they are asking");
+    it.mic(1_000, false);
+    words("What sold best yesterday?");
+    silent();
+    over();
+    it.mic(8_000, false);
+    assert.deepEqual(it.told(), [], "a silent piece, or a turn that only closes, is no answer");
+    it.done();
+  });
+
+test("news that waited past both limits still waits for the answer", async () => {
+  const it = await startCall("bidi");
+  it.voice();
+  it.call.tellWhenQuiet("news");
+  for (let second = 0; second < 94; second += 2) {
+    it.mic(2_000);
+    it.heard("and then ");
+  }
+  it.turnOver();
+  it.heard("What sold best?");
+  it.mic(6_000, false);
+  assert.deepEqual(it.told(), []);
+  it.voice();
+  it.mic(1_000, false);
+  it.turnOver();
+  it.mic(3_000, false);
+  assert.deepEqual(it.told(), ["news"]);
+  it.done();
+});
+
+test("the end of a turn they cut off is no answer to what they said into it", async () => {
+  const it = await startCall("bidi");
+  it.voice();
+  it.pass(400);
+  it.heard("Wait, what about the order?");
+  it.interrupted();
+  it.turnOver();
+  it.call.tellWhenQuiet("news");
+  it.pass(12_000);
+  assert.deepEqual(it.told(), []);
+  it.voice();
+  it.turnOver();
+  it.pass(8_800);
+  assert.deepEqual(it.told(), ["news"]);
+  it.done();
+});
+
+test("news waits while a tool works on what they asked, however long", async () => {
+  let ready: (result: Record<string, unknown>) => void = () => {};
+  const it = await startCall("bidi", { otherTool: () => new Promise((resolve) => void (ready = resolve)) });
+  it.heard("What sold best?");
+  it.receive({ toolCall: { functionCalls: [{ id: "1", name: "look", args: {} }] } });
+  it.call.tellWhenQuiet("news");
+  await flush();
+  it.pass(100_000);
+  assert.deepEqual(it.told(), []);
+  ready({ ok: true });
+  await flush();
+  it.voice();
+  it.turnOver();
+  it.pass(8_800);
+  assert.deepEqual(it.told(), ["news"]);
+  it.done();
+});
+
+test("a sound with no words does not keep news for ever", async () => {
+  const it = await startCall("bidi");
+  it.voice();
+  it.turnOver();
+  it.call.tellWhenQuiet("news");
+  it.mic(18_000);
+  assert.deepEqual(it.told(), []);
+  it.mic(12_000);
   assert.deepEqual(it.told(), ["news"]);
   it.done();
 });

@@ -7,6 +7,8 @@
  * open after each loud block, so a fan took him to silence (simulated, 2026-12-23).
  */
 
+import { rmsOf } from "./pcm.js";
+
 /** The least a block carries to be somebody speaking into the microphone. */
 const SPEAKING_MIN_RMS = 0.015;
 /** How far above the room, and above the usual echo of his voice, a block has to stand (6 dB). */
@@ -41,6 +43,36 @@ const NO_ECHO = 8;
 export const TALK_WINDOW_MS = 1_200;
 /** Shorter than this is a click or a breath. */
 export const WORD_MS = 120;
+
+/**
+ * The microphone is judged in slices of this length, whatever the block: a syllable next to a pause is lost in 100 ms of both, and the few ms a block leaves over are
+ * in a fan's noise loud by chance (answers came 2 to 7 s late, real calls, 2026-12-23), so they wait for the next block.
+ */
+const SLICE_MS = 40;
+
+/** Cuts the microphone's blocks into slices: how loud each is (0 to 1), and the microphone's own time at its end. */
+export function createMicSlices(): (pcm: Int16Array, rate: number, each: (rms: number, at: number) => void) => void {
+  let slice = new Int16Array(0);
+  let filled = 0;
+  let at = 0;
+  return (pcm, rate, each) => {
+    const size = Math.round((rate * SLICE_MS) / 1_000);
+    if (slice.length !== size) {
+      slice = new Int16Array(size);
+      filled = 0;
+    }
+    for (let from = 0; from < pcm.length; ) {
+      const part = pcm.subarray(from, from + size - filled);
+      slice.set(part, filled);
+      filled += part.length;
+      from += part.length;
+      if (filled < size) return;
+      filled = 0;
+      at += SLICE_MS;
+      each(rmsOf(slice) / 32_768, at);
+    }
+  };
+}
 
 export interface OwnerBlock {
   /** How loud this block of the microphone is (0 to 1). */

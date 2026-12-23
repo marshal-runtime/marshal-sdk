@@ -7,7 +7,7 @@
 export const NEWS_QUIET_MS = 3_000;
 /** After the agent's own turn the floor is the person's: with 3 s here, news went in while the person was about to answer, and the agent answered its own question. */
 export const NEWS_AFTER_AGENT_MS = 8_000;
-/** On a call that never falls quiet it still gets through: after this long a moment without the agent's voice or a tool is enough, and after NEWS_LAST_MS one without the person's. Never while they talk. */
+/** On a call that never falls quiet it still gets through: after this long a moment without the agent's voice or a tool is enough, and after NEWS_LAST_MS one without the person's. Never while they talk or wait for an answer. */
 export const NEWS_HOLD_MS = 45_000;
 export const NEWS_LAST_MS = 90_000;
 /** The person's words wait on the agent for this long; after it they are not going to be answered. */
@@ -25,7 +25,9 @@ export interface NewsMoment {
   readonly agentTurn: boolean;
   /** The person is speaking, or their words wait on the agent. */
   readonly personTurn: boolean;
-  /** When the agent was last heard, and the person (0: not yet). */
+  /** They said something and the answer has not begun: news now would be told in its place. */
+  readonly unanswered: boolean;
+  /** When the agent was last heard, and the person, at the microphone or by their words (0: not yet). */
   readonly agentAt: number;
   readonly personAt: number;
   /** When the oldest news still held came in. */
@@ -33,7 +35,8 @@ export interface NewsMoment {
 }
 
 export function newsMayGo(at: NewsMoment): boolean {
-  // Their words came this lately: they may not have finished, and the agent must not start over them.
+  if (at.unanswered) return false;
+  // They were heard this lately: they may not have finished, and the agent must not start over them.
   if (at.personAt && at.now - at.personAt < NEWS_QUIET_MS) return false;
   const quietFor = at.now - Math.max(at.agentAt, at.personAt);
   const quiet = !at.agentTurn && !at.personTurn && quietFor >= (at.agentAt > at.personAt ? NEWS_AFTER_AGENT_MS : NEWS_QUIET_MS);

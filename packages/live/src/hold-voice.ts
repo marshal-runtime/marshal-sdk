@@ -15,7 +15,7 @@
 
 import { rmsOf } from "./pcm.js";
 import type { LiveEvent } from "./wire.js";
-import { createOwnerVoice, WORD_MS, type OwnerBlock } from "./owner-voice.js";
+import { createMicSlices, createOwnerVoice, WORD_MS, type OwnerBlock } from "./owner-voice.js";
 
 /**
  * He waits for this much quiet of theirs. The model itself begins about 1.2 s into any quiet, a finished sentence and a pause to think alike, so this is what tells
@@ -184,11 +184,6 @@ export function createVoiceHold(): VoiceHold {
 
 /** How much of his sound is handed on ahead of the speakers: what is further ahead can still be held. */
 const AHEAD_MS = 250;
-/**
- * The microphone is judged in slices of this length, whatever the block: a syllable next to a pause is lost in 100 ms of both, and the few ms a block leaves over are
- * in a fan's noise loud by chance (answers came 2 to 7 s late, real calls, 2026-12-23), so they wait for the next block.
- */
-const SLICE_MS = 40;
 /** His words come this long before their sound. */
 const WORDS_EARLY_MS = 230;
 /** Words shown longer ago than this belong to sound that has played. */
@@ -217,32 +212,17 @@ export class HeldVoice {
   private heldTimer: ReturnType<typeof setTimeout> | undefined;
   /** His words since he is held, and the latest before: they belong to sound that was taken back. */
   private words: { readonly event: VoiceEvent; readonly at: number; readonly shown: boolean }[] = [];
-  private micMs = 0;
-  private slice = new Int16Array(0);
-  private filled = 0;
+  private slices = createMicSlices();
 
   constructor(private readonly options: HeldVoiceOptions) {}
 
   /** A block from the microphone. */
   mic(pcm: Int16Array): void {
-    const rate = this.options.inputRate();
-    const size = Math.round((rate * SLICE_MS) / 1_000);
     const now = Date.now();
-    if (this.slice.length !== size) {
-      this.slice = new Int16Array(size);
-      this.filled = 0;
-    }
-    for (let from = 0; from < pcm.length; ) {
-      const part = pcm.subarray(from, from + size - this.filled);
-      this.slice.set(part, this.filled);
-      this.filled += part.length;
-      from += part.length;
-      if (this.filled < size) break;
-      this.filled = 0;
-      this.micMs += SLICE_MS;
+    this.slices(pcm, this.options.inputRate(), (micRms, at) => {
       const playedRms = this.out.find((sound) => sound.from <= now && now < sound.to)?.piece.rms ?? 0;
-      if (this.hold.heard({ micRms: rmsOf(this.slice) / 32_768, playedRms, at: this.micMs }, now)) this.holdBack();
-    }
+      if (this.hold.heard({ micRms, playedRms, at }, now)) this.holdBack();
+    });
     if (this.heldTimer !== undefined && this.hold.wordless(now)) this.goOn();
   }
 
@@ -297,7 +277,7 @@ export class HeldVoice {
     clearTimeout(this.heldTimer);
     this.heldTimer = undefined;
     this.hold = createVoiceHold();
-    this.micMs = this.filled = 0;
+    this.slices = createMicSlices();
     this.flush();
   }
 
