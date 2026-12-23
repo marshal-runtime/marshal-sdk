@@ -13,7 +13,7 @@ const settle = async () => {
 };
 
 /** A Duplex call that holds its voice while they speak. Every step is 40 ms: a block from the microphone and one of the voice. */
-async function startCall(notOverThem = true) {
+async function startCall(notOverThem = true, playing?: () => boolean) {
   mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_000_000 });
   const sent: Message[] = [];
   const played: number[] = [];
@@ -24,7 +24,7 @@ async function startCall(notOverThem = true) {
   const notes: string[] = [];
   const call = new LiveCall({
     ticket: async () => ({ protocol: "interactions", model: "model", socketUrl: "wss://line.test", token: "t", interactionId: "i", inputRate: 16_000, outputRate: 24_000 }),
-    audio: () => ({ start: async (onBlock) => void (mic = onBlock), play: (pcm) => void (new Int16Array(pcm)[0] && played.push(Date.now())), flush: () => void flushed.push(Date.now()), stop: () => {} }),
+    audio: () => ({ start: async (onBlock) => void (mic = onBlock), play: (pcm) => void (new Int16Array(pcm)[0] && played.push(Date.now())), flush: () => void flushed.push(Date.now()), stop: () => {}, ...(playing ? { playing } : {}) }),
     socket: () => socket,
     reopen: false,
     notOverThem,
@@ -183,6 +183,21 @@ test("however long it talks into their words, none of it is played before they a
   await it.go(1_200, { talks: true, voice: true });
   await it.go(1_000, { talks: true });
   assert.deepEqual(it.played, []);
+  it.done();
+});
+
+test("news waits for what the speakers still owe, though the voice was handed on long ago", async () => {
+  let owes = true;
+  const it = await startCall(true, () => owes);
+  it.words("model", "Hi there.");
+  await it.go(400, { voice: true });
+  it.call.tellWhenQuiet("The report is ready.");
+  await it.go(12_000);
+  owes = false;
+  await it.go(7_000);
+  assert.deepEqual(it.notes, []);
+  await it.go(2_000);
+  assert.equal(it.notes.length, 1);
   it.done();
 });
 

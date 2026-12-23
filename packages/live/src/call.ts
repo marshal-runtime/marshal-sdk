@@ -393,7 +393,8 @@ export class LiveCall {
     if (this.current.phase !== "live" || !this.line) return;
     const now = Date.now();
     // Only an Interactions line says when its voice falls quiet; a Bidi turn can end on a loud word.
-    const sounding = (this.held?.playing() ?? this.audio?.playing?.() ?? false) || (this.ticket?.protocol === "interactions" && this.current.speaking);
+    // A page can still owe sound that was handed on to it: it opens its speakers only once the microphone's prompt is answered.
+    const sounding = (this.held?.playing() ?? false) || (this.audio?.playing?.() ?? false) || (this.ticket?.protocol === "interactions" && this.current.speaking);
     if (sounding) this.agentAt = now;
     // An Interactions line can close a turn in the middle of a sentence: news is told once the voice that told it has stopped.
     else if (this.telling && !this.agentTurnOpen && this.agentAt > this.telling.at && now - this.agentAt >= SENTENCE_OVER_MS) this.telling = undefined;
