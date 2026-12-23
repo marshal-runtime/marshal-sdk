@@ -53,11 +53,12 @@ async function startCall(protocol: "bidi" | "interactions", options: Partial<Liv
     heard: (text: string) => receive({ serverContent: { inputTranscription: { text } } }),
     voice: () => receive({ serverContent: { modelTurn: { parts: [{ inlineData: { data: loud } }] } } }),
     turnOver: () => receive({ serverContent: { turnComplete: true } }),
-    drop: async () => {
+    drop: async (meanwhile?: () => Promise<void>) => {
       socket.onclose?.({ code: 1006, reason: "" } as CloseEvent);
       await flush();
+      await meanwhile?.();
       socket.onopen?.({} as Event);
-      receive({ setupComplete: {} });
+      receive(protocol === "bidi" ? { setupComplete: {} } : { event_type: "interaction.connected" });
       await flush();
     },
     done: () => {
@@ -240,6 +241,48 @@ test("on Duplex a slow tool is answered as started, holds the next one and the n
   await flush();
   assert.deepEqual(ran, ["browse", "save"]);
   assert.equal(notes[0], "LATE browse 3");
+  it.done();
+});
+
+for (const protocol of ["bidi", "interactions"] as const)
+  test(`what a tool did is told to the line that took over, and does not hold back that line's own tools (${protocol})`, async () => {
+    const ran: string[] = [];
+    let finish = () => {};
+    const it = await startCall(protocol, {
+      reopen: true,
+      slowAfterMs: () => 3_000,
+      lateWords: (tool, result) => `LATE ${tool} ${result.pressed}`,
+      otherTool: (name) => {
+        ran.push(name);
+        return name === "press" ? new Promise((resolve) => (finish = () => resolve({ ok: true, pressed: "Pause" }))) : Promise.resolve({ ok: true });
+      },
+    });
+    const asks = (id: string, name: string) => it.receive(protocol === "bidi" ? { toolCall: { functionCalls: [{ id, name, args: {} }] } } : { event_type: "function_call", call_id: id, name, arguments: {} });
+    asks("1", "press");
+    await flush();
+    it.pass(4_000);
+    await it.drop();
+    asks("2", "look");
+    await flush();
+    assert.deepEqual(ran, ["press", "look"]);
+    assert.deepEqual(it.told(), []);
+    finish();
+    await flush();
+    assert.deepEqual(it.told(), ["LATE press Pause"]);
+    it.done();
+  });
+
+test("what a tool did while no line was open is told once the next one is", async () => {
+  let finish = () => {};
+  const it = await startCall("interactions", { reopen: true, lateWords: (tool) => `LATE ${tool}`, otherTool: () => new Promise((resolve) => (finish = () => resolve({ ok: true }))) });
+  it.receive({ event_type: "function_call", call_id: "1", name: "press", arguments: {} });
+  await flush();
+  await it.drop(async () => {
+    finish();
+    await flush();
+    assert.deepEqual(it.told(), []);
+  });
+  assert.deepEqual(it.told(), ["LATE press"]);
   it.done();
 });
 

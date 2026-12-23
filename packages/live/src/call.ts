@@ -233,6 +233,8 @@ export class LiveCall {
   private readonly held: HeldVoice | undefined;
   private readonly turnOver: TurnOver | undefined;
   private agentTurnOpen = false;
+  /** A voice that was held played after its line had closed the turn: the host is told of the end again once it has. */
+  private endOwed = false;
   /** When its last sound arrived, when each side was last heard, and when something last went to the agent that it owes a turn for. */
   private soundAt = 0;
   private agentAt = 0;
@@ -250,6 +252,8 @@ export class LiveCall {
   private telling: { readonly news: readonly string[]; readonly at: number; heardMs: number; lostMs: number } | undefined;
   /** News that was cut short and told again: it is once, or a person who talks a lot hears it over and over. */
   private toldAgain = new Set<string>();
+  /** What tools brought that a line gone since had asked for: the next line is told. */
+  private late: { readonly words: string; readonly picture?: string }[] = [];
   private moments: ReturnType<typeof setInterval> | undefined;
   private answersSince = 0;
   private answersTimer: ReturnType<typeof setTimeout> | undefined;
@@ -456,7 +460,11 @@ export class LiveCall {
       }
     }
     // The answer was held, so its turn closed before anyone heard it: it is given once it has played.
-    if (this.isHeld() && !sounding && !this.agentTurnOpen) this.agentDone();
+    if (this.isHeld() && !sounding && !this.agentTurnOpen) {
+      this.agentDone();
+      if (this.endOwed) this.options.onEvent?.({ type: "turn_complete" }, "voice");
+      this.endOwed = false;
+    }
     const working = this.running.size > 0 || this.answers.length > 0;
     const { agentAt } = this;
     const personAt = Math.max(this.personAt, this.personVoice.at);
@@ -704,11 +712,12 @@ export class LiveCall {
     this.line = undefined;
     this.answers = [];
     clearTimeout(this.answersTimer);
-    this.agentTurnOpen = false;
+    this.agentTurnOpen = this.endOwed = false;
     for (const controller of this.running.values()) controller.abort();
     this.running.clear();
     this.inTurn.clear();
-    this.takenBack.clear();
+    // A tool that does not stop when told to is not waited for by the next line's.
+    this.queue = Promise.resolve();
   }
 
   private async reopen(): Promise<void> {
@@ -734,6 +743,7 @@ export class LiveCall {
         this.movedAt = Date.now();
         this.personWaits = this.quietTold = false;
         this.set({ phase: "live" });
+        this.tellLate();
         if (cutOff && !theirsFirst) this.tellNews(cutOff);
         return;
       } catch (error) {
@@ -751,6 +761,7 @@ export class LiveCall {
     this.run += 1;
     clearInterval(this.moments);
     this.news = [];
+    this.late = [];
     this.telling = undefined;
     this.closeEyes();
     this.stopWork();
@@ -775,6 +786,7 @@ export class LiveCall {
   private onEvent(event: LiveEvent): void {
     if (this.ears && (event.type === "transcript" || event.type === "transcript_end") && event.who === "person") return;
     this.options.onEvent?.(event, "voice");
+    if (this.isHeld() && (event.type === "audio" || (event.type === "transcript" && event.who === "agent"))) this.endOwed = true;
     switch (event.type) {
       case "audio":
         // A voice that was held plays after the line closed its turn, and does not open it again: there the line says when it speaks (remote_voice).
@@ -795,7 +807,7 @@ export class LiveCall {
         this.set({ speaking: event.speaking });
         return;
       case "interrupted":
-        this.agentTurnOpen = false;
+        this.agentTurnOpen = this.endOwed = false;
         (this.held ?? this.audio)?.flush();
         this.set({ speaking: false, lines: this.current.lines.map((line, index, all) => (index === all.length - 1 && line.who === "agent" ? { ...line, cut: true as const } : line)) });
         this.flushAnswers();
@@ -859,7 +871,7 @@ export class LiveCall {
   private startTool(call: ToolCall, batch: readonly string[], answered: (answer: ToolResult | undefined) => void): void {
     const controller = new AbortController();
     this.running.set(call.id, controller);
-    const lineRun = this.lineRun;
+    const { run, lineRun } = this;
     const tool = this.tools[call.name];
     if (!tool?.parallel) this.inTurn.add(call.id);
     let started = false;
@@ -887,18 +899,31 @@ export class LiveCall {
       }
       clearTimeout(slow);
       this.settleAction(action, result.ok !== false && result.success !== false);
-      this.running.delete(call.id);
-      if (lineRun !== this.lineRun) return;
-      this.inTurn.delete(call.id);
       const takenBack = this.takenBack.delete(call.id);
+      const late = () => ({ words: this.options.lateWords?.(call.name, result) ?? `${call.name} is done: ${JSON.stringify(result)}`, ...(picture ? { picture } : {}) });
+      if (lineRun !== this.lineRun) {
+        // It was done all the same, and the line that took over knows nothing of it.
+        if (run === this.run && !takenBack) this.late.push(late());
+        return this.tellLate();
+      }
+      this.running.delete(call.id);
+      this.inTurn.delete(call.id);
       if (!started) return answered(takenBack ? undefined : { id: call.id, name: call.name, result, ...(picture ? { picture } : {}) });
       if (takenBack) return;
-      if (picture) this.line?.frame(picture, "screen");
-      this.quietTold = false;
-      this.tell(this.options.lateWords?.(call.name, result) ?? `${call.name} is done: ${JSON.stringify(result)}`);
+      this.late.push(late());
+      this.tellLate();
     };
     if (tool?.parallel) void work();
     else this.queue = this.queue.then(work, work);
+  }
+
+  private tellLate(): void {
+    if (this.current.phase !== "live" || !this.line) return;
+    for (const { words, picture } of this.late.splice(0)) {
+      if (picture) this.line.frame(picture, "screen");
+      this.quietTold = false;
+      this.tell(words);
+    }
   }
 
   private flushAnswers(): void {

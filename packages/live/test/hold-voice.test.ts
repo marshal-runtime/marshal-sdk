@@ -5,6 +5,7 @@ import { LiveCall } from "../src/call.js";
 import { createVoiceHold, type HisSound } from "../src/hold-voice.js";
 import type { LiveSocket } from "../src/line.js";
 import type { AskTurnOver } from "../src/turn-over.js";
+import type { LiveEvent } from "../src/wire.js";
 
 type Message = Record<string, any>;
 const sound = (level: number, samples: number) => Int16Array.from({ length: samples }, (_, at) => (at % 8 < 4 ? level : -level));
@@ -15,7 +16,7 @@ const settle = async () => {
 };
 
 /** A Duplex call that holds its voice while they speak. Every step is 40 ms: a block from the microphone and one of the voice. */
-async function startCall(notOverThem = true, playing?: () => boolean, askTurnOver?: AskTurnOver) {
+async function startCall(notOverThem = true, playing?: () => boolean, askTurnOver?: AskTurnOver, onEvent?: (event: LiveEvent) => void) {
   mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_000_000 });
   const sent: Message[] = [];
   const played: number[] = [];
@@ -31,6 +32,7 @@ async function startCall(notOverThem = true, playing?: () => boolean, askTurnOve
     reopen: false,
     notOverThem,
     ...(askTurnOver ? { askTurnOver } : {}),
+    ...(onEvent ? { onEvent } : {}),
     onProblem: () => {},
     drawNote: (words) => void notes.push(words),
   });
@@ -62,7 +64,7 @@ async function startCall(notOverThem = true, playing?: () => boolean, askTurnOve
       mock.timers.tick(40);
     }
   };
-  return { call, hear: (pcm: Int16Array) => mic(pcm), say: () => receive({ event_type: "output.audio.append", data: VOICE }), tick: async (ms: number) => (await settle(), mock.timers.tick(ms)), go, words, notes, played, flushed, now: () => Date.now(), lines: () => call.getState().lines.filter(({ who }) => who === "agent").map(({ text }) => text), done: () => (call.end(), mock.timers.reset()) };
+  return { call, hear: (pcm: Int16Array) => mic(pcm), say: () => receive({ event_type: "output.audio.append", data: VOICE }), over: () => receive({ event_type: "interaction.status_update", status: "idle" }), tick: async (ms: number) => (await settle(), mock.timers.tick(ms)), go, words, notes, played, flushed, now: () => Date.now(), lines: () => call.getState().lines.filter(({ who }) => who === "agent").map(({ text }) => text), done: () => (call.end(), mock.timers.reset()) };
 }
 
 test("a word said into their pause is dropped, kept off the screen, and told to the agent", async () => {
@@ -521,3 +523,23 @@ test("when both begin after a long quiet it stops at once, as it does in the mid
       it.done();
     }
 });
+
+for (const [how, before] of [["came faster than it plays", 0], ["was held back by a short sound of theirs", 200]] as const)
+  test(`the host is told that a turn is over once it was heard, when it ${how}`, async () => {
+    const seen: string[] = [];
+    const it = await startCall(true, undefined, undefined, ({ type }) => void ((type === "audio" || type === "turn_complete") && seen.at(-1) !== type && seen.push(type)));
+    await it.go(1_000);
+    if (before) await it.go(before, { talks: true });
+    seen.length = 0;
+    it.words("model", "First we pick the dates.");
+    for (let piece = 0; piece < 75; piece += 1) it.say();
+    it.over();
+    await it.go(2_000);
+    assert.equal(seen.at(-1), "audio", "it is still talking");
+    await it.go(4_000);
+    assert.equal(seen.at(-1), "turn_complete");
+    const ends = seen.length;
+    await it.go(4_000);
+    assert.equal(seen.length, ends, "told once");
+    it.done();
+  });
