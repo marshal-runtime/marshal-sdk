@@ -477,8 +477,8 @@ export class LiveCall {
         const news = this.news.splice(0);
         return this.tellNews(news);
       }
-      // Held behind a turn that never closed, it would wait as long as the line does.
-      if (!this.agentTurnOpen) return;
+      // Held behind a turn that never closed it would wait as long as the line does, and behind words of theirs it waits for an answer the agent may never give.
+      if (!this.agentTurnOpen && !personTurn && !unanswered) return;
     }
     if (!this.options.onQuietLine || this.quietTold || sounding || working) return;
     // Its turn closed, and nothing was said or handed to it since it was heard: it has finished, and the quiet is the person's. Told now, it would fill it.

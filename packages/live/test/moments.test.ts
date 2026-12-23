@@ -150,6 +150,19 @@ test("a line that goes quiet is told once, until the person speaks again", async
   it.done();
 });
 
+test("news that waits for an answer does not keep the agent from being told that they wait for one", async () => {
+  const it = await startCall("bidi", { personAsked: () => true, onQuietLine: ({ last }) => `QUIET ${last}` });
+  it.heard("What sold best?");
+  it.call.tellWhenQuiet("news");
+  it.pass(7_000);
+  assert.deepEqual(it.told(), []);
+  it.pass(1_600);
+  assert.deepEqual(it.told(), ["QUIET person"]);
+  it.pass(30_000);
+  assert.deepEqual(it.told(), ["QUIET person"]);
+  it.done();
+});
+
 test("on Bidi a tool's answer waits for the sentence, not for a turn that never closes", async () => {
   const it = await startCall("bidi", { otherTool: async () => ({ ok: true }) });
   it.voice();
