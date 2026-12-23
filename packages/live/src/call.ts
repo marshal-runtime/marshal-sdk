@@ -230,6 +230,8 @@ export class LiveCall {
   private ears: Line | undefined;
   /** Where on the screen the words the ears are writing down belong. */
   private caption: { id: string; line: string; before: string } | undefined;
+  /** What the ears wrote last of the stretch of talk under way, and the longest they wrote of it. */
+  private stretch = { id: "", words: 0, longest: "" };
   private readonly held: HeldVoice | undefined;
   private readonly turnOver: TurnOver | undefined;
   private agentTurnOpen = false;
@@ -688,10 +690,11 @@ export class LiveCall {
 
   /** All that was heard so far of one stretch of talk; it replaces what was written for it before. */
   private hearing(id: string, text: string, over: boolean): void {
-    // The last one of a stretch says it again.
-    if (!over) this.held?.heardWords();
+    if (this.saysMore(id, text)) {
+      this.held?.heardWords();
+      this.personWords();
+    }
     this.turnOver?.heard(text, id);
-    this.personWords();
     this.reflex?.hearing(id, text, over);
     const { lines } = this.current;
     if (this.caption?.id !== id) {
@@ -701,6 +704,16 @@ export class LiveCall {
     const { line, before } = this.caption;
     const shown = { id: line, who: "person" as const, text: before + text };
     this.set({ lines: lines.some((entry) => entry.id === line) ? lines.map((entry) => (entry.id === line ? shown : entry)) : [...lines, shown] });
+  }
+
+  /** Whether the ears wrote words they had not: they write a stretch again and again, better understood each time, also once it was answered. */
+  private saysMore(id: string, text: string): boolean {
+    const count = (said: string) => said.split(/\s+/).filter(Boolean).length;
+    const { words, longest } = id === this.stretch.id ? this.stretch : { words: 0, longest: "" };
+    const now = count(text);
+    // They may write what they have in fewer words ("per cent", then "percent"): one added after that is more, the longer text again is not.
+    this.stretch = { id, words: now, longest: now >= count(longest) ? text : longest };
+    return now > words && text !== longest;
   }
 
   private closeLine(): void {

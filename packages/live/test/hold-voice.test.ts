@@ -16,7 +16,7 @@ const settle = async () => {
 };
 
 /** A Duplex call that holds its voice while they speak. Every step is 40 ms: a block from the microphone and one of the voice. */
-async function startCall(notOverThem = true, playing?: () => boolean, askTurnOver?: AskTurnOver, onEvent?: (event: LiveEvent) => void) {
+async function startCall(notOverThem = true, playing?: () => boolean, askTurnOver?: AskTurnOver, onEvent?: (event: LiveEvent) => void, ears = false) {
   mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_000_000 });
   const sent: Message[] = [];
   const played: number[] = [];
@@ -26,7 +26,7 @@ async function startCall(notOverThem = true, playing?: () => boolean, askTurnOve
   let mic: (pcm: Int16Array, taken?: Int16Array) => void = () => {};
   const notes: string[] = [];
   const call = new LiveCall({
-    ticket: async () => ({ protocol: "interactions", model: "model", socketUrl: "wss://line.test", token: "t", interactionId: "i", inputRate: 16_000, outputRate: 24_000 }),
+    ticket: async () => ({ protocol: "interactions", model: "model", socketUrl: "wss://line.test", token: "t", interactionId: "i", inputRate: 16_000, outputRate: 24_000, ...(ears ? { ears: { protocol: "ears" as const, model: "ears", socketUrl: "wss://ears.test", token: "e", inputRate: 16_000, outputRate: 24_000 } } : {}) }),
     audio: () => ({ start: async (onBlock) => void (mic = onBlock), play: (pcm) => void (new Int16Array(pcm)[0] && played.push(Date.now())), flush: () => void flushed.push(Date.now()), stop: () => {}, ...(playing ? { playing } : {}) }),
     socket: () => socket,
     reopen: false,
@@ -429,6 +429,42 @@ test("only a sound with words drops what it says", () => {
   const later = phrase(6_400, 7_000);
   const goesOn = (at: number) => between(1_000, 2_600)(at) || between(4_400, 5_200)(at);
   assert.deepEqual(left(7_200, goesOn, [2_000, 3_000, 5_000, 5_720], [...phrase(3_800, 4_400), ...later]), later, "they went on with words");
+});
+
+// The set-up call had this fault (zygstinct #4655): the ears write the same words again after he answered them.
+test("a cough is not what they say because the ears write their earlier words again; new words over it are", async () => {
+  const real = globalThis.WebSocket;
+  for (const [again, whole] of [["How did we do?", true], ["How did we do? Wait", false]] as const) {
+    let ears: { onopen?: (event: unknown) => void; onmessage?: (event: unknown) => void } = {};
+    globalThis.WebSocket = class {
+      readyState = 1;
+      constructor() {
+        ears = this as typeof ears;
+      }
+      send() {}
+      close() {}
+    } as unknown as typeof WebSocket;
+    try {
+      const it = await startCall(true, undefined, undefined, undefined, true);
+      const writes = (text: string) => ears.onmessage?.({ data: JSON.stringify({ serverContent: { interimInputTranscription: { text } } }) });
+      ears.onopen?.({});
+      ears.onmessage?.({ data: JSON.stringify({ setupComplete: {} }) });
+      await settle();
+      const talk = (at: number) => (at % 240 < 160 ? 6_000 : 40);
+      await it.go(1_200, { room: talk });
+      writes("how did we do");
+      await it.go(2_400);
+      await it.go(2_000, { voice: true });
+      await it.go(600, { room: talk, voice: true });
+      writes(again);
+      await it.go(400, { room: talk, voice: true });
+      await it.go(6_000);
+      assert.equal(it.played.length >= 75, whole, `"${again}": ${it.played.length} blocks of 75 were played`);
+      it.done();
+    } finally {
+      globalThis.WebSocket = real;
+    }
+  }
 });
 
 // Real calls on the site, 2026-12-23: with clicks in the microphone the answers began about 3.5 s after the question, not 2 s.
