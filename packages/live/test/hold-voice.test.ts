@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 
 import { LiveCall } from "../src/call.js";
-import { createVoiceHold } from "../src/hold-voice.js";
+import { createVoiceHold, type HisSound } from "../src/hold-voice.js";
 import type { LiveSocket } from "../src/line.js";
 import type { AskTurnOver } from "../src/turn-over.js";
 
@@ -392,4 +392,53 @@ test("news that was never heard, because they spoke, is told again at the next q
     assert.equal(told(), heard ? 1 : 2);
     it.done();
   }
+});
+
+/** The microphone alone from 0 for so long, words written at these times: what the voice still says of `held` once they are quiet. */
+function left(ms: number, mic: (at: number) => number, words: readonly number[], held: HisSound[]): HisSound[] {
+  const hold = createVoiceHold();
+  for (let at = 40; at <= ms; at += 40) {
+    if (words.includes(at)) hold.words(at);
+    hold.heard({ micRms: mic(at) || 0.0005, playedRms: 0, at }, at);
+    assert.equal(hold.wordless(at), false);
+  }
+  return hold.over(held);
+}
+const phrase = (from: number, to: number): HisSound[] => Array.from({ length: (to - from) / 40 }, (_, i) => ({ pcm: new ArrayBuffer(0), rms: 0.1, ms: 40, at: from + i * 40 }));
+const between = (from: number, to: number) => (at: number) => (at >= from && at < to ? 0.1 * Math.max(0.05, Math.abs(Math.sin((at / 310) * Math.PI))) : 0);
+
+// Found by the review of the site's own rule (zygstinct #4627), with its tests.
+test("only a sound with words drops what it says", () => {
+  const long = phrase(1_000, 6_000);
+  assert.deepEqual(left(5_800, between(3_000, 3_800), [], long), long, "a cough while it speaks");
+  const answer = phrase(3_800, 6_000);
+  for (const ms of [40, 800]) {
+    const mic = (at: number) => between(1_000, 2_600)(at) || (at >= 4_400 && at < 4_400 + ms ? 0.2 : 0);
+    assert.deepEqual(left(7_200, mic, [2_000, 3_000], [...phrase(1_000, 1_400), ...answer]), answer, `${ms} ms of sound while it waits`);
+  }
+  const cough = (at: number) => between(1_000, 2_600)(at) || (at >= 3_600 && at < 4_400 ? 0.2 : 0);
+  assert.deepEqual(left(7_200, cough, [2_000, 3_920], answer), answer, "the last words of a question are not those of the cough after it");
+  const later = phrase(6_400, 7_000);
+  const goesOn = (at: number) => between(1_000, 2_600)(at) || between(4_400, 5_200)(at);
+  assert.deepEqual(left(7_200, goesOn, [2_000, 3_000, 5_000, 5_720], [...phrase(3_800, 4_400), ...later]), later, "they went on with words");
+});
+
+test("in a call, a click while it waits loses no answer, and a cough over it only makes it pause", async () => {
+  const click = await startCall();
+  await click.go(3_000, { talks: true });
+  await click.go(1_000);
+  await click.go(600, { voice: true });
+  await click.go(40, { room: 7_000 });
+  await click.go(4_000);
+  assert.equal(click.played.length, 15);
+  click.done();
+  const cough = await startCall();
+  await cough.go(2_000, { voice: true });
+  const flushes = cough.flushed.length;
+  await cough.go(800, { room: 7_000, voice: true });
+  assert.equal(cough.flushed.length, flushes + 1, "it stops for it all the same");
+  await cough.go(4_000);
+  assert.ok(cough.played.length >= 70, `${cough.played.length} blocks of 70`);
+  assert.deepEqual(cough.notes, []);
+  cough.done();
 });

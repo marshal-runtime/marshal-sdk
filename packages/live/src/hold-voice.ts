@@ -8,7 +8,8 @@
  * saying, and what he said into the middle of theirs, is dropped, and what he says to all of it is played.
  *
  * A sound is taken for theirs at once, but not for long: while they speak, new words of theirs keep being written down. A clatter has none, so he goes on, and until
- * it has been quiet for a while only new words show that they speak. On loudness alone a clatter held back every answer (12 of 12 in real calls, 2026-12-23). What was said is never read.
+ * it has been quiet for a while only new words show that they speak. On loudness alone a clatter held back every answer (12 of 12 in real calls, 2026-12-23).
+ * And only a sound with words drops anything he says: a cough, a laugh or a click of the mouse makes him wait, no more. What was said is never read, only that it was.
  *
  * It holds sound that comes over the line. A voice that arrives as a media track (WebRTC) can't be held and played later, so it passes as it is.
  */
@@ -65,7 +66,15 @@ export interface HisSound {
   at: number;
 }
 
-/** What of the sound held he still says once the owner is quiet: `saidMs` is how much they said, `ownerAt` when they last sounded. */
+/** One stretch of the owner's sound while he is held: `ms` of voice in it, `written` once words came for it. */
+interface TheirSound {
+  readonly from: number;
+  to: number;
+  ms: number;
+  written: boolean;
+}
+
+/** What of the sound held he still says once the owner is quiet: `saidMs` is how much they said, `ownerAt` when they last said something. */
 export function stillToSay(held: readonly HisSound[], { saidMs, ownerAt }: { saidMs: number; ownerAt: number }): HisSound[] {
   if (saidMs < SHORT_WORD_MS) return [...held];
   const after = held.findIndex((piece) => piece.at > ownerAt);
@@ -106,19 +115,23 @@ export interface VoiceHold {
 export function createVoiceHold(): VoiceHold {
   const ownerVoice = createOwnerVoice();
   let holding = false;
-  let saidMs = 0;
+  /** What sounded like them since he is held, oldest first: whether it was is known once words are written for it. */
+  let sounds: TheirSound[] = [];
   let ownerAt = 0;
   let blockAt = 0;
   let room = false;
   let heldFrom = 0;
-  /** When the sound that goes on now began. */
-  let soundFrom = 0;
   /** Sounds that began since words were last written: one is them speaking again after a pause, more than one are knocks. */
   let begun = 0;
   let wordsAt = Number.NEGATIVE_INFINITY;
   /** Sounds here have no words: until it has been quiet for a while, only new words show that they speak. */
   let noise = false;
   let stretch: { from: number; last: number } | null = null;
+  /** How much they said, and when they last said something: a cough, a laugh or a click makes him wait, and drops nothing of his. */
+  const said = () => {
+    const written = sounds.filter((sound) => sound.written);
+    return { saidMs: written.reduce((sum, { ms }) => sum + ms, 0), ownerAt: written.at(-1)?.to ?? 0 };
+  };
   return {
     heard(block, now) {
       const { owner, spokeMs, quietMs } = ownerVoice(block);
@@ -130,15 +143,18 @@ export function createVoiceHold(): VoiceHold {
       if (!holding) {
         if (spokeMs < WORD_MS) return false;
         holding = true;
-        heldFrom = soundFrom = ownerAt = now;
+        heldFrom = now;
         begun = 1;
         stretch = null;
-        saidMs = spokeMs - step;
-      }
-      saidMs += step;
-      if (now - ownerAt > SOUND_GAP_MS) {
-        soundFrom = now;
+        sounds = [{ from: now, to: now, ms: spokeMs - step, written: false }];
+      } else if (now - ownerAt > SOUND_GAP_MS) {
         begun += 1;
+        sounds.push({ from: now, to: now, ms: 0, written: false });
+      }
+      const sound = sounds.at(-1);
+      if (sound) {
+        sound.ms += step;
+        sound.to = now;
       }
       ownerAt = now;
       return true;
@@ -147,15 +163,18 @@ export function createVoiceHold(): VoiceHold {
       wordsAt = now;
       begun = 0;
       noise = false;
+      // They are for what was said a moment ago: a cough that began since is not what they say.
+      const sound = sounds.findLast(({ from }) => from <= now - WORDS_LATE_MS) ?? sounds[0];
+      if (sound) sound.written = true;
     },
     wordless(now) {
       if (!holding || now - ownerAt > SOUND_GAP_MS) return false;
-      const oneSound = now - soundFrom >= WORDLESS_MS && now - wordsAt >= WORDLESS_MS;
+      const oneSound = now - (sounds.at(-1)?.from ?? now) >= WORDLESS_MS && now - wordsAt >= WORDLESS_MS;
       if (!oneSound && (begun < 2 || now - Math.max(heldFrom, wordsAt) < WORDLESS_AT_MOST_MS)) return false;
       noise = true;
       // What they said ended with their last words; the sound since then was not theirs.
-      if (wordsAt < heldFrom) saidMs = 0;
-      else ownerAt = Math.min(ownerAt, wordsAt - WORDS_LATE_MS);
+      const last = sounds.findLast(({ written }) => written);
+      if (last) last.to = Math.min(last.to, wordsAt - WORDS_LATE_MS);
       return true;
     },
     arrived({ rms, at: now }) {
@@ -170,11 +189,13 @@ export function createVoiceHold(): VoiceHold {
       return holding ? { since: heldFrom, ownerAt } : null;
     },
     mayStill(held, now) {
-      return holding ? stillToSay(held, { saidMs, ownerAt: Math.min(ownerAt, now - WORDS_LATE_MS) }) : [...held];
+      const { saidMs, ownerAt: lastSaid } = said();
+      return holding ? stillToSay(held, { saidMs, ownerAt: Math.min(lastSaid, now - WORDS_LATE_MS) }) : [...held];
     },
     over(held) {
       holding = false;
-      const left = stillToSay(held, { saidMs, ownerAt });
+      const left = stillToSay(held, said());
+      sounds = [];
       // They have waited long enough: the quiet he would have begun with is not played.
       const words = left.findIndex((piece) => piece.rms >= HIS_QUIET_RMS);
       return words < 0 ? [] : left.slice(words);
