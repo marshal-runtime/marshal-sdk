@@ -91,6 +91,10 @@ export function openLine(options: LineOptions): Promise<Line> {
   let closed = false;
   let speaking = false;
   let lastAudioAt = now();
+  /** When the microphone last handed on sound, and when the silence was last looked after. */
+  let micAt = Number.NEGATIVE_INFINITY;
+  let tickedAt = now();
+  let micFirstUntil = 0;
   let keepAlive: ReturnType<typeof setInterval> | undefined;
   let noteTimer: ReturnType<typeof setTimeout> | undefined;
   const notes: { jpeg: string; left: number; cue?: "now" | "quiet" | undefined; since: number }[] = [];
@@ -171,6 +175,7 @@ export function openLine(options: LineOptions): Promise<Line> {
     takesText: wire.takesText,
     carriesSound: socket.carriesSound === true,
     audio(pcm) {
+      micAt = now();
       if (mic(pcm)) personAt = now();
       if (socket.carriesSound || cueTimer !== undefined) return;
       if (send(wire.audio(base64FromBytes(pcm)))) lastAudioAt = now();
@@ -257,6 +262,10 @@ export function openLine(options: LineOptions): Promise<Line> {
           clearTimeout(timeout);
           if (!socket.carriesSound)
             keepAlive = setInterval(() => {
+              // The page stood still while its microphone was on: what the owner said meanwhile waits behind this timer. Silence put before it would make every later word late.
+              if (now() - tickedAt >= SILENCE_EVERY_MS && micAt >= tickedAt - SILENCE_EVERY_MS) micFirstUntil = now() + SILENCE_EVERY_MS / 2;
+              tickedAt = now();
+              if (tickedAt < micFirstUntil) return;
               const missing = now() - lastAudioAt;
               if (missing >= SILENCE_EVERY_MS && send(wire.audio(silence(missing)))) lastAudioAt = now();
             }, SILENCE_EVERY_MS / 2);
