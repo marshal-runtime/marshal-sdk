@@ -28,7 +28,7 @@ export function rmsOf(data: ArrayBuffer | ArrayBufferView): number {
 }
 
 /** gemini-live-duplex-1 streams sound without a break, silence between words included. */
-const AUDIBLE_RMS = 250;
+export const AUDIBLE_RMS = 250;
 const HANG_MS = 700;
 
 /** True for a block that is part of speech: loud enough, or within HANG_MS of one that was (a pause inside a sentence). */

@@ -2,6 +2,7 @@
  * A whole call, the same on every surface: the microphone going up, the voice coming down, the tools, what the call sees, the hands that act while the person is
  * still talking, and the line reopened with what was said when it drops. A surface gives it a way to get a ticket, its sound, its tools and its driver.
  */
+import { Floor } from "./floor.js";
 import { Hands, type HandsOptions, type HandsStep } from "./hands.js";
 import { FRAME_GAP_MS, openLine, type DrawNote, type Line, type LiveSocket } from "./line.js";
 import { answersWaitMs, LINE_QUIET_MS, newsMayGo, PERSON_WAITS_MS, SENTENCE_OVER_MS, type QuietLine } from "./moments.js";
@@ -97,6 +98,13 @@ export interface LiveCallOptions {
   readonly onEvent?: (event: LiveEvent, from: "voice" | "ears") => void;
   /** The host's words around news from tellWhenQuiet; several that came meanwhile go as one. */
   readonly newsWords?: (news: readonly string[]) => string;
+  /**
+   * A voice that starts while the person is talking is not played over them (floor.ts): dropped when they go on, played when they stop. onEvent then has the voice as it
+   * is heard, without what was dropped, and the agent is told what they did not hear. Not for a voice that arrives as a media track.
+   */
+  readonly notOverThem?: boolean;
+  /** How the agent is told that these words of its own were not played. */
+  readonly unheardWords?: (said: string) => string;
   /** The person is asked something outside the talk (a yes to a press): news waits as it does for their words. */
   readonly personAsked?: () => boolean;
   /** Nobody spoke for a while and nothing is running: what to tell the agent, once until something moves. A model that calls a tool inside its own sentence often neither finishes it nor takes another turn. */
@@ -166,6 +174,7 @@ const CARRY_LINES = 30;
 const ACTIONS_KEPT = 6;
 const MOMENT_EVERY_MS = 400;
 const STARTED = { ok: true, state: "started", note: "running; its result will arrive as an APP NOTE card" } as const;
+const notHeard = (said: string): string => `They did not hear you say "${said}": they were talking, so it was not played. Say it again only if they still need it.`;
 const inOneGo = (news: readonly string[]): string => (news.length === 1 ? (news[0] ?? "") : news.map((item, index) => `${index + 1}. ${item}`).join("\n"));
 const POINTED_TEXT = 400;
 const MAX_FAILED_REOPENS = 3;
@@ -207,6 +216,7 @@ export class LiveCall {
   private ears: Line | undefined;
   /** Where on the screen the words the ears are writing down belong. */
   private caption: { id: string; line: string; before: string } | undefined;
+  private readonly floor: Floor | undefined;
   private agentTurnOpen = false;
   /** When its last sound arrived, when each side was last heard, and when something last went to the agent that it owes a turn for. */
   private soundAt = 0;
@@ -242,6 +252,15 @@ export class LiveCall {
       hands.driver.onStop?.(() => this.stopWork());
       if (hands.reflex !== false) this.reflex = new Reflex({ hands: this.hands, ...hands.reflex, ...(options.onProblem ? { onProblem: options.onProblem } : {}) });
     }
+    if (options.notOverThem)
+      this.floor = new Floor({
+        deliver: (event) => this.onEvent(event),
+        onUnheard: (said) => {
+          if (said) this.tell(options.unheardWords?.(said) ?? notHeard(said), { turn: false });
+        },
+        inputRate: () => this.ticket?.inputRate ?? 16_000,
+        outputRate: () => this.ticket?.outputRate ?? 24_000,
+      });
     this.tools = { ...(this.hands ? this.handsTools(this.hands) : {}), ...options.tools };
   }
 
@@ -274,6 +293,7 @@ export class LiveCall {
       // The microphone first: its prompt can take a while, and a ticket is short-lived.
       await audio.start((pcm) => {
         if (this.current.muted) return;
+        this.floor?.mic(pcm);
         this.line?.audio(pcm);
         this.ears?.audio(pcm);
       });
@@ -532,7 +552,7 @@ export class LiveCall {
       ticket,
       createSocket: (url) => this.options.socket?.(url, audio) ?? (new WebSocket(url) as unknown as LiveSocket),
       onEvent: (event) => {
-        if (lineRun === this.lineRun) this.onEvent(event);
+        if (lineRun === this.lineRun) this.onLine(event);
       },
       onDrop: () => {
         if (lineRun === this.lineRun) void this.reopen();
@@ -581,6 +601,8 @@ export class LiveCall {
 
   /** All that was heard so far of one stretch of talk; it replaces what was written for it before. */
   private hearing(id: string, text: string, over: boolean): void {
+    // The last one of a stretch says it again.
+    if (!over) this.floor?.words();
     this.personSpoke();
     this.reflex?.hearing(id, text, over);
     const { lines } = this.current;
@@ -595,6 +617,7 @@ export class LiveCall {
 
   private closeLine(): void {
     this.lineRun += 1;
+    this.floor?.clear();
     this.ears?.close();
     this.ears = undefined;
     this.caption = undefined;
@@ -658,6 +681,15 @@ export class LiveCall {
     this.audio = undefined;
     this.set({ phase, reason, speaking: false, eyes: undefined, eyesProblem: undefined, actions: this.current.actions.map((action) => (action.status === "running" ? { ...action, status: "failed" as const } : action)) });
     this.options.onEnd?.(this.current);
+  }
+
+  /** What comes over the voice line; the voice itself goes by whose turn it is, where the host asked for that. */
+  private onLine(event: LiveEvent): void {
+    if (!this.floor) return this.onEvent(event);
+    if (event.type === "interrupted") this.floor.clear();
+    if (event.type === "transcript" && event.who === "person") this.floor.words();
+    if (event.type === "audio" || event.type === "remote_voice" || ((event.type === "transcript" || event.type === "transcript_end") && event.who === "agent")) this.floor.voice(event);
+    else this.onEvent(event);
   }
 
   private onEvent(event: LiveEvent): void {
