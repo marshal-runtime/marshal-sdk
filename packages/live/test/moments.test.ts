@@ -176,3 +176,60 @@ test("news that is there as the call opens waits for the agent's opening", async
   assert.deepEqual(it.told(), ["news"]);
   it.done();
 });
+
+test("on Bidi the answers of tools that run in turn go together, once the last is done", async () => {
+  const done: (() => void)[] = [];
+  const it = await startCall("bidi", { otherTool: () => new Promise((resolve) => done.push(() => resolve({ ok: true }))) });
+  it.receive({ toolCall: { functionCalls: [{ id: "1", name: "write", args: {} }] } });
+  it.receive({ toolCall: { functionCalls: [{ id: "2", name: "press", args: {} }] } });
+  await flush();
+  done[0]?.();
+  await flush();
+  it.pass(9_000);
+  assert.equal(it.answers().length, 0, "the press is still being made");
+  done[1]?.();
+  await flush();
+  assert.deepEqual(it.answers().map((message) => message.toolResponse.functionResponses.map(({ id }: Message) => id)), [["1", "2"]]);
+  it.done();
+});
+
+test("on Duplex a slow tool is answered as started, holds the next one and the news, and is told when it is done", async () => {
+  const ran: string[] = [];
+  const notes: string[] = [];
+  let finish = () => {};
+  const it = await startCall("interactions", {
+    slowAfterMs: () => 3_000,
+    lateWords: (tool, result) => `LATE ${tool} ${result.found}`,
+    drawNote: (words) => (notes.push(words), null),
+    otherTool: (name) => {
+      ran.push(name);
+      return name === "browse" ? new Promise((resolve) => (finish = () => resolve({ ok: true, found: 3 }))) : Promise.resolve({ ok: true });
+    },
+  });
+  it.receive({ event_type: "function_call", call_id: "1", name: "browse", arguments: {} });
+  it.receive({ event_type: "function_call", call_id: "2", name: "save", arguments: {} });
+  await flush();
+  it.pass(2_900);
+  assert.equal(it.answers().length, 0);
+  it.pass(200);
+  assert.equal(it.answers().length, 2);
+  assert.match(JSON.stringify(it.answers()[0]), /started/);
+  it.call.tellWhenQuiet("news");
+  it.pass(20_000);
+  assert.deepEqual([ran, notes], [["browse"], []], "the tool still works");
+  finish();
+  await flush();
+  assert.deepEqual(ran, ["browse", "save"]);
+  assert.equal(notes[0], "LATE browse 3");
+  it.done();
+});
+
+test("a Duplex line is quiet after 20 s, not 8", async () => {
+  const notes: string[] = [];
+  const it = await startCall("interactions", { onQuietLine: () => "QUIET", drawNote: (words) => (notes.push(words), null) });
+  it.pass(19_000);
+  assert.deepEqual(notes, []);
+  it.pass(1_600);
+  assert.deepEqual(notes, ["QUIET"]);
+  it.done();
+});

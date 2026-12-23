@@ -12,8 +12,8 @@ export const NEWS_HOLD_MS = 45_000;
 export const NEWS_LAST_MS = 90_000;
 /** The person's words wait on the agent for this long; after it they are not going to be answered. */
 export const PERSON_WAITS_MS = 20_000;
-/** This long with nothing said, playing, running or held is a line that went quiet. */
-export const LINE_QUIET_MS = 8_000;
+/** This long with nothing said, playing, running or held is a line that went quiet. An Interactions model takes a quiet talk up by itself, so there it is longer. */
+export const LINE_QUIET_MS = { bidi: 8_000, interactions: 20_000 } as const;
 /** No sound for this long inside an open turn: the sentence is over, whatever the line says of the turn (a tool call can cut one off for good). */
 export const SENTENCE_OVER_MS = 1_200;
 /** Tool answers never wait longer than this for a sentence to end. */
