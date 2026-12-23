@@ -660,6 +660,25 @@ test("a reply whose end the line has not told yet is over when they say somethin
   it.done();
 });
 
+test("a reply whose first words come before its sound is not over with them, however long ago the last one was", async () => {
+  const seen: string[] = [];
+  const it = await startCall(true, undefined, undefined, ({ type }) => void (type === "turn_complete" && seen.push(type)));
+  await it.go(1_000);
+  it.words("model", "Paris.");
+  await it.go(1_000, { voice: true });
+  it.over();
+  await it.go(9_000);
+  assert.equal(seen.length, 1);
+  it.words("model", "Let's");
+  await it.go(1_000);
+  assert.equal(seen.length, 1, "it has only begun");
+  await it.go(1_000, { voice: true });
+  it.over();
+  await it.go(3_000);
+  assert.equal(seen.length, 2);
+  it.done();
+});
+
 test("the host is told of the end of a reply once: not in a pause of it, not while a tool of it runs, and not before what is held has played", async () => {
   const seen: string[] = [];
   const it = await startCall(true, undefined, undefined, ({ type }) => void ((type === "turn_complete" || type === "remote_voice") && seen.push(type)));

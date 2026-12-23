@@ -261,6 +261,8 @@ export class LiveCall {
   private agentTurnOpen = false;
   /** On a line whose voice is held: the host was given some of a reply and has not been told that it is over; and the line has closed that reply. */
   private endOwed = false;
+  /** The newest sign of the reply whose end is owed: its written words can come before its sound. */
+  private replyAt = 0;
   private replyClosed = false;
   /** Tool calls the model has no answer to yet, not even that they run. */
   private readonly unanswered = new Set<string>();
@@ -350,7 +352,7 @@ export class LiveCall {
     this.answers = [];
     this.agentTurnOpen = false;
     this.leaving = undefined;
-    this.soundAt = this.agentAt = this.personAt = this.movedAt = this.askedAt = this.agentHeardAt = 0;
+    this.soundAt = this.replyAt = this.agentAt = this.personAt = this.movedAt = this.askedAt = this.agentHeardAt = 0;
     this.personVoice = new PersonVoice();
     this.personWaits = this.quietTold = false;
     this.news = [];
@@ -532,8 +534,9 @@ export class LiveCall {
     if (!this.endOwed || this.unanswered.size || this.answers.length || this.sounding()) return;
     if (!this.replyClosed) {
       // The line says it up to 4 s late, and not at all when they go on first (real calls, 2026-12-24). What a tool brought takes longer to begin.
-      const toolSpoken = this.soundAt >= this.movedAt;
-      if (Date.now() - Math.max(this.soundAt, this.movedAt) < (toolSpoken ? (theySpoke ? 0 : TURN_LEFT_OPEN_MS) : LINE_QUIET_MS.interactions)) return;
+      const spokeAt = Math.max(this.soundAt, this.replyAt);
+      const toolSpoken = spokeAt >= this.movedAt;
+      if (Date.now() - Math.max(spokeAt, this.movedAt) < (toolSpoken ? (theySpoke ? 0 : TURN_LEFT_OPEN_MS) : LINE_QUIET_MS.interactions)) return;
     }
     this.endOwed = false;
     this.options.onEvent?.({ type: "turn_complete" }, "voice");
@@ -953,7 +956,10 @@ export class LiveCall {
     if (held && event.type === "transcript" && event.who === "person" && !event.interim) this.tellEnd(true);
     // The host hears of a held voice as it plays, and of a reply's end once (tellEnd).
     if (!held || (event.type !== "turn_complete" && event.type !== "remote_voice")) this.options.onEvent?.(event, "voice");
-    if (held && ((event.type === "audio" && rmsOf(event.pcm) >= AUDIBLE_RMS) || event.type === "tool_calls" || (event.type === "transcript" && event.who === "agent"))) this.endOwed = true;
+    if (held && ((event.type === "audio" && rmsOf(event.pcm) >= AUDIBLE_RMS) || event.type === "tool_calls" || (event.type === "transcript" && event.who === "agent"))) {
+      this.endOwed = true;
+      this.replyAt = Date.now();
+    }
     switch (event.type) {
       case "audio":
         // A voice that was held plays after the line closed its turn, and does not open it again: there the line says when it speaks (remote_voice).
