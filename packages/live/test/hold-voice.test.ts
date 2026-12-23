@@ -372,3 +372,24 @@ test("a yes is judged with what it answers, and only with what they heard of it"
   assert.equal(asked.at(-1)?.before, "Shall I send it?");
   it.done();
 });
+
+test("news that was never heard, because they spoke, is told again at the next quiet moment; news they heard is not", async () => {
+  for (const heard of [false, true]) {
+    const it = await startCall();
+    await it.go(9_000);
+    it.call.tellWhenQuiet("The report is ready.");
+    const told = () => it.notes.filter((note) => note.includes("The report is ready.")).length;
+    await it.go(1_000);
+    assert.equal(told(), 1);
+    if (heard) await it.go(800, { voice: true });
+    await it.go(1_000, { talks: true });
+    await it.go(800, { talks: true, voice: true });
+    await it.go(1_000, { talks: true });
+    await it.go(3_000);
+    // They are answered.
+    await it.go(1_000, { voice: true });
+    await it.go(12_000);
+    assert.equal(told(), heard ? 1 : 2);
+    it.done();
+  }
+});

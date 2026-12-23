@@ -438,7 +438,15 @@ export class LiveCall {
     const sounding = this.sounding();
     if (sounding) this.agentAt = now;
     // An Interactions line can close a turn in the middle of a sentence: news is told once the voice that told it has stopped.
-    else if (this.telling && !this.agentTurnOpen && this.agentAt > this.telling.at && now - this.agentAt >= SENTENCE_OVER_MS) this.telling = undefined;
+    else if (this.telling && !this.agentTurnOpen && !this.held?.held() && this.agentAt > this.telling.at && now - this.agentAt >= SENTENCE_OVER_MS) {
+      const { news, at } = this.telling;
+      this.telling = undefined;
+      // The person spoke, so none of it was played (hold-voice.ts): it is news still.
+      if (this.agentHeardAt <= at) {
+        if (!this.news.length) this.newsSince = now;
+        this.news.unshift(...news);
+      }
+    }
     const working = this.running.size > 0 || this.answers.length > 0;
     const { agentAt } = this;
     const personAt = Math.max(this.personAt, this.personVoice.at);
