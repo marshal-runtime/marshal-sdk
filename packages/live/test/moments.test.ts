@@ -241,7 +241,7 @@ test("a Duplex line is quiet after 20 s, not 8", async () => {
   it.done();
 });
 
-test("news a dropped line cut off is told again on the next line, and news that was told is not", async () => {
+test("news a dropped line cut off comes first on the next line, and news that was told does not come again", async () => {
   const it = await startCall("bidi", { reopen: true });
   it.voice();
   it.turnOver();
@@ -250,18 +250,38 @@ test("news a dropped line cut off is told again on the next line, and news that 
   assert.deepEqual(it.told(), ["news"]);
   it.voice();
   await it.drop();
-  assert.equal(it.call.getState().phase, "live");
+  assert.deepEqual(it.told(), ["news", "news"]);
+  it.pass(400);
+  // A turn closed in the middle of the sentence that tells it.
   it.voice();
   it.turnOver();
-  it.pass(8_400);
-  assert.deepEqual(it.told(), ["news", "news"]);
+  await it.drop();
+  assert.deepEqual(it.told(), ["news", "news", "news"]);
   it.pass(400);
   it.voice();
   it.turnOver();
+  it.pass(1_600);
   await it.drop();
   it.voice();
   it.turnOver();
   it.pass(20_000);
+  assert.deepEqual(it.told(), ["news", "news", "news"]);
+  it.done();
+});
+
+test("news a dropped line cut off waits while the person's own words are unanswered", async () => {
+  const it = await startCall("bidi", { reopen: true });
+  it.voice();
+  it.turnOver();
+  it.call.tellWhenQuiet("news");
+  it.pass(8_400);
+  it.voice();
+  it.heard("Wait, what about the order?");
+  await it.drop();
+  assert.deepEqual(it.told(), ["news"]);
+  it.voice();
+  it.turnOver();
+  it.pass(8_800);
   assert.deepEqual(it.told(), ["news", "news"]);
   it.done();
 });
