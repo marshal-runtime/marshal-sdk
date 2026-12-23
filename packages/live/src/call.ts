@@ -397,6 +397,7 @@ export class LiveCall {
     this.set({ lines: [...this.current.lines, { id: `typed-${++this.actionSeq}`, who: "person", text: said }] });
     this.reflex?.begin();
     this.reflex?.hear(said, true);
+    this.tellEnd(true);
     this.personSpoke();
     this.line.tell(this.options.typedWords?.(said) ?? `The person typed: ${said}`, { now: true });
   }
@@ -525,12 +526,15 @@ export class LiveCall {
 
   /**
    * One reply has one end for the host, once all of it was heard or dropped: the line closes a reply before what is held of it has played, falls quiet between two
-   * phrases and while a tool runs, and each of these passed for the end.
+   * phrases and while a tool runs, and each of these passed for the end. `theySpoke`: they say something new, so what comes next is another reply.
    */
-  private tellEnd(): void {
+  private tellEnd(theySpoke = false): void {
     if (!this.endOwed || this.unanswered.size || this.answers.length || this.sounding()) return;
-    // A line that never says so has closed it by now.
-    if (!this.replyClosed && Date.now() - Math.max(this.soundAt, this.movedAt) < LINE_QUIET_MS.interactions) return;
+    if (!this.replyClosed) {
+      // The line says it up to 4 s late, and not at all when they go on first (real calls, 2026-12-24). What a tool brought takes longer to begin.
+      const toolSpoken = this.soundAt >= this.movedAt;
+      if (Date.now() - Math.max(this.soundAt, this.movedAt) < (toolSpoken ? (theySpoke ? 0 : TURN_LEFT_OPEN_MS) : LINE_QUIET_MS.interactions)) return;
+    }
     this.endOwed = false;
     this.options.onEvent?.({ type: "turn_complete" }, "voice");
   }
@@ -797,8 +801,10 @@ export class LiveCall {
             ears.close();
             again();
           } else if (event.type === "transcript" || event.type === "transcript_end") {
+            const more = event.type === "transcript" && this.saysMore(event.id, event.text);
+            if (more) this.tellEnd(true);
             this.options.onEvent?.(event, "ears");
-            if (event.type === "transcript") this.hearing(event.id, event.text, !event.interim);
+            if (event.type === "transcript") this.hearing(event.id, event.text, !event.interim, more);
           }
         },
         onDrop: () => again(),
@@ -822,8 +828,8 @@ export class LiveCall {
   }
 
   /** All that was heard so far of one stretch of talk; it replaces what was written for it before. */
-  private hearing(id: string, text: string, over: boolean): void {
-    if (this.saysMore(id, text)) {
+  private hearing(id: string, text: string, over: boolean, more: boolean): void {
+    if (more) {
       this.held?.heardWords();
       this.personWords();
     }
@@ -944,6 +950,7 @@ export class LiveCall {
   private onEvent(event: LiveEvent): void {
     if (this.ears && (event.type === "transcript" || event.type === "transcript_end") && event.who === "person") return;
     const held = this.isHeld();
+    if (held && event.type === "transcript" && event.who === "person" && !event.interim) this.tellEnd(true);
     // The host hears of a held voice as it plays, and of a reply's end once (tellEnd).
     if (!held || (event.type !== "turn_complete" && event.type !== "remote_voice")) this.options.onEvent?.(event, "voice");
     if (held && ((event.type === "audio" && rmsOf(event.pcm) >= AUDIBLE_RMS) || event.type === "tool_calls" || (event.type === "transcript" && event.who === "agent"))) this.endOwed = true;

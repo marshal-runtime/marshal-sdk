@@ -637,6 +637,29 @@ for (const [how, before] of [["came faster than it plays", 0], ["was held back b
     it.done();
   });
 
+test("a reply whose end the line has not told yet is over when they say something new, before their words, and after a while of quiet", async () => {
+  const seen: string[] = [];
+  const it = await startCall(true, undefined, undefined, (event) => void ((event.type === "turn_complete" || (event.type === "transcript" && event.who === "person")) && seen.push(event.type)));
+  await it.go(1_000);
+  it.words("model", "Paris.");
+  await it.go(1_000, { voice: true });
+  await it.go(2_000);
+  assert.deepEqual(seen, []);
+  it.words("user", "How many days are there in a week?");
+  assert.deepEqual(seen, ["turn_complete", "transcript"]);
+  await it.go(2_000);
+  it.words("model", "Seven.");
+  await it.go(1_000, { voice: true });
+  await it.go(4_000);
+  assert.equal(seen.length, 2);
+  await it.go(2_000);
+  assert.deepEqual(seen, ["turn_complete", "transcript", "turn_complete"]);
+  it.over();
+  await it.go(2_000);
+  assert.equal(seen.length, 3, "told once, also when the line says it late");
+  it.done();
+});
+
 test("the host is told of the end of a reply once: not in a pause of it, not while a tool of it runs, and not before what is held has played", async () => {
   const seen: string[] = [];
   const it = await startCall(true, undefined, undefined, ({ type }) => void ((type === "turn_complete" || type === "remote_voice") && seen.push(type)));
