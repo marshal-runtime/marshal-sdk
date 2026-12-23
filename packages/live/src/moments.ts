@@ -7,7 +7,7 @@
 export const NEWS_QUIET_MS = 3_000;
 /** After the agent's own turn the floor is the person's: with 3 s here, news went in while the person was about to answer, and the agent answered its own question. */
 export const NEWS_AFTER_AGENT_MS = 8_000;
-/** On a call that never falls quiet it still gets through: after this long a moment without the agent's voice or a tool is enough, and after NEWS_LAST_MS one without the person's. Never while they talk or wait for an answer. */
+/** On a call that never falls quiet it still gets through: after this long a moment without the agent's voice or a tool is enough, and after NEWS_LAST_MS one inside a turn that never closed. Never while they talk or wait for an answer, and never into a sentence of the agent's: that cuts it off. */
 export const NEWS_HOLD_MS = 45_000;
 export const NEWS_LAST_MS = 90_000;
 /** They heard this much of a piece of news before they spoke over it: a phrase, enough to know what it is about. */
@@ -43,6 +43,8 @@ export function newsMayGo(at: NewsMoment): boolean {
   const quietFor = at.now - Math.max(at.agentAt, at.personAt);
   const quiet = !at.agentTurn && !at.personTurn && quietFor >= (at.agentAt > at.personAt ? NEWS_AFTER_AGENT_MS : NEWS_QUIET_MS);
   const held = at.now - at.since;
+  // A line can say the voice fell quiet between two words of a sentence.
+  if (at.now - at.agentAt < SENTENCE_OVER_MS) return false;
   return quiet || (held > NEWS_HOLD_MS && !at.agentTurn) || held > NEWS_LAST_MS;
 }
 

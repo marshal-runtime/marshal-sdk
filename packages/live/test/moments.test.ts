@@ -12,6 +12,7 @@ type Message = Record<string, any>;
 async function startCall(protocol: "bidi" | "interactions", options: Partial<LiveCallOptions> = {}, audio: Partial<CallAudio> = {}) {
   mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_000_000 });
   const sent: Message[] = [];
+  const notes: string[] = [];
   const socket: LiveSocket = {
     readyState: 1,
     binaryType: "arraybuffer",
@@ -25,7 +26,7 @@ async function startCall(protocol: "bidi" | "interactions", options: Partial<Liv
   const receive = (message: Message) => socket.onmessage?.({ data: JSON.stringify(message) } as MessageEvent);
   let mic: (pcm: Int16Array) => void = () => {};
   const ticket: LiveTicket = { protocol, model: "model", socketUrl: "wss://line.test", token: "t", interactionId: "i", inputRate: 16_000, outputRate: 24_000 };
-  const call = new LiveCall({ ticket: async () => ticket, audio: () => ({ start: async (onBlock) => void (mic = onBlock), play: () => {}, flush: () => {}, stop: () => {}, ...audio }), socket: () => socket, reopen: false, ...options });
+  const call = new LiveCall({ ticket: async () => ticket, audio: () => ({ start: async (onBlock) => void (mic = onBlock), play: () => {}, flush: () => {}, stop: () => {}, ...audio }), socket: () => socket, reopen: false, drawNote: (words) => (notes.push(words), null), ...options });
   const started = call.start();
   await flush();
   socket.onopen?.({} as Event);
@@ -36,7 +37,8 @@ async function startCall(protocol: "bidi" | "interactions", options: Partial<Liv
   return {
     call,
     receive,
-    told: () => sent.flatMap((message) => message.clientContent?.turns?.[0]?.parts?.[0]?.text ?? []) as string[],
+    /** What the agent was told: in words on Bidi, on a card on Duplex. */
+    told: () => [...sent.flatMap((message) => message.clientContent?.turns?.[0]?.parts?.[0]?.text ?? []), ...notes] as string[],
     answers: () => sent.filter((message) => message.toolResponse || message.event_type === "function_result"),
     pass: (ms: number) => mock.timers.tick(ms),
     /** The microphone for this long: they speak, in syllables, or a sound without a break in it. */
@@ -434,3 +436,60 @@ test("a quiet line is the person's once the agent has finished; it is told only 
   assert.deepEqual(it.told(), ["QUIET agent", "QUIET person"]);
   it.done();
 });
+
+/** The agent on either line: a piece of the voice, a piece without a sound (a while after the last sound, the line takes it as quiet), and the end of the turn. */
+const voiceOf = (it: Awaited<ReturnType<typeof startCall>>, protocol: "bidi" | "interactions") => {
+  const piece = (data: string) => it.receive(protocol === "bidi" ? { serverContent: { modelTurn: { parts: [{ inlineData: { data } }] } } } : { event_type: "output.audio.append", data });
+  return {
+    voice: () => piece(loud),
+    gap: () => piece(Buffer.alloc(1_920).toString("base64")),
+    over: () => (protocol === "bidi" ? it.turnOver() : it.receive({ event_type: "interaction.status_update", status: "idle" })),
+  };
+};
+
+// A quiet piece between two words is reported as the voice falling quiet.
+for (const protocol of ["bidi", "interactions"] as const)
+  test(`news waits until the answer has been said, whatever gaps are in it (${protocol})`, async () => {
+    const it = await startCall(protocol);
+    const { voice, gap, over } = voiceOf(it, protocol);
+    voice();
+    over();
+    it.pass(6_000);
+    it.call.tellWhenQuiet("news");
+    it.call.tell("What do you see?", { person: true });
+    const before = it.told().length;
+    it.pass(800);
+    for (let piece = 0; piece < 6; piece += 1) {
+      voice();
+      it.pass(800);
+      gap();
+      it.pass(200);
+    }
+    assert.equal(it.told().length, before, "in the middle of his answer");
+    over();
+    it.pass(6_000);
+    assert.equal(it.told().length, before, "the floor is the person's");
+    it.pass(2_000);
+    assert.equal(it.told().at(-1), "news");
+    it.done();
+  });
+
+// The panel on staging, 2026-12-23: news that had waited 90 s went into the middle of his answer and cut it off.
+for (const protocol of ["bidi", "interactions"] as const)
+  test(`news that waited past every limit still does not go into a sentence (${protocol})`, async () => {
+    const it = await startCall(protocol);
+    const { voice, gap, over } = voiceOf(it, protocol);
+    voice();
+    it.call.tellWhenQuiet("news");
+    for (let second = 0; second < 100; second += 1) {
+      voice();
+      it.pass(800);
+      gap();
+      it.pass(200);
+    }
+    assert.deepEqual(it.told(), []);
+    over();
+    it.pass(1_600);
+    assert.deepEqual(it.told(), ["news"]);
+    it.done();
+  });
