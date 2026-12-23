@@ -73,6 +73,33 @@ describe("holding his voice while the owner speaks", () => {
     assert.ok(lastHeldAt < 35_000, String(lastHeldAt));
   });
 
+  for (const echo of [0, 0.03])
+    it(`is held for an owner speaking softly after a long tapping he talked over, which held him once (${echo} of his voice coming back)`, () => {
+      const tapping = (at: number) => (at >= 10_000 && at < 50_000 && at % 400 < 160 ? 0.05 : 0);
+      const hold = createVoiceHold();
+      const played: number[] = [];
+      const heldFrom: number[] = [];
+      let quietUntil = 0;
+      for (let at = BLOCK; at <= 53_000; at += BLOCK) {
+        const playedRms = at < quietUntil ? 0 : his(at);
+        const micRms = Math.hypot(0.0005, tapping(at), at >= 50_000 ? 0.5 * theirs(at) : 0, echo * (played.at(-2) ?? 0));
+        played.push(playedRms);
+        // Their first words are written down about a second after they begin.
+        if (at >= 50_900 && at % 400 === 0) hold.words(at);
+        if (hold.heard({ micRms, playedRms, at }, at)) {
+          if (at >= quietUntil) heldFrom.push(at);
+          quietUntil = at + WAITS_MS;
+        } else if (hold.wordless(at)) {
+          quietUntil = 0;
+          hold.over([]);
+        } else if (at >= quietUntil) hold.over([]);
+      }
+      assert.equal(heldFrom.length, 2, String(heldFrom));
+      assert.ok(heldFrom[0]! < 10_400, String(heldFrom[0]!));
+      assert.ok(heldFrom[1]! >= 50_900, String(heldFrom[1]!));
+      assert.ok(heldFrom[1]! <= 51_500, String(heldFrom[1]!));
+    });
+
   for (const room of [0.01, 0.03, 0.08])
     it(`is not held for a steady room of ${room}`, () => {
       assert.deepEqual(listen(20_000, { playing: his, room }).held, []);

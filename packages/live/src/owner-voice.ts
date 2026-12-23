@@ -24,7 +24,8 @@ const ROOM_SHARE = 0.2;
 const ECHO_MS = 10_000;
 /**
  * That time stands still once he has been quiet this long, so his echo is still known when he begins again. It runs on through a wait of his (hold-voice.ts, 2 s): when more
- * of his voice comes back than before (headphones off), he is quiet for himself again and again, and what was learned before has to go.
+ * of his voice comes back than before (headphones off), he is quiet for himself again and again, and what was learned before has to go. It stands still too while a sound
+ * that is not his own voice goes on: nothing can be learned under it, and with nothing known only an owner as loud as he is would be heard.
  */
 const ECHO_KEPT_AFTER_MS = 3_000;
 const ECHO_SHARE = 0.95;
@@ -126,6 +127,8 @@ export function createOwnerVoice(): (block: OwnerBlock) => OwnerHeard {
   let voiceLevel = 0;
   let last = 0;
   let ownerAt = Number.NEGATIVE_INFINITY;
+  /** The last block taken for the owner that does not rise and fall as his voice does. */
+  let notHisAt = Number.NEGATIVE_INFINITY;
 
   /** Whether the last second of the microphone is his own voice coming back. */
   const isEcho = (at: number): boolean => {
@@ -141,7 +144,7 @@ export function createOwnerVoice(): (block: OwnerBlock) => OwnerHeard {
 
   return ({ micRms, playedRms, at }) => {
     voiceLevel = Math.max(playedRms, voiceLevel * Math.exp((-VOICE_FALL_PER_S * Math.max(0, at - last)) / 1000));
-    if (at - voiceAt < ECHO_KEPT_AFTER_MS) echoClock += at - last;
+    if (at - voiceAt < ECHO_KEPT_AFTER_MS && at - notHisAt > ECHO_AFTER_OWNER_MS) echoClock += at - last;
     if (voiceLevel >= VOICE_MIN) voiceAt = at;
     last = at;
     const block = { at, mic: micRms, played: playedRms, owner: false };
@@ -150,8 +153,10 @@ export function createOwnerVoice(): (block: OwnerBlock) => OwnerHeard {
     const roomRms = shareOf(blocks.map((past) => past.mic), ROOM_SHARE);
     const loud = micRms >= Math.max(SPEAKING_MIN_RMS, STANDS_OUT * roomRms, STANDS_OUT * echo * voiceLevel);
     const noEcho = echoes.length >= ECHO_BLOCKS_MIN && micRms >= NO_ECHO * echo * voiceLevel;
-    block.owner = loud && (noEcho || !isEcho(at));
+    const likeHis = loud && isEcho(at);
+    block.owner = loud && (noEcho || !likeHis);
     if (block.owner) ownerAt = at;
+    if (block.owner && !likeHis) notHisAt = at;
     // The room's own sound is no echo of him, and neither are the quieter moments inside what the owner says.
     if (at - ownerAt > ECHO_AFTER_OWNER_MS && voiceLevel >= VOICE_MIN) echoes.push({ at: echoClock, share: Math.max(0, micRms - roomRms) / voiceLevel });
     echoes = echoes.filter((past) => echoClock - past.at < ECHO_MS);
