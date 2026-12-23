@@ -467,6 +467,54 @@ test("a cough is not what they say because the ears write their earlier words ag
   }
 });
 
+// The set-up call had this gap too (zygstinct #4655): once the ears are up the model's own words are not used, and they had not heard what was said before.
+test("what was said before the ears are up, or while they are away, goes to them first", async () => {
+  const real = globalThis.WebSocket;
+  const lines: { heard: number[]; onopen?: (event: unknown) => void; onmessage?: (event: unknown) => void; onclose?: (event: unknown) => void }[] = [];
+  globalThis.WebSocket = class {
+    readyState = 1;
+    heard: number[] = [];
+    constructor() {
+      lines.push(this as (typeof lines)[number]);
+    }
+    send(data: string) {
+      const pcm = JSON.parse(data).realtimeInput?.audio?.data;
+      if (pcm) this.heard.push(Buffer.from(pcm, "base64").readInt16LE(0));
+    }
+    close() {}
+  } as unknown as typeof WebSocket;
+  const up = async (line: (typeof lines)[number]) => {
+    line.onopen?.({});
+    line.onmessage?.({ data: JSON.stringify({ setupComplete: {} }) });
+    await settle();
+  };
+  try {
+    const it = await startCall(true, undefined, undefined, undefined, true);
+    const says = async (from: number, to: number) => {
+      for (let block = from; block <= to; block += 1) {
+        it.hear(sound(block, 1_600));
+        await it.tick(100);
+      }
+    };
+    const to = (from: number, last: number) => Array.from({ length: last - from + 1 }, (_, at) => from + at);
+    await says(1, 120);
+    await up(lines[0]!);
+    assert.deepEqual(lines[0]!.heard, to(21, 120), "the last 10 s, in order");
+    await says(121, 122);
+    assert.deepEqual(lines[0]!.heard.slice(-2), [121, 122], "then as it comes");
+    lines[0]!.onclose?.({ code: 1006, reason: "" });
+    await says(123, 172);
+    it.words("user", " word");
+    await says(173, 174);
+    assert.equal(lines.length, 2, "they are opened again");
+    await up(lines[1]!);
+    assert.deepEqual(lines[1]!.heard, to(143, 174), "what the model wrote down is left out, except its last 3 s");
+    it.done();
+  } finally {
+    globalThis.WebSocket = real;
+  }
+});
+
 // Real calls on the site, 2026-12-23: with clicks in the microphone the answers began about 3.5 s after the question, not 2 s.
 test("a click in their quiet does not start the wait again, a sound as long as a word does", async () => {
   for (const [ms, begins] of [[40, 2_000], [800, 3_800]] as const) {

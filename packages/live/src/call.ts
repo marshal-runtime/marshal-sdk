@@ -194,6 +194,10 @@ const POINTED_TEXT = 400;
 const MAX_FAILED_REOPENS = 3;
 /** Ears that dropped sooner than this never really worked. */
 const EARS_STEADY_MS = 10_000;
+/** The most of the person's sound that is kept for ears that are not up yet. */
+const EARS_KEPT_MS = 10_000;
+/** The voice model writes words down up to this long after they were said. */
+const MODEL_WRITES_LATE_MS = 3_000;
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 /** A model's box, [top, left, bottom, right] from 0 to 1000, as shares of the view. */
@@ -228,6 +232,11 @@ export class LiveCall {
   private wordsFrom = "";
   /** The listen-only line. While it is open the person's words come from it, and the voice model's own version of them is not used. */
   private ears: Line | undefined;
+  /**
+   * What the person said while the ears are on their way, for them to hear first: once they are up the voice model's own version is not used, also of words said before.
+   * Not set when no ears are coming.
+   */
+  private forEars: { readonly at: number; readonly ms: number; readonly pcm: Int16Array }[] | undefined;
   /** Where on the screen the words the ears are writing down belong. */
   private caption: { id: string; line: string; before: string } | undefined;
   /** What the ears wrote last of the stretch of talk under way, and the longest they wrote of it. */
@@ -323,6 +332,7 @@ export class LiveCall {
     this.personWaits = this.quietTold = false;
     this.news = [];
     this.telling = undefined;
+    this.forEars = [];
     this.current = { ...IDLE, phase: "connecting" };
     this.emit();
     const audio = this.options.audio();
@@ -334,7 +344,7 @@ export class LiveCall {
         this.personVoice.mic(taken ?? pcm, this.ticket?.inputRate ?? 16_000, this.sounding() || Date.now() - this.agentHeardAt < SENTENCE_OVER_MS);
         if (this.ticket?.protocol === "interactions") this.held?.mic(taken ?? pcm);
         this.line?.audio(pcm);
-        this.ears?.audio(pcm);
+        this.toEars(pcm);
       });
       if (run !== this.run) return audio.stop();
       await this.open();
@@ -637,6 +647,7 @@ export class LiveCall {
     this.ticket = ticket;
     if (ticket.earsRefused) this.options.onProblem?.(new Error(`The call goes on without its ears: ${ticket.earsRefused}`));
     if (ticket.ears) void this.listen(ticket.ears, lineRun);
+    else this.forEars = undefined;
     const line = await openLine({
       ticket,
       createSocket: (url) => this.options.socket?.(url, audio) ?? (new WebSocket(url) as unknown as LiveSocket),
@@ -663,7 +674,8 @@ export class LiveCall {
       this.ears = undefined;
       const failed = Date.now() - openedAt < EARS_STEADY_MS ? failures + 1 : 0;
       if (error) this.options.onProblem?.(error);
-      if (failed < MAX_FAILED_REOPENS) void sleep(500 * failed).then(() => (lineRun === this.lineRun ? this.listen(ticket, lineRun, failed) : undefined));
+      this.forEars = failed < MAX_FAILED_REOPENS ? (this.forEars ?? []) : undefined;
+      if (this.forEars) void sleep(500 * failed).then(() => (lineRun === this.lineRun ? this.listen(ticket, lineRun, failed) : undefined));
     };
     try {
       const ears = await openLine({
@@ -683,9 +695,20 @@ export class LiveCall {
       });
       if (lineRun !== this.lineRun) return ears.close();
       this.ears = ears;
+      const before = this.forEars ?? [];
+      this.forEars = undefined;
+      for (const { pcm } of before) ears.audio(pcm);
     } catch (error) {
       again(error);
     }
+  }
+
+  private toEars(pcm: Int16Array): void {
+    if (this.ears) return this.ears.audio(pcm);
+    if (!this.forEars) return;
+    this.forEars.push({ at: Date.now(), ms: (pcm.length / (this.ticket?.inputRate ?? 16_000)) * 1_000, pcm });
+    let kept = this.forEars.reduce((total, block) => total + block.ms, 0);
+    while (kept > EARS_KEPT_MS) kept -= this.forEars.shift()!.ms;
   }
 
   /** All that was heard so far of one stretch of talk; it replaces what was written for it before. */
@@ -720,6 +743,7 @@ export class LiveCall {
     this.lineRun += 1;
     this.ears?.close();
     this.ears = undefined;
+    this.forEars = [];
     this.caption = undefined;
     this.line?.close();
     this.line = undefined;
@@ -828,6 +852,8 @@ export class LiveCall {
       case "transcript":
         if (event.interim) return;
         if (event.who === "person") {
+          // Written down already, except its last seconds: a few words may come twice, none is lost.
+          this.forEars = this.forEars?.filter((block) => block.at >= Date.now() - MODEL_WRITES_LATE_MS);
           this.personWords();
           this.turnOver?.heard(event.text);
           this.reflex?.hear(event.text);
