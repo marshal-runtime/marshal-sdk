@@ -409,3 +409,28 @@ test("a sound with no words does not keep news for ever", async () => {
   assert.deepEqual(it.told(), ["news"]);
   it.done();
 });
+
+test("a quiet line is the person's once the agent has finished; it is told only when it owes a turn", async () => {
+  const it = await startCall("bidi", { onQuietLine: ({ last }) => `QUIET ${last}`, otherTool: async () => ({ ok: true }) });
+  it.pass(400);
+  it.voice();
+  it.pass(400);
+  it.turnOver();
+  it.pass(40_000);
+  assert.deepEqual(it.told(), [], "it finished what it said");
+  // A tool called inside a sentence cuts it off, and the turn closes all the same.
+  it.voice();
+  it.receive({ toolCall: { functionCalls: [{ id: "1", name: "look", args: {} }] } });
+  await flush();
+  it.pass(1_300);
+  it.turnOver();
+  it.pass(8_400);
+  assert.deepEqual(it.told(), ["QUIET agent"]);
+  it.voice();
+  it.pass(400);
+  it.turnOver();
+  it.heard("And the ads?");
+  it.pass(8_400);
+  assert.deepEqual(it.told(), ["QUIET agent", "QUIET person"]);
+  it.done();
+});

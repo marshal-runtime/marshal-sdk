@@ -119,7 +119,7 @@ export interface LiveCallOptions {
   readonly unheardWords?: (said: string) => string;
   /** The person is asked something outside the talk (a yes to a press): news waits as it does for their words. */
   readonly personAsked?: () => boolean;
-  /** Nobody spoke for a while and nothing is running: what to tell the agent, once until something moves. A model that calls a tool inside its own sentence often neither finishes it nor takes another turn. */
+  /** Nobody spoke for a while, nothing is running, and the agent owes a turn: what to tell it, once until something moves. A model that calls a tool inside its own sentence often neither finishes it nor takes another turn. */
   readonly onQuietLine?: (quiet: QuietLine) => string | undefined;
   /**
    * On an Interactions line: how long the model waits for this tool before it is told that it runs. Kept waiting, that model fills the time with talk. The tool
@@ -463,6 +463,8 @@ export class LiveCall {
       if (!this.agentTurnOpen) return;
     }
     if (!this.options.onQuietLine || this.quietTold || sounding || working) return;
+    // Its turn closed, and nothing was said or handed to it since it was heard: it has finished, and the quiet is the person's. Told now, it would fill it.
+    if (!this.agentTurnOpen && this.agentHeardAt > Math.max(this.askedAt, this.movedAt)) return;
     const quietFor = now - Math.max(agentAt, personAt, this.movedAt);
     if (quietFor < LINE_QUIET_MS[this.ticket?.protocol === "interactions" ? "interactions" : "bidi"]) return;
     this.quietTold = true;
