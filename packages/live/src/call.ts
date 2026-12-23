@@ -217,6 +217,8 @@ export class LiveCall {
   private quietTold = false;
   private news: string[] = [];
   private newsSince = 0;
+  /** News it was given and has not finished telling: a line that drops now takes it along, so the next line is given it again. */
+  private telling: { readonly news: readonly string[]; readonly at: number } | undefined;
   private moments: ReturnType<typeof setInterval> | undefined;
   private answersSince = 0;
   private answersTimer: ReturnType<typeof setTimeout> | undefined;
@@ -263,6 +265,7 @@ export class LiveCall {
     this.soundAt = this.agentAt = this.personAt = this.movedAt = 0;
     this.personWaits = this.quietTold = false;
     this.news = [];
+    this.telling = undefined;
     this.current = { ...IDLE, phase: "connecting" };
     this.emit();
     const audio = this.options.audio();
@@ -360,6 +363,7 @@ export class LiveCall {
   /** The agent's turn is over: what the person said before it has been answered, unless a tool still works on it. */
   private agentDone(): void {
     this.agentTurnOpen = false;
+    if (this.telling && this.agentAt > this.telling.at) this.telling = undefined;
     if (!this.running.size) this.personWaits = false;
   }
 
@@ -377,6 +381,7 @@ export class LiveCall {
       const personTurn = (this.personWaits && now - personAt < PERSON_WAITS_MS) || (this.options.personAsked?.() ?? false);
       if (newsMayGo({ now, agentTurn: working || this.agentTurnOpen || sounding, personTurn, agentAt: Math.max(agentAt, this.movedAt), personAt, since: this.newsSince })) {
         const news = this.news.splice(0);
+        this.telling = { news, at: now };
         return this.tell((this.options.newsWords ?? inOneGo)(news));
       }
       // Held behind a turn that never closed, it would wait as long as the line does.
@@ -606,6 +611,11 @@ export class LiveCall {
     this.set({ phase: "reconnecting", speaking: false });
     this.closeLine();
     this.audio?.flush();
+    if (this.telling) {
+      if (!this.news.length) this.newsSince = Date.now();
+      this.news.unshift(...this.telling.news);
+      this.telling = undefined;
+    }
     for (let failures = 0; ; ) {
       try {
         await this.open(this.current.lines.slice(-CARRY_LINES));
@@ -630,6 +640,7 @@ export class LiveCall {
     this.run += 1;
     clearInterval(this.moments);
     this.news = [];
+    this.telling = undefined;
     this.closeEyes();
     this.stopWork();
     this.closeLine();

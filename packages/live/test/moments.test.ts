@@ -41,6 +41,13 @@ async function startCall(protocol: "bidi" | "interactions", options: Partial<Liv
     heard: (text: string) => receive({ serverContent: { inputTranscription: { text } } }),
     voice: () => receive({ serverContent: { modelTurn: { parts: [{ inlineData: { data: loud } }] } } }),
     turnOver: () => receive({ serverContent: { turnComplete: true } }),
+    drop: async () => {
+      socket.onclose?.({ code: 1006, reason: "" } as CloseEvent);
+      await flush();
+      socket.onopen?.({} as Event);
+      receive({ setupComplete: {} });
+      await flush();
+    },
     done: () => {
       call.end();
       mock.timers.reset();
@@ -231,5 +238,30 @@ test("a Duplex line is quiet after 20 s, not 8", async () => {
   assert.deepEqual(notes, []);
   it.pass(1_600);
   assert.deepEqual(notes, ["QUIET"]);
+  it.done();
+});
+
+test("news a dropped line cut off is told again on the next line, and news that was told is not", async () => {
+  const it = await startCall("bidi", { reopen: true });
+  it.voice();
+  it.turnOver();
+  it.call.tellWhenQuiet("news");
+  it.pass(8_400);
+  assert.deepEqual(it.told(), ["news"]);
+  it.voice();
+  await it.drop();
+  assert.equal(it.call.getState().phase, "live");
+  it.voice();
+  it.turnOver();
+  it.pass(8_400);
+  assert.deepEqual(it.told(), ["news", "news"]);
+  it.pass(400);
+  it.voice();
+  it.turnOver();
+  await it.drop();
+  it.voice();
+  it.turnOver();
+  it.pass(20_000);
+  assert.deepEqual(it.told(), ["news", "news"]);
   it.done();
 });
