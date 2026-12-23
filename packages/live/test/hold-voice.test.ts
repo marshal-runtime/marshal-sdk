@@ -240,6 +240,36 @@ test("blocks a little longer than a slice leave no sliver that is loud by chance
   it.done();
 });
 
+test("a line that tells of its interruptions itself is left as it was", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_000_000 });
+  const played: number[] = [];
+  let mic: (pcm: Int16Array) => void = () => {};
+  const socket: LiveSocket = { readyState: 1, binaryType: "arraybuffer", onopen: null, onmessage: null, onclose: null, onerror: null, send: () => {}, close: () => {} };
+  const receive = (message: Message) => socket.onmessage?.({ data: JSON.stringify(message) } as MessageEvent);
+  const call = new LiveCall({
+    ticket: async () => ({ protocol: "bidi", model: "model", socketUrl: "wss://line.test", token: "t", inputRate: 16_000, outputRate: 24_000 }),
+    audio: () => ({ start: async (onBlock) => void (mic = onBlock), play: () => void played.push(Date.now()), flush: () => {}, stop: () => {} }),
+    socket: () => socket,
+    reopen: false,
+    notOverThem: true,
+  });
+  const started = call.start();
+  await settle();
+  socket.onopen?.({} as Event);
+  receive({ setupComplete: {} });
+  await started;
+  for (let block = 0; block < 25; block += 1) mic(sound(0, 640));
+  for (let block = 0; block < 10; block += 1) {
+    mic(sound(6_000, 640));
+    receive({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: VOICE } }] } } });
+    await settle();
+    mock.timers.tick(40);
+  }
+  assert.equal(played.length, 10);
+  call.end();
+  mock.timers.reset();
+});
+
 test("single knocks without words do not hold it for ever", async () => {
   const it = await startCall();
   await it.go(2_000);

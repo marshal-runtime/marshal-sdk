@@ -103,8 +103,8 @@ export interface LiveCallOptions {
   readonly newsWords?: (news: readonly string[]) => string;
   /**
    * While the person speaks, and until they have been quiet for a while, the agent's voice is held (hold-voice.ts): after a short word it goes on from the same place,
-   * after more only what answers all of it is played. onEvent then has the voice as it is heard, and the agent is told what they did not hear. Not for a voice that
-   * arrives as a media track.
+   * after more only what answers all of it is played. onEvent then has the voice as it is heard, and the agent is told what they did not hear. Only on an
+   * Interactions line, which sends no event when it is interrupted; not for a voice that arrives as a media track.
    */
   readonly notOverThem?: boolean;
   /** How the agent is told that these words of its own were not played. */
@@ -298,7 +298,7 @@ export class LiveCall {
       // The microphone first: its prompt can take a while, and a ticket is short-lived.
       await audio.start((pcm, taken) => {
         if (this.current.muted) return;
-        this.held?.mic(taken ?? pcm);
+        if (this.ticket?.protocol === "interactions") this.held?.mic(taken ?? pcm);
         this.line?.audio(pcm);
         this.ears?.audio(pcm);
       });
@@ -691,7 +691,7 @@ export class LiveCall {
 
   /** What comes over the voice line; the voice itself goes by whose turn it is, where the host asked for that. */
   private onLine(event: LiveEvent): void {
-    if (!this.held) return this.onEvent(event);
+    if (!this.held || this.ticket?.protocol !== "interactions") return this.onEvent(event);
     if (event.type === "transcript" && event.who === "person") this.held.heardWords();
     if (event.type === "audio" || ((event.type === "transcript" || event.type === "transcript_end") && event.who === "agent")) this.held.voice(event);
     else this.onEvent(event);
