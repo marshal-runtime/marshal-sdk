@@ -5,7 +5,7 @@
 import { HeldVoice } from "./hold-voice.js";
 import { Hands, type HandsOptions, type HandsStep } from "./hands.js";
 import { FRAME_GAP_MS, openLine, type DrawNote, type Line, type LiveSocket } from "./line.js";
-import { answersWaitMs, LINE_QUIET_MS, newsMayGo, PERSON_WAITS_MS, SENTENCE_OVER_MS, type QuietLine } from "./moments.js";
+import { answersWaitMs, LINE_QUIET_MS, NEWS_HEARD_MS, newsMayGo, PERSON_WAITS_MS, SENTENCE_OVER_MS, type QuietLine } from "./moments.js";
 import { AUDIBLE_RMS, rmsOf } from "./pcm.js";
 import { PersonVoice } from "./person-voice.js";
 import { Reflex, type ReflexOptions } from "./reflex.js";
@@ -247,7 +247,9 @@ export class LiveCall {
   private news: string[] = [];
   private newsSince = 0;
   /** News it was given and has not finished telling: a line that drops now takes it along, so the next line is given it again. */
-  private telling: { readonly news: readonly string[]; readonly at: number } | undefined;
+  private telling: { readonly news: readonly string[]; readonly at: number; heardMs: number; lostMs: number } | undefined;
+  /** News that was cut short and told again: it is once, or a person who talks a lot hears it over and over. */
+  private toldAgain = new Set<string>();
   private moments: ReturnType<typeof setInterval> | undefined;
   private answersSince = 0;
   private answersTimer: ReturnType<typeof setTimeout> | undefined;
@@ -274,7 +276,8 @@ export class LiveCall {
     if (options.notOverThem)
       this.held = new HeldVoice({
         deliver: (event) => this.onEvent(event),
-        onUnheard: (said) => {
+        onUnheard: (said, ms) => {
+          this.newsUnheard(ms);
           if (said) this.tell(options.unheardWords?.(said) ?? notHeard(said), { turn: false });
         },
         flush: () => this.audio?.flush(),
@@ -419,6 +422,11 @@ export class LiveCall {
     this.personSpoke(Date.now() - at < WORDS_LATE_MAX_MS ? at : Date.now());
   }
 
+  /** Its voice waits here while they speak (hold-voice.ts), so it is heard later than it comes. */
+  private isHeld(): boolean {
+    return this.held !== undefined && this.ticket?.protocol === "interactions";
+  }
+
   private sounding(): boolean {
     // Only an Interactions line says when its voice falls quiet; a Bidi turn can end on a loud word.
     // A page can still owe sound that was handed on to it: it opens its speakers only once the microphone's prompt is answered.
@@ -447,6 +455,8 @@ export class LiveCall {
         this.news.unshift(...news);
       }
     }
+    // The answer was held, so its turn closed before anyone heard it: it is given once it has played.
+    if (this.isHeld() && !sounding && !this.agentTurnOpen) this.agentDone();
     const working = this.running.size > 0 || this.answers.length > 0;
     const { agentAt } = this;
     const personAt = Math.max(this.personAt, this.personVoice.at);
@@ -472,8 +482,20 @@ export class LiveCall {
     if (words) this.tell(words);
   }
 
+  /** This much of the voice was dropped because they spoke. News they heard next to nothing of is news still: what is said from here on answers them. */
+  private newsUnheard(ms: number): void {
+    const { telling } = this;
+    if (!telling) return;
+    telling.lostMs += ms;
+    if (telling.heardMs >= NEWS_HEARD_MS || telling.lostMs <= telling.heardMs || telling.news.every((item) => this.toldAgain.has(item))) return;
+    for (const item of telling.news) this.toldAgain.add(item);
+    this.telling = undefined;
+    if (!this.news.length) this.newsSince = Date.now();
+    this.news.unshift(...telling.news);
+  }
+
   private tellNews(news: readonly string[]): void {
-    this.telling = { news, at: Date.now() };
+    this.telling = { news, at: Date.now(), heardMs: 0, lostMs: 0 };
     this.tell((this.options.newsWords ?? inOneGo)(news));
   }
 
@@ -744,7 +766,7 @@ export class LiveCall {
 
   /** What comes over the voice line; the voice itself goes by whose turn it is, where the host asked for that. */
   private onLine(event: LiveEvent): void {
-    if (!this.held || this.ticket?.protocol !== "interactions") return this.onEvent(event);
+    if (!this.held || !this.isHeld()) return this.onEvent(event);
     if (event.type === "transcript" && event.who === "person") this.held.heardWords();
     if (event.type === "audio" || ((event.type === "transcript" || event.type === "transcript_end") && event.who === "agent")) this.held.voice(event);
     else this.onEvent(event);
@@ -755,15 +777,19 @@ export class LiveCall {
     this.options.onEvent?.(event, "voice");
     switch (event.type) {
       case "audio":
-        this.agentTurnOpen = true;
+        // A voice that was held plays after the line closed its turn, and does not open it again: there the line says when it speaks (remote_voice).
+        if (!this.isHeld()) this.agentTurnOpen = true;
         this.soundAt = this.agentAt = Date.now();
-        if (rmsOf(event.pcm) >= AUDIBLE_RMS) this.agentHeardAt = this.soundAt;
+        if (rmsOf(event.pcm) >= AUDIBLE_RMS) {
+          this.agentHeardAt = this.soundAt;
+          if (this.telling) this.telling.heardMs += (event.pcm.byteLength / 2 / (this.ticket?.outputRate ?? 24_000)) * 1_000;
+        }
         this.audio?.play(event.pcm, this.ticket?.outputRate ?? 24_000);
         return;
       case "remote_voice":
         this.soundAt = this.agentAt = Date.now();
         // Told of a voice that is held, before anyone hears it: there its sound says when it is heard.
-        if (event.speaking && !(this.held && this.ticket?.protocol === "interactions")) this.agentHeardAt = this.soundAt;
+        if (event.speaking && !this.isHeld()) this.agentHeardAt = this.soundAt;
         if (event.speaking) this.agentTurnOpen = true;
         else if (this.ticket?.protocol === "interactions") this.agentDone();
         this.set({ speaking: event.speaking });

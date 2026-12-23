@@ -106,6 +106,8 @@ export interface VoiceHold {
   arrived(piece: HisSound): boolean;
   /** While they still speak: what may yet be said. The rest will not be, whatever they do. */
   mayStill(held: readonly HisSound[], now: number): HisSound[];
+  /** A sound is under way that is too short yet to be them: whether they speak again is known in a moment, and until then he does not begin. */
+  mayBegin(now: number): boolean;
   /** While he is held: when this hold began, and when they last sounded. */
   now(): { readonly since: number; readonly ownerAt: number } | null;
   /** They have been quiet long enough: hands back what he still says. */
@@ -188,6 +190,9 @@ export function createVoiceHold(): VoiceHold {
       holding = false;
       return true;
     },
+    mayBegin(now) {
+      return now - soundAt < WORD_MS && (sounds.at(-1)?.ms ?? WORD_MS) < WORD_MS;
+    },
     now() {
       return holding ? { since: heldFrom, ownerAt } : null;
     },
@@ -208,6 +213,8 @@ export function createVoiceHold(): VoiceHold {
 
 /** How much of his sound is handed on ahead of the speakers: what is further ahead can still be held. */
 const AHEAD_MS = 250;
+/** While it is not clear yet whether they speak again, it is looked at this often. */
+const LOOK_AGAIN_MS = 40;
 /** His words come this long before their sound. */
 const WORDS_EARLY_MS = 230;
 /** Words shown longer ago than this belong to sound that has played. */
@@ -220,8 +227,8 @@ export interface HeldVoiceOptions {
   readonly deliver: (event: VoiceEvent) => void;
   /** Silences what was delivered and has not played. */
   readonly flush: () => void;
-  /** What they did not hear, as far as its words came. */
-  readonly onUnheard?: (words: string) => void;
+  /** What they did not hear: its words as far as they came, and how long it was. */
+  readonly onUnheard?: (words: string, ms: number) => void;
   readonly inputRate: () => number;
   readonly outputRate: () => number;
 }
@@ -340,7 +347,7 @@ export class HeldVoice {
 
   private waitMore(ms: number): void {
     clearTimeout(this.heldTimer);
-    this.heldTimer = setTimeout(() => this.goOn(), ms);
+    this.heldTimer = setTimeout(() => (this.hold.mayBegin(Date.now()) ? this.waitMore(LOOK_AGAIN_MS) : this.goOn()), ms);
   }
 
   private goOn(left = this.hold.over(this.pending)): void {
@@ -364,6 +371,6 @@ export class HeldVoice {
     const lost = this.words.filter(({ at, shown }) => near(dropped, at) < near(left, at) && near(dropped, at) <= (shown ? WORDS_EARLY_MS / 2 : WORDS_KEPT_MS));
     this.words = this.words.filter((word) => !lost.includes(word));
     const said = lost.map(({ event }) => (event.type === "transcript" ? event.text : "")).join("").trim();
-    if (said) this.options.onUnheard?.(said);
+    this.options.onUnheard?.(said, dropped.reduce((sum, { ms }) => sum + ms, 0));
   }
 }

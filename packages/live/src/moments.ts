@@ -10,6 +10,8 @@ export const NEWS_AFTER_AGENT_MS = 8_000;
 /** On a call that never falls quiet it still gets through: after this long a moment without the agent's voice or a tool is enough, and after NEWS_LAST_MS one without the person's. Never while they talk or wait for an answer. */
 export const NEWS_HOLD_MS = 45_000;
 export const NEWS_LAST_MS = 90_000;
+/** They heard this much of a piece of news before they spoke over it: a phrase, enough to know what it is about. */
+export const NEWS_HEARD_MS = 2_000;
 /** The person's words wait on the agent for this long; after it they are not going to be answered. */
 export const PERSON_WAITS_MS = 20_000;
 /** This long with nothing said, playing, running or held is a line that went quiet. An Interactions model takes a quiet talk up by itself, so there it is longer. */

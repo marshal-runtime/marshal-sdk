@@ -462,3 +462,39 @@ test("in a call, a click while it waits loses no answer, and a cough over it onl
   assert.deepEqual(cough.notes, []);
   cough.done();
 });
+
+// Real calls, 2026-12-23: in 7 of 8 pauses of 1.8 s it made a sound of about 20 ms just as they went on, since the first 120 ms of a voice are not one yet.
+test("in a pause that ends just before the wait does, nothing is played as they go on, not even a moment", async () => {
+  // From 1.96 s on the wait is over before anything of theirs has come in.
+  for (const pause of [1_840, 1_880, 1_920]) {
+    const it = await startCall();
+    await it.go(3_000, { talks: true });
+    await it.go(pause - 800);
+    it.words("model", "Got it.");
+    await it.go(800, { voice: true });
+    await it.go(3_000, { talks: true, voice: true });
+    assert.deepEqual(it.played, [], `a pause of ${pause} ms`);
+    it.done();
+  }
+});
+
+// The site's own rule had this fault (zygstinct #4627): the answer to what they said counted as the news being told.
+test("news they talked over is told again, though the answer to them was heard; news they heard most of is not", async () => {
+  for (const [heardMs, times] of [[0, 2], [400, 2], [3_000, 1]] as const) {
+    const it = await startCall();
+    await it.go(9_000);
+    it.call.tellWhenQuiet("The report is ready.");
+    const told = () => it.notes.filter((note) => note.includes("The report is ready.")).length;
+    await it.go(1_000);
+    assert.equal(told(), 1);
+    if (heardMs) await it.go(heardMs, { voice: true });
+    await it.go(1_000, { talks: true });
+    await it.go(1_000, { talks: true, voice: true });
+    // The answer begins at once, before the wait is over and anything is dropped.
+    await it.go(400);
+    await it.go(3_000, { voice: true });
+    await it.go(14_000);
+    assert.equal(told(), times, `${heardMs} ms of it heard`);
+    it.done();
+  }
+});
