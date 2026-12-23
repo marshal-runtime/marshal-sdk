@@ -7,8 +7,8 @@
  * What he does after that depends on how much they said. A short word and then quiet: he goes on from the very place he stopped. More than that: what he was
  * saying, and what he said into the middle of theirs, is dropped, and what he says to all of it is played.
  *
- * A sound is taken for theirs at once, but not for long: while they speak, new words of theirs keep being written down. A clatter has none, so he goes on, and from
- * then on only new words show that they speak. On loudness alone a clatter held back every answer (12 of 12 in real calls, 2026-12-23). What was said is never read.
+ * A sound is taken for theirs at once, but not for long: while they speak, new words of theirs keep being written down. A clatter has none, so he goes on, and until
+ * it has been quiet for a while only new words show that they speak. On loudness alone a clatter held back every answer (12 of 12 in real calls, 2026-12-23). What was said is never read.
  *
  * It holds sound that comes over the line. A voice that arrives as a media track (WebRTC) can't be held and played later, so it passes as it is.
  */
@@ -30,12 +30,15 @@ export const BEGAN_WITH_MS = 400;
 const PHRASE_GAP_MS = 200;
 /** His sound this quiet is none. */
 const HIS_QUIET_RMS = 0.003;
-/** He went on this long into one sound of the microphone: it is the room (a television, a street), and he plays on until it stops. The owner was talked over for 3.4 s at most. */
-export const ROOM_AFTER_MS = 5_000;
+/**
+ * He went on this long into one sound of the microphone: it is the room (a television, a street), and he plays on until it stops. Into what an owner said he has
+ * gone on for up to 5.2 s (real calls, 2026-12-23), and at 5 s he was let go while they were still finishing.
+ */
+export const ROOM_AFTER_MS = 8_000;
 /** The room's sound has stopped once it was quiet this long. */
 const ROOM_OVER_MS = 700;
 /** While they talk new words come at least this often (gaps of up to 1.05 s, measured 2026-12-23), and the first ones sooner after their first sound. */
-const WORDLESS_MS = 1_600;
+export const WORDLESS_MS = 1_600;
 /** Sounds further apart than this are not one: after a pause of theirs the wait for words begins again. */
 const SOUND_GAP_MS = 700;
 /** Single sounds that keep coming without a word for this long are not them either. */
@@ -100,7 +103,7 @@ export function createVoiceHold(): VoiceHold {
   /** When the sound that goes on now began. */
   let soundFrom = 0;
   let wordsAt = Number.NEGATIVE_INFINITY;
-  /** Sounds here have no words: only new words show that they speak. */
+  /** Sounds here have no words: until it has been quiet for a while, only new words show that they speak. */
   let noise = false;
   let stretch: { from: number; last: number } | null = null;
   return {
@@ -109,6 +112,7 @@ export function createVoiceHold(): VoiceHold {
       const step = block.at - blockAt;
       blockAt = block.at;
       if (room && quietMs > ROOM_OVER_MS) room = false;
+      if (noise && quietMs >= WAITS_MS) noise = false;
       if (!owner || room || noise) return false;
       if (!holding) {
         if (spokeMs < WORD_MS) return false;

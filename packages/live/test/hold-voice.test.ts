@@ -151,6 +151,41 @@ test("in a clatter their next words still make it quiet", async () => {
   it.done();
 });
 
+test("once a clatter is over, their first sound makes it quiet again, before any word is written", async () => {
+  const it = await startCall();
+  await it.go(5_000, { room: (at) => (at % 200 < 80 ? 7_000 : 30) });
+  await it.go(2_400);
+  await it.go(1_000, { voice: true });
+  const flushes = it.flushed.length;
+  await it.go(240, { voice: true, talks: true });
+  assert.equal(it.flushed.length, flushes + 1);
+  it.done();
+});
+
+// A real call, 2026-12-23: they thought for 1.8 s and went on. No word had been written for longer than a clatter is given.
+test("they go on after a pause to think: it stays quiet, though their next words are not written yet", async () => {
+  const it = await startCall();
+  await it.go(3_000, { talks: true });
+  await it.go(1_800);
+  it.words("model", "Got it.");
+  await it.go(4_000, { talks: true, voice: true });
+  assert.deepEqual(it.played, []);
+  it.done();
+});
+
+// A real call, 2026-12-23: it talked for 5.2 s into what they said, was taken to talk over a television, and was let go before they were done.
+test("however long it talks into their words, none of it is played before they are done", async () => {
+  const it = await startCall();
+  await it.go(2_000, { talks: true });
+  it.words("model", "The weekly report is ready.");
+  await it.go(4_000, { talks: true, voice: true });
+  await it.go(880, { talks: true });
+  await it.go(1_200, { talks: true, voice: true });
+  await it.go(1_000, { talks: true });
+  assert.deepEqual(it.played, []);
+  it.done();
+});
+
 test("single knocks without words do not hold it for ever", async () => {
   const it = await startCall();
   await it.go(2_000);

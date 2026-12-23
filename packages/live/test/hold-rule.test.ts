@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { createVoiceHold, ROOM_AFTER_MS, SHORT_WORD_MS, stillToSay, type HisSound } from "../src/hold-voice.js";
+import { createVoiceHold, ROOM_AFTER_MS, SHORT_WORD_MS, stillToSay, WAITS_MS, WORDLESS_MS, type HisSound } from "../src/hold-voice.js";
 
 const BLOCK = 40;
 const syllables = (at: number, beat: number, loud: number) => loud * Math.max(0.05, Math.abs(Math.sin((at / beat) * Math.PI)));
@@ -71,6 +71,57 @@ describe("holding his voice while the owner speaks", () => {
     assert.ok(playsOnAt < 3_000 + ROOM_AFTER_MS + 200, String(playsOnAt));
     run(14_000, false, false);
     assert.equal(run(14_600, true, false), true);
+  });
+});
+
+describe("a sound with no words is not the owner", () => {
+  /** A knock of 160 ms every 400 ms. */
+  const knocks = (at: number) => (at % 400 < 160 ? 0.15 : 0.0005);
+  /** The microphone from 0 for so long, with `words` at these times: the blocks at which he is held, and when he goes on over the sound. */
+  function room(ms: number, sound: (at: number) => number, words: (at: number) => boolean) {
+    const hold = createVoiceHold();
+    const held: number[] = [];
+    const wentOn: number[] = [];
+    for (let at = BLOCK; at <= ms; at += BLOCK) {
+      if (words(at)) hold.words(at);
+      if (hold.heard({ micRms: sound(at), playedRms: 0, at }, at)) held.push(at);
+      if (hold.wordless(at)) {
+        wentOn.push(at);
+        hold.over([]);
+      }
+    }
+    return { held, wentOn };
+  }
+
+  it("holds him only until it is clear that a clatter has none, and not again while it lasts", () => {
+    const { held, wentOn } = room(20_000, knocks, () => false);
+    assert.equal(wentOn.length, 1);
+    assert.ok(wentOn[0]! <= held[0]! + WORDLESS_MS + 400);
+    assert.ok(held.at(-1)! <= wentOn[0]!);
+  });
+
+  it("holds him through all of what the owner says, however long, while their words keep coming", () => {
+    const { held, wentOn } = room(12_000, between(1_000, 12_000), (at) => at >= 2_000 && at % 1_000 === 0);
+    assert.deepEqual(wentOn, []);
+    assert.ok(held.at(-1)! > 11_800);
+  });
+
+  it("gives what they say after a pause as long to be written down as their first words", () => {
+    const parts = (at: number) => between(1_000, 1_400)(at) || between(2_900, 5_000)(at);
+    const { held, wentOn } = room(5_000, parts, (at) => at === 1_800 || (at >= 3_800 && at % 1_000 === 0));
+    assert.deepEqual(wentOn, []);
+    assert.ok(held.some((at) => at > 2_900 && at < 3_100));
+  });
+
+  it("waits out the whole quiet after a word that was never written down", () => {
+    assert.deepEqual(room(6_000, between(1_000, 1_300), () => false).wentOn, []);
+  });
+
+  it("listens again at once when words come over the clatter, and once it has been quiet", () => {
+    const over = room(9_000, (at) => Math.max(knocks(at), between(6_000, 9_000)(at)), (at) => at === 6_600);
+    assert.ok(over.held.find((at) => at > 5_000)! <= 6_800);
+    const after = room(12_000, (at) => (at < 6_000 ? knocks(at) : between(6_000 + WAITS_MS + 1_000, 12_000)(at) || 0.0005), () => false);
+    assert.ok(after.held.find((at) => at > 6_000)! <= 6_000 + WAITS_MS + 1_240);
   });
 });
 
