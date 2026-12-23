@@ -20,7 +20,7 @@ const VOICE_FALL_PER_S = 4;
 /** The room is what the microphone takes in its quieter fifth over this long: a voice has gaps, a fan has none. */
 const ROOM_MS = 3_000;
 const ROOM_SHARE = 0.2;
-/** His echo is learned over this long, near its loudest: an echo canceller lets more through now and then. */
+/** His echo is learned over the last this much of his voice, however long ago that was, near its loudest: an echo canceller lets more through now and then. */
 const ECHO_MS = 10_000;
 const ECHO_SHARE = 0.95;
 /** The echo is not learned this soon after the owner spoke. */
@@ -114,7 +114,7 @@ function alike(a: readonly number[], b: readonly number[]): number {
 /** Hands back what each block of the microphone says of the owner. */
 export function createOwnerVoice(): (block: OwnerBlock) => OwnerHeard {
   let blocks: { at: number; mic: number; played: number; owner: boolean }[] = [];
-  let echoes: { at: number; back: number }[] = [];
+  let echoes: number[] = [];
   let voiceLevel = 0;
   let last = 0;
   let ownerAt = Number.NEGATIVE_INFINITY;
@@ -136,16 +136,16 @@ export function createOwnerVoice(): (block: OwnerBlock) => OwnerHeard {
     last = at;
     const block = { at, mic: micRms, played: playedRms, owner: false };
     blocks = [...blocks.filter((past) => at - past.at < ROOM_MS), block];
-    echoes = echoes.filter((past) => at - past.at < ECHO_MS);
-    const echo = echoes.length < ECHO_BLOCKS_MIN ? 1 / STANDS_OUT : shareOf(echoes.map((past) => past.back), ECHO_SHARE);
+    const echo = echoes.length < ECHO_BLOCKS_MIN ? 1 / STANDS_OUT : shareOf(echoes, ECHO_SHARE);
     const roomRms = shareOf(blocks.map((past) => past.mic), ROOM_SHARE);
     const loud = micRms >= Math.max(SPEAKING_MIN_RMS, STANDS_OUT * roomRms, STANDS_OUT * echo * voiceLevel);
     const noEcho = echoes.length >= ECHO_BLOCKS_MIN && micRms >= NO_ECHO * echo * voiceLevel;
     block.owner = loud && (noEcho || !isEcho(at));
     if (block.owner) ownerAt = at;
     // The room's own sound is no echo of him, and neither are the quieter moments inside what the owner says.
-    if (at - ownerAt > ECHO_AFTER_OWNER_MS && voiceLevel >= VOICE_MIN) echoes.push({ at, back: Math.max(0, micRms - roomRms) / voiceLevel });
+    if (at - ownerAt > ECHO_AFTER_OWNER_MS && voiceLevel >= VOICE_MIN) echoes.push(Math.max(0, micRms - roomRms) / voiceLevel);
     const step = blocks.length > 1 ? at - blocks.at(-2)!.at : 0;
+    if (step > 0) echoes = echoes.slice(-Math.ceil(ECHO_MS / step));
     return { owner: block.owner, spokeMs: blocks.filter((past) => past.owner && at - past.at < TALK_WINDOW_MS).length * step, quietMs: at - ownerAt };
   };
 }

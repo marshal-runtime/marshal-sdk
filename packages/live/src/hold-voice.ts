@@ -106,7 +106,7 @@ export interface VoiceHold {
   arrived(piece: HisSound): boolean;
   /** While they still speak: what may yet be said. The rest will not be, whatever they do. */
   mayStill(held: readonly HisSound[], now: number): HisSound[];
-  /** A sound is under way that is too short yet to be them: whether they speak again is known in a moment, and until then he does not begin. */
+  /** False while a sound is under way that is too short yet to be them: whether they speak again is known in a moment, and until then he does not begin. */
   mayBegin(now: number): boolean;
   /** While he is held: when this hold began, and when they last sounded. */
   now(): { readonly since: number; readonly ownerAt: number } | null;
@@ -191,7 +191,7 @@ export function createVoiceHold(): VoiceHold {
       return true;
     },
     mayBegin(now) {
-      return now - soundAt < WORD_MS && (sounds.at(-1)?.ms ?? WORD_MS) < WORD_MS;
+      return now - soundAt >= WORD_MS || (sounds.at(-1)?.ms ?? WORD_MS) >= WORD_MS;
     },
     now() {
       return holding ? { since: heldFrom, ownerAt } : null;
@@ -347,7 +347,7 @@ export class HeldVoice {
 
   private waitMore(ms: number): void {
     clearTimeout(this.heldTimer);
-    this.heldTimer = setTimeout(() => (this.hold.mayBegin(Date.now()) ? this.waitMore(LOOK_AGAIN_MS) : this.goOn()), ms);
+    this.heldTimer = setTimeout(() => (this.hold.mayBegin(Date.now()) ? this.goOn() : this.waitMore(LOOK_AGAIN_MS)), ms);
   }
 
   private goOn(left = this.hold.over(this.pending)): void {

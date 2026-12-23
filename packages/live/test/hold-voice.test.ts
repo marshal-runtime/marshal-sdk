@@ -498,3 +498,26 @@ test("news they talked over is told again, though the answer to them was heard; 
     it.done();
   }
 });
+
+// Real calls, 2026-12-23: it told news after a quiet, they began to speak in the same moment, and it talked on over them for 0.8 to 1.6 s.
+test("when both begin after a long quiet it stops at once, as it does in the middle of a talk", async () => {
+  for (const quiet of [1_000, 15_000, 60_000])
+    for (const lead of [0, 240, 480]) {
+      const it = await startCall();
+      // Its voice comes ahead of the speakers, as it does over a line.
+      const ahead = () => {
+        for (let piece = 0; piece < 10; piece += 1) it.say();
+      };
+      ahead();
+      await it.go(3_000, { voice: true });
+      await it.go(quiet);
+      ahead();
+      await it.go(lead, { voice: true });
+      const from = it.now();
+      const flushes = it.flushed.length;
+      await it.go(1_000, { voice: true, talks: true });
+      const stopped = (it.flushed[flushes] ?? Infinity) - from;
+      assert.ok(stopped <= 160, `${quiet} ms of quiet, ${lead} ms into its words: it stopped after ${stopped} ms`);
+      it.done();
+    }
+});
