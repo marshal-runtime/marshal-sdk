@@ -1,0 +1,310 @@
+/**
+ * Marley's voice while the owner speaks, on a call whose sound is queued on this page (a WebSocket). Any speech of theirs, a "yeah" included, and he is quiet at
+ * once and listens; he speaks again only once they have been quiet for a while (Omer, 2026-12-23). The model (gemini-live-duplex-1) does neither: it talks on over
+ * them for a second and more, begins to speak in 22 of 48 pauses they make, and says "Mhm" as they talk; no wording and no setting of it changed that
+ * (measured 2026-12-23). So the page holds his sound: what he says into their words is not played.
+ *
+ * What he does after that depends on how much they said. A short word and then quiet: he goes on from the very place he stopped. More than that: what he was
+ * saying, and what he said into the middle of theirs, is dropped, and what he says to all of it is played.
+ *
+ * A sound is taken for theirs at once, but not for long: while they speak, new words of theirs keep being written down. A clatter has none, so he goes on, and from
+ * then on only new words show that they speak. On loudness alone a clatter held back every answer (12 of 12 in real calls, 2026-12-23). What was said is never read.
+ *
+ * It holds sound that comes over the line. A voice that arrives as a media track (WebRTC) can't be held and played later, so it passes as it is.
+ */
+
+import { rmsOf } from "./pcm.js";
+import type { LiveEvent } from "./wire.js";
+import { createOwnerVoice, WORD_MS, type OwnerBlock } from "./owner-voice.js";
+
+/**
+ * He waits for this much quiet of theirs. The model itself begins about 1.2 s into any quiet, a finished sentence and a pause to think alike, so this is what tells
+ * the two apart: on Marley's signed-in call he began in 16 of 48 pauses at 1.5 s and in 8 of 48 at 2 s (all of them 2.5 s long). The price is an answer 0.9 s later.
+ */
+export const WAITS_MS = 2_000;
+/** Less voice than this in all was a short word ("yeah", "right"), not something he has to answer. */
+export const SHORT_WORD_MS = 480;
+/** What he began this little before their last sound ended is an answer to all they said. */
+export const BEGAN_WITH_MS = 400;
+/** A quiet this long inside his sound is between two of his phrases. */
+const PHRASE_GAP_MS = 200;
+/** His sound this quiet is none. */
+const HIS_QUIET_RMS = 0.003;
+/** He went on this long into one sound of the microphone: it is the room (a television, a street), and he plays on until it stops. The owner was talked over for 3.4 s at most. */
+export const ROOM_AFTER_MS = 5_000;
+/** The room's sound has stopped once it was quiet this long. */
+const ROOM_OVER_MS = 700;
+/** While they talk new words come at least this often (gaps of up to 1.05 s, measured 2026-12-23), and the first ones sooner after their first sound. */
+const WORDLESS_MS = 1_600;
+/** Sounds further apart than this are not one: after a pause of theirs the wait for words begins again. */
+const SOUND_GAP_MS = 700;
+/** Single sounds that keep coming without a word for this long are not them either. */
+const WORDLESS_AT_MOST_MS = 3_000;
+/** Words are written down about this long after they were said. */
+const WORDS_LATE_MS = 500;
+/** Words of his that come this close together are one stretch of his. */
+const HIS_STRETCH_GAP_MS = 1_000;
+
+/** A piece of his sound: how loud it is, how long, when it came. */
+export interface HisSound {
+  pcm: ArrayBuffer;
+  rms: number;
+  ms: number;
+  at: number;
+}
+
+/** What of the sound held he still says once the owner is quiet: `saidMs` is how much they said, `ownerAt` when they last sounded. */
+export function stillToSay(held: readonly HisSound[], { saidMs, ownerAt }: { saidMs: number; ownerAt: number }): HisSound[] {
+  if (saidMs < SHORT_WORD_MS) return [...held];
+  const after = held.findIndex((piece) => piece.at > ownerAt);
+  if (after < 0) return [];
+  /** Whether a new phrase of his starts at this piece: the first of all, or one after a quiet of his. */
+  const begins = (index: number): boolean => {
+    if (index === 0) return true;
+    if (held[index]!.at - held[index - 1]!.at > PHRASE_GAP_MS) return true;
+    let quiet = 0;
+    for (let i = index - 1; i >= 0 && held[i]!.rms < HIS_QUIET_RMS; i--) quiet += held[i]!.ms;
+    return held[index]!.rms >= HIS_QUIET_RMS && quiet >= PHRASE_GAP_MS;
+  };
+  let began = after;
+  while (!begins(began)) began -= 1;
+  if (ownerAt - held[began]!.at <= BEGAN_WITH_MS) return held.slice(began);
+  // He was in the middle of a phrase as they ended: from his next one on, or from there when he makes no pause.
+  const next = held.findIndex((_, index) => index >= after && begins(index));
+  return held.slice(next < 0 ? after : next);
+}
+
+export interface VoiceHold {
+  /** A block of the microphone, at `now` on the page's clock. True: the owner is speaking, and his sound is held from here (or still is). */
+  heard(block: OwnerBlock, now: number): boolean;
+  /** New words of theirs were written down. */
+  words(now: number): void;
+  /** The sound that holds him has gone on without words of theirs: it is not them, and he goes on. True once. */
+  wordless(now: number): boolean;
+  /** A piece of his came. True: he has gone on so long into this sound that it is the room's, and he plays on. */
+  arrived(piece: HisSound): boolean;
+  /** While they still speak: what may yet be said. The rest will not be, whatever they do. */
+  mayStill(held: readonly HisSound[], now: number): HisSound[];
+  /** They have been quiet for WAITS_MS: hands back what he still says. */
+  over(held: readonly HisSound[]): HisSound[];
+}
+
+export function createVoiceHold(): VoiceHold {
+  const ownerVoice = createOwnerVoice();
+  let holding = false;
+  let saidMs = 0;
+  let ownerAt = 0;
+  let blockAt = 0;
+  let room = false;
+  let heldFrom = 0;
+  /** When the sound that goes on now began. */
+  let soundFrom = 0;
+  let wordsAt = Number.NEGATIVE_INFINITY;
+  /** Sounds here have no words: only new words show that they speak. */
+  let noise = false;
+  let stretch: { from: number; last: number } | null = null;
+  return {
+    heard(block, now) {
+      const { owner, spokeMs, quietMs } = ownerVoice(block);
+      const step = block.at - blockAt;
+      blockAt = block.at;
+      if (room && quietMs > ROOM_OVER_MS) room = false;
+      if (!owner || room || noise) return false;
+      if (!holding) {
+        if (spokeMs < WORD_MS) return false;
+        holding = true;
+        heldFrom = soundFrom = now;
+        stretch = null;
+        saidMs = spokeMs - step;
+      }
+      if (now - ownerAt > SOUND_GAP_MS) soundFrom = now;
+      saidMs += step;
+      ownerAt = now;
+      return true;
+    },
+    words(now) {
+      wordsAt = now;
+      noise = false;
+    },
+    wordless(now) {
+      if (!holding || now - ownerAt > SOUND_GAP_MS) return false;
+      const oneSound = now - soundFrom >= WORDLESS_MS && now - wordsAt >= WORDLESS_MS;
+      if (!oneSound && now - Math.max(heldFrom, wordsAt) < WORDLESS_AT_MOST_MS) return false;
+      noise = true;
+      // What they said ended with their last words; the sound since then was not theirs.
+      if (wordsAt < heldFrom) saidMs = 0;
+      else ownerAt = Math.min(ownerAt, wordsAt - WORDS_LATE_MS);
+      return true;
+    },
+    arrived({ rms, at: now }) {
+      if (!holding || rms < HIS_QUIET_RMS) return false;
+      stretch = stretch && now - stretch.last <= HIS_STRETCH_GAP_MS ? { from: stretch.from, last: now } : { from: now, last: now };
+      if (stretch.last - stretch.from < ROOM_AFTER_MS) return false;
+      room = true;
+      holding = false;
+      return true;
+    },
+    mayStill(held, now) {
+      return holding ? stillToSay(held, { saidMs, ownerAt: Math.min(ownerAt, now - WORDS_LATE_MS) }) : [...held];
+    },
+    over(held) {
+      holding = false;
+      const left = stillToSay(held, { saidMs, ownerAt });
+      // They have waited long enough: the quiet he would have begun with is not played.
+      const words = left.findIndex((piece) => piece.rms >= HIS_QUIET_RMS);
+      return words < 0 ? [] : left.slice(words);
+    },
+  };
+}
+
+/** How much of his sound is handed on ahead of the speakers: what is further ahead can still be held. */
+const AHEAD_MS = 250;
+/** The microphone is judged in slices of this length, whatever the block: a syllable next to a pause is lost in 100 ms of both. */
+const SLICE_MS = 40;
+/** His words come this long before their sound. */
+const WORDS_EARLY_MS = 230;
+/** Words shown longer ago than this belong to sound that has played. */
+const WORDS_KEPT_MS = 1_000;
+
+export type VoiceEvent = Extract<LiveEvent, { type: "audio" | "transcript" | "transcript_end" }>;
+
+export interface HeldVoiceOptions {
+  /** His sound when it is about to play, and his words. While he is held both wait here. */
+  readonly deliver: (event: VoiceEvent) => void;
+  /** Silences what was delivered and has not played. */
+  readonly flush: () => void;
+  /** What they did not hear, as far as its words came. */
+  readonly onUnheard?: (words: string) => void;
+  readonly inputRate: () => number;
+  readonly outputRate: () => number;
+}
+
+/** His voice on its way to the speakers of any call, held as createVoiceHold says: it keeps the queue, and takes back what has not played. */
+export class HeldVoice {
+  private hold = createVoiceHold();
+  private pending: HisSound[] = [];
+  private out: { readonly piece: HisSound; readonly from: number; readonly to: number }[] = [];
+  private playAt = 0;
+  private pumpTimer: ReturnType<typeof setTimeout> | undefined;
+  private heldTimer: ReturnType<typeof setTimeout> | undefined;
+  /** His words since he is held, and the latest before: they belong to sound that was taken back. */
+  private words: { readonly event: VoiceEvent; readonly at: number; readonly shown: boolean }[] = [];
+  private micMs = 0;
+
+  constructor(private readonly options: HeldVoiceOptions) {}
+
+  /** A block from the microphone. */
+  mic(pcm: Int16Array): void {
+    const rate = this.options.inputRate();
+    const size = Math.round((rate * SLICE_MS) / 1_000);
+    const now = Date.now();
+    for (let from = 0; from < pcm.length; from += size) {
+      const slice = pcm.subarray(from, from + size);
+      this.micMs += (slice.length / rate) * 1_000;
+      const playedRms = this.out.find((sound) => sound.from <= now && now < sound.to)?.piece.rms ?? 0;
+      if (this.hold.heard({ micRms: rmsOf(slice) / 32_768, playedRms, at: this.micMs }, now)) this.holdBack();
+    }
+    if (this.heldTimer !== undefined && this.hold.wordless(now)) this.goOn();
+  }
+
+  /** New words of theirs were written down. */
+  heardWords(): void {
+    const now = Date.now();
+    this.hold.words(now);
+    // He is told at once: a note that waits until they are done comes after he has begun to answer.
+    if (this.heldTimer !== undefined) this.leave(this.hold.mayStill(this.pending, now));
+  }
+
+  /** What comes of his voice over the line. */
+  voice(event: VoiceEvent): void {
+    const at = Date.now();
+    const held = this.heldTimer !== undefined;
+    if (event.type !== "audio") {
+      this.words = [...this.words.filter((word) => !word.shown || at - word.at < WORDS_KEPT_MS), { event, at, shown: !held }];
+      if (!held) this.options.deliver(event);
+      return;
+    }
+    const piece = { pcm: event.pcm, rms: rmsOf(event.pcm) / 32_768, ms: (event.pcm.byteLength / 2 / this.options.outputRate()) * 1_000, at };
+    this.pending.push(piece);
+    if (held && this.hold.arrived(piece)) this.goOn(this.pending);
+    else this.pump();
+  }
+
+  /** The line cut him off, or is gone. */
+  flush(): void {
+    clearTimeout(this.pumpTimer);
+    this.pending = [];
+    this.words = [];
+    this.takeBack();
+  }
+
+  playing(): boolean {
+    return this.pending.length > 0 || this.out.some((sound) => sound.to > Date.now());
+  }
+
+  stop(): void {
+    clearTimeout(this.heldTimer);
+    this.heldTimer = undefined;
+    this.hold = createVoiceHold();
+    this.micMs = 0;
+    this.flush();
+  }
+
+  private pump(): void {
+    clearTimeout(this.pumpTimer);
+    if (this.heldTimer !== undefined) return;
+    const now = Date.now();
+    this.out = this.out.filter((sound) => sound.to > now);
+    this.playAt = Math.max(this.playAt, now);
+    for (let piece = this.pending[0]; piece && this.playAt - now <= AHEAD_MS; piece = this.pending[0]) {
+      this.pending.shift();
+      this.out.push({ piece, from: this.playAt, to: this.playAt + piece.ms });
+      this.playAt += piece.ms;
+      this.options.deliver({ type: "audio", pcm: piece.pcm });
+    }
+    if (this.pending.length > 0) this.pumpTimer = setTimeout(() => this.pump(), Math.max(20, this.playAt - now - AHEAD_MS));
+  }
+
+  private takeBack(): HisSound[] {
+    const now = Date.now();
+    const left = this.out.filter((sound) => sound.to > now).map((sound) => sound.piece);
+    this.out = [];
+    this.playAt = 0;
+    this.options.flush();
+    return left;
+  }
+
+  private holdBack(): void {
+    if (this.heldTimer !== undefined) clearTimeout(this.heldTimer);
+    else {
+      clearTimeout(this.pumpTimer);
+      this.pending = [...this.takeBack(), ...this.pending];
+    }
+    // By the clock: a microphone that stops, or is muted, lets him go on as well.
+    this.heldTimer = setTimeout(() => this.goOn(), WAITS_MS);
+  }
+
+  private goOn(left = this.hold.over(this.pending)): void {
+    clearTimeout(this.heldTimer);
+    this.heldTimer = undefined;
+    this.leave(left);
+    const { words } = this;
+    this.words = [];
+    for (const { event, shown } of words) if (!shown) this.options.deliver(event);
+    this.pump();
+  }
+
+  /** Only this is left to say. The rest is dropped with its words, and he is told. */
+  private leave(left: HisSound[]): void {
+    const kept = new Set(left);
+    const dropped = this.pending.filter((piece) => !kept.has(piece) && piece.rms >= HIS_QUIET_RMS);
+    this.pending = left;
+    if (dropped.length === 0) return;
+    // Each word belongs to the sound that came nearest to when it was due.
+    const near = (pieces: readonly HisSound[], at: number) => pieces.reduce((best, piece) => Math.min(best, Math.abs(piece.at - at - WORDS_EARLY_MS)), Infinity);
+    const lost = this.words.filter(({ at, shown }) => near(dropped, at) < near(left, at) && near(dropped, at) <= (shown ? WORDS_EARLY_MS / 2 : WORDS_KEPT_MS));
+    this.words = this.words.filter((word) => !lost.includes(word));
+    const said = lost.map(({ event }) => (event.type === "transcript" ? event.text : "")).join("").trim();
+    if (said) this.options.onUnheard?.(said);
+  }
+}

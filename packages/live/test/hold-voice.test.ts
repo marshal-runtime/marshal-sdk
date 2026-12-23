@@ -1,0 +1,175 @@
+import assert from "node:assert/strict";
+import { mock, test } from "node:test";
+
+import { LiveCall } from "../src/call.js";
+import type { LiveSocket } from "../src/line.js";
+
+type Message = Record<string, any>;
+const sound = (level: number, samples: number) => Int16Array.from({ length: samples }, (_, at) => (at % 8 < 4 ? level : -level));
+const VOICE = Buffer.from(sound(9_000, 960).buffer).toString("base64");
+const QUIET = Buffer.from(sound(0, 960).buffer).toString("base64");
+const settle = async () => {
+  for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+};
+
+/** A Duplex call that holds its voice while they speak. Every step is 40 ms: a block from the microphone and one of the voice. */
+async function startCall(notOverThem = true) {
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_000_000 });
+  const sent: Message[] = [];
+  const played: number[] = [];
+  const flushed: number[] = [];
+  const socket: LiveSocket = { readyState: 1, binaryType: "arraybuffer", onopen: null, onmessage: null, onclose: null, onerror: null, send: (data) => void sent.push(JSON.parse(data)), close: () => {} };
+  const receive = (message: Message) => socket.onmessage?.({ data: JSON.stringify(message) } as MessageEvent);
+  let mic: (pcm: Int16Array) => void = () => {};
+  const notes: string[] = [];
+  const call = new LiveCall({
+    ticket: async () => ({ protocol: "interactions", model: "model", socketUrl: "wss://line.test", token: "t", interactionId: "i", inputRate: 16_000, outputRate: 24_000 }),
+    audio: () => ({ start: async (onBlock) => void (mic = onBlock), play: (pcm) => void (new Int16Array(pcm)[0] && played.push(Date.now())), flush: () => void flushed.push(Date.now()), stop: () => {} }),
+    socket: () => socket,
+    reopen: false,
+    notOverThem,
+    drawNote: (words) => void notes.push(words),
+  });
+  const started = call.start();
+  await settle();
+  socket.onopen?.({} as Event);
+  receive({ event_type: "interaction.connected" });
+  await started;
+  let said = 0;
+  let spoke = 0;
+  const words = (source: "user" | "model", text: string) => {
+    const transcript_id = `t${(said += 1)}`;
+    receive({ event_type: "output.transcript.start", transcript_id, source });
+    receive({ event_type: "output.transcript.delta", transcript_id, text });
+    receive({ event_type: "output.transcript.stop", transcript_id });
+  };
+  /** For this long: how loud the microphone is, whether the voice sounds, and a word of theirs every 400 ms, written down 600 ms after it was said. */
+  const go = async (ms: number, { room = 0, voice = false, talks = false }: { room?: number | ((at: number) => number); voice?: boolean; talks?: boolean } = {}) => {
+    for (let at = 0; at < ms; at += 40) {
+      // Speech falls between the syllables.
+      const level = talks ? (at % 240 < 160 ? 6_000 : 40) : 0;
+      mic(sound(Math.max(level, typeof room === "function" ? room(at) : room), 640));
+      spoke = talks ? spoke + 40 : 0;
+      if (spoke >= 600 && spoke % 400 === 200) words("user", " word");
+      receive({ event_type: "output.audio.append", data: voice ? VOICE : QUIET });
+      await settle();
+      mock.timers.tick(40);
+    }
+  };
+  return { call, hear: (pcm: Int16Array) => mic(pcm), go, words, notes, played, flushed, now: () => Date.now(), lines: () => call.getState().lines.filter(({ who }) => who === "agent").map(({ text }) => text), done: () => (call.end(), mock.timers.reset()) };
+}
+
+test("a word said into their pause is dropped, kept off the screen, and told to the agent", async () => {
+  const it = await startCall();
+  await it.go(3_000, { talks: true });
+  it.words("model", "Mhm.");
+  await it.go(320, { talks: true, voice: true });
+  await it.go(2_000, { talks: true });
+  assert.equal(it.notes.length, 1, "told while they still talk");
+  await it.go(4_000, { talks: true });
+  await it.go(3_000);
+  assert.deepEqual(it.played, []);
+  assert.deepEqual(it.lines(), []);
+  assert.equal(it.notes.length, 1);
+  assert.match(it.notes[0] ?? "", /Context only[^]*Mhm\./);
+  it.done();
+});
+
+test("without the rule it is played, as before", async () => {
+  const it = await startCall(false);
+  await it.go(3_000, { talks: true });
+  it.words("model", "Mhm.");
+  await it.go(320, { talks: true, voice: true });
+  assert.equal(it.played.length, 8);
+  assert.deepEqual(it.lines(), ["Mhm."]);
+  it.done();
+});
+
+test("it is quiet at their first word, and after a short one goes on from the same place", async () => {
+  const it = await startCall();
+  it.words("model", "First we pick the dates.");
+  await it.go(2_000, { voice: true });
+  const from = it.now();
+  const before = it.played.length;
+  // "Yeah": 200 ms of their voice, written down a little later.
+  await it.go(200, { voice: true, talks: true });
+  const silentAt = it.flushed.at(-1) ?? Infinity;
+  assert.ok(silentAt - from <= 200, `silent after ${silentAt - from} ms`);
+  const held = it.played.length;
+  await it.go(1_700, { voice: true });
+  assert.equal(it.played.length, held, "nothing in their pause");
+  await it.go(3_000, { voice: true });
+  await it.go(3_000);
+  // 6.4 s of voice came. What was handed on and taken back is played again, so nothing is missing.
+  assert.ok(it.played.length >= 160, `${it.played.length} blocks, ${before} before`);
+  assert.deepEqual(it.notes, []);
+  it.done();
+});
+
+test("an answer to all they said is played whole once they have been quiet", async () => {
+  for (const room of [0, 1_200]) {
+    const it = await startCall();
+    await it.go(4_000, { talks: true, room });
+    await it.go(1_100, { room });
+    const from = it.now();
+    it.words("model", "Eleven thousand.");
+    await it.go(1_000, { voice: true, room });
+    await it.go(2_000, { room });
+    assert.equal(it.played.length, 25, `a room of ${room}`);
+    assert.ok((it.played[0] ?? Infinity) - from <= 1_000, `${(it.played[0] ?? 0) - from} ms late in a room of ${room}`);
+    assert.deepEqual(it.lines(), ["Eleven thousand."]);
+    assert.deepEqual(it.notes, []);
+    it.done();
+  }
+});
+
+// Real calls, 2026-12-23: held on loudness alone, 12 of 12 answers were never heard in a clatter.
+test("a clatter has no words, so it holds an answer for a moment only and never drops it", async () => {
+  const it = await startCall();
+  await it.go(3_000, { talks: true });
+  const clatter = (at: number) => (at % 200 < 80 ? 7_000 : 30);
+  await it.go(1_200, { room: clatter });
+  const from = it.now();
+  it.words("model", "Eleven thousand.");
+  await it.go(2_000, { voice: true, room: clatter });
+  await it.go(4_000, { room: clatter });
+  assert.equal(it.played.length, 50);
+  assert.ok((it.played[0] ?? Infinity) - from <= 1_100, `it came ${(it.played[0] ?? 0) - from} ms late`);
+  assert.deepEqual(it.notes, []);
+  it.done();
+});
+
+test("in a clatter their next words still make it quiet", async () => {
+  const it = await startCall();
+  const clatter = (at: number) => (at % 200 < 80 ? 7_000 : 30);
+  await it.go(6_000, { room: clatter });
+  await it.go(2_000, { voice: true, room: clatter });
+  assert.ok(it.played.length > 0, "the clatter alone does not hold it");
+  const flushes = it.flushed.length;
+  await it.go(1_200, { voice: true, talks: true, room: clatter });
+  assert.ok(it.flushed.length > flushes);
+  it.done();
+});
+
+test("single knocks without words do not hold it for ever", async () => {
+  const it = await startCall();
+  await it.go(2_000);
+  const from = it.now();
+  await it.go(8_000, { voice: true, room: (at) => (at % 1_000 < 160 ? 7_000 : 30) });
+  assert.ok(it.played.some((at) => at - from > 3_500), "it goes on while the knocks do");
+  it.done();
+});
+
+test("they go on after a long pause: what it began in the pause is not played over them", async () => {
+  const it = await startCall();
+  await it.go(3_000, { talks: true });
+  await it.go(1_200);
+  it.words("model", "Got it.");
+  await it.go(600, { voice: true });
+  await it.go(4_000, { talks: true });
+  assert.deepEqual(it.played, []);
+  await it.go(4_000);
+  assert.deepEqual(it.played, []);
+  assert.match(it.notes[0] ?? "", /Got it\./);
+  it.done();
+});

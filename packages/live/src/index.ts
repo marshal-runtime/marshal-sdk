@@ -2,7 +2,7 @@ export * from "./call.js";
 export * from "./decide.js";
 export * from "./dom.js";
 export * from "./driver.js";
-export * from "./floor.js";
+export { HeldVoice, type HeldVoiceOptions, type VoiceEvent } from "./hold-voice.js";
 export * from "./frames.js";
 export * from "./hands.js";
 export * from "./line.js";
