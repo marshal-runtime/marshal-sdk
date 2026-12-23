@@ -423,6 +423,20 @@ test("only a sound with words drops what it says", () => {
   assert.deepEqual(left(7_200, goesOn, [2_000, 3_000, 5_000, 5_720], [...phrase(3_800, 4_400), ...later]), later, "they went on with words");
 });
 
+// Real calls on the site, 2026-12-23: with clicks in the microphone the answers began about 3.5 s after the question, not 2 s.
+test("a click in their quiet does not start the wait again, a sound as long as a word does", async () => {
+  for (const [ms, begins] of [[40, 2_000], [800, 3_800]] as const) {
+    const it = await startCall();
+    await it.go(3_000, { talks: true });
+    const quiet = it.now();
+    await it.go(1_000);
+    await it.go(ms, { room: 7_000 });
+    await it.go(4_000, { voice: true });
+    assert.ok(Math.abs(it.played[0]! - quiet - begins) <= 120, `${ms} ms of sound: it began ${it.played[0]! - quiet} ms after them`);
+    it.done();
+  }
+});
+
 test("in a call, a click while it waits loses no answer, and a cough over it only makes it pause", async () => {
   const click = await startCall();
   await click.go(3_000, { talks: true });

@@ -9,7 +9,7 @@
  *
  * A sound is taken for theirs at once, but not for long: while they speak, new words of theirs keep being written down. A clatter has none, so he goes on, and until
  * it has been quiet for a while only new words show that they speak. On loudness alone a clatter held back every answer (12 of 12 in real calls, 2026-12-23).
- * And only a sound with words drops anything he says: a cough, a laugh or a click of the mouse makes him wait, no more. What was said is never read, only that it was.
+ * And only a sound with words drops anything he says: a cough or a laugh makes him wait, a click of the mouse not even that. What was said is never read, only that it was.
  *
  * It holds sound that comes over the line. A voice that arrives as a media track (WebRTC) can't be held and played later, so it passes as it is.
  */
@@ -96,7 +96,7 @@ export function stillToSay(held: readonly HisSound[], { saidMs, ownerAt }: { sai
 }
 
 export interface VoiceHold {
-  /** A block of the microphone, at `now` on the page's clock. True: the owner is speaking, and his sound is held from here (or still is). */
+  /** A block of the microphone, at `now` on the page's clock. True: the owner is speaking, and his sound is held from here, or for as long again. */
   heard(block: OwnerBlock, now: number): boolean;
   /** New words of theirs were written down. */
   words(now: number): void;
@@ -118,6 +118,8 @@ export function createVoiceHold(): VoiceHold {
   /** What sounded like them since he is held, oldest first: whether it was is known once words are written for it. */
   let sounds: TheirSound[] = [];
   let ownerAt = 0;
+  /** When anything last sounded like them, a click included. */
+  let soundAt = 0;
   let blockAt = 0;
   let room = false;
   let heldFrom = 0;
@@ -147,14 +149,17 @@ export function createVoiceHold(): VoiceHold {
         begun = 1;
         stretch = null;
         sounds = [{ from: now, to: now, ms: spokeMs - step, written: false }];
-      } else if (now - ownerAt > SOUND_GAP_MS) {
+      } else if (now - soundAt > SOUND_GAP_MS) {
         begun += 1;
         sounds.push({ from: now, to: now, ms: 0, written: false });
       }
+      soundAt = now;
       const sound = sounds.at(-1);
       if (sound) {
         sound.ms += step;
         sound.to = now;
+        // A click in their quiet is not them speaking again: he waits no longer for it.
+        if (sound.ms < WORD_MS) return false;
       }
       ownerAt = now;
       return true;
@@ -164,7 +169,7 @@ export function createVoiceHold(): VoiceHold {
       begun = 0;
       noise = false;
       // They are for what was said a moment ago: a cough that began since is not what they say.
-      const sound = sounds.findLast(({ from }) => from <= now - WORDS_LATE_MS) ?? sounds[0];
+      const sound = sounds.findLast(({ from, ms }) => ms >= WORD_MS && from <= now - WORDS_LATE_MS) ?? sounds[0];
       if (sound) sound.written = true;
     },
     wordless(now) {
