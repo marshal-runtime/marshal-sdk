@@ -4,6 +4,7 @@
  */
 import { Hands, type HandsOptions, type HandsStep } from "./hands.js";
 import { FRAME_GAP_MS, openLine, type DrawNote, type Line, type LiveSocket } from "./line.js";
+import { answersWaitMs, LINE_QUIET_MS, newsMayGo, PERSON_WAITS_MS, type QuietLine } from "./moments.js";
 import { Reflex, type ReflexOptions } from "./reflex.js";
 import type { Area, Mark, Spot } from "./driver.js";
 import type { LiveEvent, LiveTicket, Side, ToolCall, ToolResult } from "./wire.js";
@@ -44,6 +45,8 @@ export interface CallAudio {
   flush(): void;
   /** Where the microphone travels as a media track (WebRTC), muting has to silence it here: the call can only stop sending blocks. */
   setMuted?(muted: boolean): void;
+  /** Whether the voice is still coming out of the speakers. Without it the call takes the voice to be over when it stops arriving. */
+  playing?(): boolean;
   stop(): void;
 }
 
@@ -92,6 +95,14 @@ export interface LiveCallOptions {
   readonly onProblem?: (error: unknown) => void;
   /** Everything that comes over the line, before the call acts on it: for a trace or a host with its own screen. */
   readonly onEvent?: (event: LiveEvent) => void;
+  /** The host's words around news from tellWhenQuiet; several that came meanwhile go as one. */
+  readonly newsWords?: (news: readonly string[]) => string;
+  /** The person is asked something outside the talk (a yes to a press): news waits as it does for their words. */
+  readonly personAsked?: () => boolean;
+  /** Nobody spoke for a while and nothing is running: what to tell the agent, once until something moves. A model that calls a tool inside its own sentence often neither finishes it nor takes another turn. */
+  readonly onQuietLine?: (quiet: QuietLine) => string | undefined;
+  /** How words the person typed are told to the model. */
+  readonly typedWords?: (said: string) => string;
   /** false: a dropped line ends the call (a host whose ticket can't carry the talk on). */
   readonly reopen?: boolean;
   readonly connectTimeoutMs?: number;
@@ -147,6 +158,8 @@ export const SCREEN_TOOLS = HANDS_TOOLS.map((tool) => {
 const IDLE: CallState = { phase: "idle", muted: false, speaking: false, lines: [], actions: [] };
 const CARRY_LINES = 30;
 const ACTIONS_KEPT = 6;
+const MOMENT_EVERY_MS = 400;
+const inOneGo = (news: readonly string[]): string => (news.length === 1 ? (news[0] ?? "") : news.map((item, index) => `${index + 1}. ${item}`).join("\n"));
 const POINTED_TEXT = 400;
 const MAX_FAILED_REOPENS = 3;
 /** Ears that dropped sooner than this never really worked. */
@@ -186,6 +199,18 @@ export class LiveCall {
   /** Where on the screen the words the ears are writing down belong. */
   private caption: { id: string; line: string; before: string } | undefined;
   private agentTurnOpen = false;
+  /** When its last sound arrived, when each side was last heard, and when something last went to the agent that it owes a turn for. */
+  private soundAt = 0;
+  private agentAt = 0;
+  private personAt = 0;
+  private movedAt = 0;
+  private personWaits = false;
+  private quietTold = false;
+  private news: string[] = [];
+  private newsSince = 0;
+  private moments: ReturnType<typeof setInterval> | undefined;
+  private answersSince = 0;
+  private answersTimer: ReturnType<typeof setTimeout> | undefined;
   private actionSeq = 0;
   private eyesRun = 0;
   private lastPicture: string | undefined;
@@ -226,6 +251,9 @@ export class LiveCall {
     this.queue = Promise.resolve();
     this.answers = [];
     this.agentTurnOpen = false;
+    this.soundAt = this.agentAt = this.personAt = this.movedAt = 0;
+    this.personWaits = this.quietTold = false;
+    this.news = [];
     this.current = { ...IDLE, phase: "connecting" };
     this.emit();
     const audio = this.options.audio();
@@ -243,7 +271,10 @@ export class LiveCall {
       if (run === this.run) this.finish("failed", messageOf(error, "The call could not start."));
       return;
     }
-    if (run === this.run) this.set({ phase: "live", startedAt: Date.now() });
+    if (run !== this.run) return;
+    this.movedAt = Date.now();
+    this.moments = setInterval(() => this.atMoment(), MOMENT_EVERY_MS);
+    this.set({ phase: "live", startedAt: Date.now() });
   }
 
   end(reason = "Call ended"): void {
@@ -262,7 +293,8 @@ export class LiveCall {
     this.set({ lines: [...this.current.lines, { id: `typed-${++this.actionSeq}`, who: "person", text: said }] });
     this.reflex?.begin();
     this.reflex?.hear(said, true);
-    this.line.tell(`The person typed: ${said}`, { now: true });
+    this.personSpoke();
+    this.line.tell(this.options.typedWords?.(said) ?? `The person typed: ${said}`, { now: true });
   }
 
   /**
@@ -287,9 +319,66 @@ export class LiveCall {
     return true;
   }
 
-  /** Something the model should know: news it should act on, or quiet context. */
-  tell(text: string, options?: { turn?: boolean }): void {
-    this.line?.tell(text, options);
+  /** Something the model should know: news it should act on, or quiet context. `person`: it is the person's own doing (a tap on a card), so they wait on the answer. */
+  tell(text: string, options: { turn?: boolean; person?: boolean } = {}): void {
+    const { person, ...told } = options;
+    if (person) this.personSpoke();
+    this.line?.tell(text, told);
+    if (told.turn !== false) this.movedAt = Date.now();
+  }
+
+  /** News nobody asked for just now: told at the next quiet moment, never on top of anyone. False when no call is up. What is still held when the call ends is dropped. */
+  tellWhenQuiet(news: string): boolean {
+    const words = news.trim();
+    if (!words || !this.active) return false;
+    if (!this.news.length) this.newsSince = Date.now();
+    this.news.push(words);
+    this.atMoment();
+    return true;
+  }
+
+  /** Sends one picture on a stream of its own, beside what the call looks at (a camera next to the screen). False when it did not go: too soon after the last, or no line. */
+  show(jpeg: string, stream: string): boolean {
+    return this.line?.frame(jpeg, stream) ?? false;
+  }
+
+  private personSpoke(): void {
+    this.personAt = Date.now();
+    this.personWaits = true;
+    this.quietTold = false;
+  }
+
+  /** The agent's turn is over: what the person said before it has been answered, unless a tool still works on it. */
+  private agentDone(): void {
+    this.agentTurnOpen = false;
+    if (!this.running.size) this.personWaits = false;
+  }
+
+  /** Looks whether held news may go now, and whether the line went quiet. */
+  private atMoment(): void {
+    if (this.current.phase !== "live" || !this.line) return;
+    const now = Date.now();
+    // Only an Interactions line says when its voice falls quiet; a Bidi turn can end on a loud word.
+    const sounding = (this.audio?.playing?.() ?? false) || (this.ticket?.protocol === "interactions" && this.current.speaking);
+    if (sounding) this.agentAt = now;
+    const working = this.running.size > 0 || this.answers.length > 0;
+    const { agentAt, personAt } = this;
+    if (this.news.length) {
+      // Before it has taken a turn it owes (the opening, above all) the line is not quiet, it has only not begun.
+      const personTurn = (this.personWaits && now - personAt < PERSON_WAITS_MS) || (this.options.personAsked?.() ?? false);
+      if (newsMayGo({ now, agentTurn: working || this.agentTurnOpen || sounding, personTurn, agentAt: Math.max(agentAt, this.movedAt), personAt, since: this.newsSince })) {
+        const news = this.news.splice(0);
+        return this.tell((this.options.newsWords ?? inOneGo)(news));
+      }
+      // Held behind a turn that never closed, it would wait as long as the line does.
+      if (!this.agentTurnOpen) return;
+    }
+    if (!this.options.onQuietLine || this.quietTold || sounding || working) return;
+    const quietFor = now - Math.max(agentAt, personAt, this.movedAt);
+    if (quietFor < LINE_QUIET_MS) return;
+    this.quietTold = true;
+    const words = this.options.onQuietLine({ seconds: Math.round(quietFor / 1_000), last: !agentAt && !personAt ? "none" : personAt > agentAt ? "person" : "agent" });
+    if (words) this.tell(words);
   }
 
   /** Stops every running tool and the hands, without ending the call. */
@@ -473,6 +562,7 @@ export class LiveCall {
 
   /** All that was heard so far of one stretch of talk; it replaces what was written for it before. */
   private hearing(id: string, text: string, over: boolean): void {
+    this.personSpoke();
     this.reflex?.hearing(id, text, over);
     const { lines } = this.current;
     if (this.caption?.id !== id) {
@@ -492,6 +582,7 @@ export class LiveCall {
     this.line?.close();
     this.line = undefined;
     this.answers = [];
+    clearTimeout(this.answersTimer);
     this.agentTurnOpen = false;
     for (const controller of this.running.values()) controller.abort();
     this.running.clear();
@@ -523,6 +614,8 @@ export class LiveCall {
 
   private finish(phase: "ended" | "failed", reason: string): void {
     this.run += 1;
+    clearInterval(this.moments);
+    this.news = [];
     this.closeEyes();
     this.stopWork();
     this.closeLine();
@@ -539,11 +632,13 @@ export class LiveCall {
     switch (event.type) {
       case "audio":
         this.agentTurnOpen = true;
+        this.soundAt = this.agentAt = Date.now();
         this.audio?.play(event.pcm, this.ticket?.outputRate ?? 24_000);
         return;
       case "remote_voice":
+        this.soundAt = this.agentAt = Date.now();
         if (event.speaking) this.agentTurnOpen = true;
-        else if (this.ticket?.protocol === "interactions") this.agentTurnOpen = false;
+        else if (this.ticket?.protocol === "interactions") this.agentDone();
         this.set({ speaking: event.speaking });
         return;
       case "interrupted":
@@ -554,7 +649,10 @@ export class LiveCall {
         return;
       case "transcript":
         if (event.interim) return;
-        if (event.who === "person") this.reflex?.hear(event.text);
+        if (event.who === "person") {
+          this.personSpoke();
+          this.reflex?.hear(event.text);
+        }
         this.addWords(event.id, event.who, event.text);
         return;
       case "tool_calls":
@@ -568,7 +666,7 @@ export class LiveCall {
         }
         return;
       case "turn_complete":
-        this.agentTurnOpen = false;
+        this.agentDone();
         this.flushAnswers();
         return;
       case "moving":
@@ -587,7 +685,7 @@ export class LiveCall {
 
   /**
    * Interactions takes each answer as it comes. Bidi says a sentence again when an answer lands mid-turn, or once per answer when several come apart, so there
-   * the answers to one breath go together, after the spoken turn.
+   * the answers to one breath go together, once the sentence is over.
    */
   private startTools(calls: readonly ToolCall[]): void {
     const batch = calls.map(({ name }) => name);
@@ -598,6 +696,7 @@ export class LiveCall {
         if (answer) answers.push(answer);
         left -= 1;
         if (left > 0 && this.ticket?.protocol === "bidi") return;
+        if (!this.answers.length) this.answersSince = Date.now();
         this.answers.push(...answers.splice(0));
         this.flushAnswers();
       });
@@ -632,9 +731,15 @@ export class LiveCall {
 
   private flushAnswers(): void {
     if (!this.answers.length || !this.line) return;
-    if (this.ticket?.protocol === "bidi" && this.agentTurnOpen) return;
+    clearTimeout(this.answersTimer);
+    if (this.ticket?.protocol === "bidi") {
+      const wait = answersWaitMs({ now: Date.now(), turnOpen: this.agentTurnOpen, soundAt: this.soundAt, doneAt: this.answersSince });
+      if (wait > 0) return void (this.answersTimer = setTimeout(() => this.flushAnswers(), wait));
+    }
     const answers = this.answers;
     this.answers = [];
+    this.movedAt = Date.now();
+    this.quietTold = false;
     const lost = this.line.results(answers);
     if (lost.length) this.options.onProblem?.(new Error(`These answers did not reach the model: ${answers.filter(({ id }) => lost.includes(id)).map(({ name }) => name).join(", ")}.`));
   }

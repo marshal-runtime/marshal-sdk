@@ -5,6 +5,7 @@ export * from "./driver.js";
 export * from "./frames.js";
 export * from "./hands.js";
 export * from "./line.js";
+export * from "./moments.js";
 export * from "./note-card.js";
 export * from "./pcm.js";
 export * from "./reflex.js";

@@ -1,0 +1,178 @@
+import assert from "node:assert/strict";
+import { mock, test } from "node:test";
+
+import { LiveCall, type CallAudio, type LiveCallOptions } from "../src/call.js";
+import type { LiveSocket } from "../src/line.js";
+import { newsMayGo } from "../src/moments.js";
+import type { LiveTicket } from "../src/wire.js";
+
+type Message = Record<string, any>;
+
+/** A call on a socket the test answers for, with the clock in the test's hands. */
+async function startCall(protocol: "bidi" | "interactions", options: Partial<LiveCallOptions> = {}, audio: Partial<CallAudio> = {}) {
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1_000_000 });
+  const sent: Message[] = [];
+  const socket: LiveSocket = {
+    readyState: 1,
+    binaryType: "arraybuffer",
+    onopen: null,
+    onmessage: null,
+    onclose: null,
+    onerror: null,
+    send: (data) => void sent.push(JSON.parse(data)),
+    close: () => {},
+  };
+  const receive = (message: Message) => socket.onmessage?.({ data: JSON.stringify(message) } as MessageEvent);
+  const ticket: LiveTicket = { protocol, model: "model", socketUrl: "wss://line.test", token: "t", interactionId: "i", inputRate: 16_000, outputRate: 24_000 };
+  const call = new LiveCall({ ticket: async () => ticket, audio: () => ({ start: async () => {}, play: () => {}, flush: () => {}, stop: () => {}, ...audio }), socket: () => socket, reopen: false, ...options });
+  const started = call.start();
+  await flush();
+  socket.onopen?.({} as Event);
+  receive(protocol === "bidi" ? { setupComplete: {} } : { event_type: "interaction.connected" });
+  await started;
+  assert.equal(call.getState().phase, "live");
+  sent.length = 0;
+  return {
+    call,
+    receive,
+    told: () => sent.flatMap((message) => message.clientContent?.turns?.[0]?.parts?.[0]?.text ?? []) as string[],
+    answers: () => sent.filter((message) => message.toolResponse || message.event_type === "function_result"),
+    pass: (ms: number) => mock.timers.tick(ms),
+    heard: (text: string) => receive({ serverContent: { inputTranscription: { text } } }),
+    voice: () => receive({ serverContent: { modelTurn: { parts: [{ inlineData: { data: loud } }] } } }),
+    turnOver: () => receive({ serverContent: { turnComplete: true } }),
+    done: () => {
+      call.end();
+      mock.timers.reset();
+    },
+  };
+}
+const loud = Buffer.from(new Int16Array(960).fill(9_000).buffer).toString("base64");
+const flush = async () => {
+  for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+};
+
+test("news waits longer after the agent's own turn than after the person's words", () => {
+  const at = { now: 100_000, agentTurn: false, personTurn: false, since: 99_000 };
+  assert.equal(newsMayGo({ ...at, agentAt: 96_000, personAt: 90_000 }), false);
+  assert.equal(newsMayGo({ ...at, agentAt: 92_000, personAt: 90_000 }), true);
+  assert.equal(newsMayGo({ ...at, agentAt: 90_000, personAt: 97_000 }), true);
+  assert.equal(newsMayGo({ ...at, agentAt: 92_000, personAt: 90_000, personTurn: true }), false);
+});
+
+test("news that comes while the agent talks is told as one, 8 s after its turn", async () => {
+  const it = await startCall("bidi", { newsWords: (news) => `NEWS ${news.join(" + ")}` });
+  it.voice();
+  assert.equal(it.call.tellWhenQuiet("the report is ready"), true);
+  it.call.tellWhenQuiet("a file came");
+  it.pass(4_000);
+  assert.deepEqual(it.told(), [], "its turn is still open");
+  it.turnOver();
+  it.pass(3_000);
+  assert.deepEqual(it.told(), [], "the floor is the person's");
+  it.pass(6_000);
+  assert.deepEqual(it.told(), ["NEWS the report is ready + a file came"]);
+  it.done();
+});
+
+test("news waits for the answer to what the person said, and never past 90 s", async () => {
+  const it = await startCall("bidi");
+  it.heard("What sold best?");
+  it.call.tellWhenQuiet("one");
+  it.pass(10_000);
+  assert.deepEqual(it.told(), [], "their question waits on the agent");
+  it.voice();
+  it.turnOver();
+  it.pass(8_800);
+  assert.deepEqual(it.told(), ["one"]);
+  // A turn that never closes.
+  it.voice();
+  it.call.tellWhenQuiet("two");
+  it.pass(89_000);
+  assert.deepEqual(it.told(), ["one"]);
+  it.pass(2_000);
+  assert.deepEqual(it.told(), ["one", "two"]);
+  it.done();
+});
+
+test("news waits while the voice still plays and while the person is asked something", async () => {
+  let playing = true;
+  let asked = true;
+  const it = await startCall("bidi", { personAsked: () => asked }, { playing: () => playing });
+  it.call.tellWhenQuiet("news");
+  it.pass(20_000);
+  assert.deepEqual(it.told(), []);
+  playing = false;
+  it.pass(20_000);
+  assert.deepEqual(it.told(), [], "the question on the screen is open");
+  asked = false;
+  it.pass(400);
+  assert.deepEqual(it.told(), ["news"]);
+  it.done();
+});
+
+test("a line that goes quiet is told once, until the person speaks again", async () => {
+  const quiet: unknown[] = [];
+  const it = await startCall("bidi", {
+    onQuietLine: (line) => {
+      quiet.push(line);
+      return "QUIET";
+    },
+  });
+  it.voice();
+  it.pass(8_400);
+  assert.deepEqual(quiet, [{ seconds: 8, last: "agent" }]);
+  it.pass(30_000);
+  assert.deepEqual(it.told(), ["QUIET"]);
+  it.heard("Hello?");
+  it.pass(8_400);
+  assert.deepEqual(quiet.slice(1), [{ seconds: 8, last: "person" }]);
+  it.done();
+});
+
+test("on Bidi a tool's answer waits for the sentence, not for a turn that never closes", async () => {
+  const it = await startCall("bidi", { otherTool: async () => ({ ok: true }) });
+  it.voice();
+  it.receive({ toolCall: { functionCalls: [{ id: "1", name: "look", args: {} }] } });
+  await flush();
+  assert.equal(it.answers().length, 0, "mid-sentence");
+  it.pass(1_300);
+  assert.equal(it.answers().length, 1);
+  it.done();
+});
+
+test("on Duplex a tool's answer goes at once", async () => {
+  const it = await startCall("interactions", { otherTool: async () => ({ ok: true }) });
+  it.receive({ event_type: "output.audio.append", data: loud });
+  it.receive({ event_type: "function_call", call_id: "1", name: "look", arguments: {} });
+  await flush();
+  assert.equal(it.answers().length, 1);
+  it.done();
+});
+
+test("news waits for the answer to what the person tapped", async () => {
+  const it = await startCall("bidi");
+  it.call.tell("[tapped] Not now", { person: true });
+  it.call.tellWhenQuiet("news");
+  it.pass(10_000);
+  assert.deepEqual(it.told(), ["[tapped] Not now"]);
+  it.voice();
+  it.turnOver();
+  it.pass(8_800);
+  assert.deepEqual(it.told(), ["[tapped] Not now", "news"]);
+  it.done();
+});
+
+test("news that is there as the call opens waits for the agent's opening", async () => {
+  const it = await startCall("bidi");
+  it.call.tellWhenQuiet("news");
+  it.pass(6_000);
+  assert.deepEqual(it.told(), [], "it has not opened the call yet");
+  it.voice();
+  it.turnOver();
+  it.pass(7_000);
+  assert.deepEqual(it.told(), []);
+  it.pass(1_800);
+  assert.deepEqual(it.told(), ["news"]);
+  it.done();
+});

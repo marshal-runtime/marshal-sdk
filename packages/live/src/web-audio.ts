@@ -150,6 +150,7 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
       };
     },
     flush,
+    playing: () => waiting.length > 0 || playing.length > 0,
     setMuted(muted) {
       // A line that carries the microphone as a media track hears whatever the track carries, so the track itself goes quiet.
       for (const track of microphone?.getAudioTracks() ?? []) track.enabled = !muted;
