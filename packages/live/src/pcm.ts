@@ -31,6 +31,22 @@ export function rmsOf(data: ArrayBuffer | ArrayBufferView): number {
 export const AUDIBLE_RMS = 250;
 const HANG_MS = 700;
 
+/** A Duplex voice is one stream in step with the microphone. More of it than this waiting to be played is late. */
+export const VOICE_WAITS_MS = 250;
+
+/**
+ * What of a Duplex voice still waits to be played: while more than VOICE_WAITS_MS of it does, the silence between its words goes, oldest first, until it has caught
+ * up. Its words all stay, in order, so a long sentence that came at once is late until its next pause. (Google's Duplex guide: play what comes, never cut it.)
+ */
+export function catchUp<Piece extends { readonly rms: number; readonly ms: number }>(waiting: readonly Piece[]): Piece[] {
+  let waitMs = waiting.reduce((sum, { ms }) => sum + ms, 0);
+  return waiting.filter(({ rms, ms }) => {
+    if (waitMs <= VOICE_WAITS_MS || rms >= AUDIBLE_RMS) return true;
+    waitMs -= ms;
+    return false;
+  });
+}
+
 /** True for a block that is part of speech: loud enough, or within HANG_MS of one that was (a pause inside a sentence). */
 export function createSpeechGate(now: () => number = Date.now): (pcm: ArrayBuffer | ArrayBufferView) => boolean {
   let lastAudible = -Infinity;
