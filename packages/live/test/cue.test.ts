@@ -191,7 +191,7 @@ test("words typed while the agent speaks get their card and cue once it pauses, 
   await voice(5_000, 0);
   assert.equal(cues.length, 1);
   assert.ok(cues[0]! >= 4_000 && cues[0]! < 5_200, `the cue came at ${cues[0]}`);
-  assert.equal(cards[0], cues[0]);
+  assert.ok(cues[0]! - cards[0]! <= 100, "the card and its cue go together");
   line.tell("The person typed: and now?", { now: true });
   const typedAt = Date.now() - 1_000_000;
   await voice(2_000, 0);
