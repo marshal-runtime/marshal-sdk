@@ -75,6 +75,15 @@ test("a source that never answers does not stop the one after it", async (t) => 
   assert.ok(pictures(line(0).sent).length >= 4);
 });
 
+test("on a busy machine a picture that takes four seconds is still used, and the model is not told back and forth", async (t) => {
+  const told: string[] = [];
+  const tab: FrameSource = { kind: "captured", frame: () => new Promise((resolve) => setTimeout(() => resolve(page(1)), 4_000)) };
+  const { call, line } = await start(t, { sight: tab, drawNote: async (words) => (told.push(words), "bm90ZQ==") });
+  await seconds(30);
+  assert.ok(pictures(line(0).sent).length >= 6);
+  assert.deepEqual([told, call.getState().sight], [[], "captured"]);
+});
+
 test("a page that is slow to draw is asked less often", async (t) => {
   let asked = 0;
   const drawn: FrameSource = { kind: "drawn", frame: () => new Promise((resolve) => ((asked += 1), setTimeout(() => resolve(page(1)), 500))) };
@@ -107,7 +116,7 @@ test("a call that cannot see is told so once, with the reason, and once when it 
 test("a new conversation after a drop is told again that it sees nothing", async (t) => {
   const told: string[] = [];
   const { call, line, lines } = await start(t, { sight: source("captured", new Error("Nothing to see.")), drawNote: async (words) => (told.push(words), "bm90ZQ==") }, "interactions", new Date(NOW + 5_000).toISOString());
-  await seconds(6);
+  await seconds(8);
   assert.equal(told.length, 1);
   await line(0).drop(1006);
   await flush();
@@ -121,7 +130,7 @@ test("a dropped line that may have lost the word about sight does not bring back
   const told: string[] = [];
   const tab = source("captured", new Error("Nothing to see."));
   const { line } = await start(t, { sight: tab, drawNote: async (words) => (told.push(words), "bm90ZQ==") });
-  await seconds(4);
+  await seconds(8);
   assert.equal(told.length, 1);
   await line(0).drop(1006);
   tab.now = page(1);
@@ -164,4 +173,10 @@ test("a picture that is too large for Google or for the line is made smaller, an
   drawn.length = 0;
   assert.ok((await fitPicture(jpeg(2_560, 1_440), 40_000)).length <= 40_000);
   assert.deepEqual([...new Set(drawn.map(([width]) => width))], [1_280, 960]);
+  // The next picture of the same screen does not go through all of it again.
+  const fit = { step: 0 };
+  await fitPicture(jpeg(2_560, 1_440), 40_000, fit);
+  drawn.length = 0;
+  await fitPicture(jpeg(2_560, 1_440), 40_000, fit);
+  assert.equal(drawn.length, 2);
 });

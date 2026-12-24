@@ -65,8 +65,8 @@ Give several in order (`sight: [captured, drawn]`): each second the first that h
 
 - One picture a second on the stream `screen`, also when nothing changed. Google silently drops a second one within a second, per stream. A page that is slow to draw is asked less often, so drawing takes a fifth of its time at the most.
 - At most 1280 px on the long edge. Over WebRTC a picture must also fit one message (about 48 KB of JPEG): a larger one is made smaller, first in quality, then in size.
-- A source that does not answer within 3 s counts as having none for that second.
-- After 3 s without any picture the model is told so, once, on a card it does not speak about: it cannot see the screen, why, that the last picture is old, and to use its tools or ask. Once more when it sees again. A new conversation after a drop is told anew.
+- A source that does not answer within 3 s has none for that second, and the next source is asked. What it brings late is still used, up to 8 s after it was asked.
+- After 6 s without any picture the model is told so, once, on a card it does not speak about: it cannot see the screen, why, that the last picture is old, and to use its tools or ask. Once more when it sees again. A new conversation after a drop is told anew.
 - `getState().sight` says which kind the call sees now, `sightProblem` why it sees nothing. A surface shows the person that the call is looking.
 
 **What it costs.** $0.105 a minute with pictures against $0.09 without (Google's prices).

@@ -705,12 +705,13 @@ export class LiveCall {
       return name ? `There is no ${name} to look at.` : undefined;
     }
     this.eye = source;
+    const fit = { step: 0 };
     const once = async (): Promise<string | undefined> => {
       try {
         const taken = await source.frame();
         if (eyesRun !== this.eyesRun) return undefined;
         if (!taken) return "No picture came.";
-        const picture = await fitPicture(taken, this.line?.pictureMax);
+        const picture = await fitPicture(taken, this.line?.pictureMax, fit);
         if (eyesRun !== this.eyesRun) return undefined;
         // A line that just opened may refuse this one for coming too soon; the next is a second away.
         if (picture !== this.lastPicture && this.line?.frame(picture, name)) this.lastPicture = picture;
