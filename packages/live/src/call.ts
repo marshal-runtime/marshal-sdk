@@ -207,7 +207,7 @@ const WORDS_LATE_MAX_MS = 10_000;
 const STARTED = { ok: true, state: "started", note: "running; its result will arrive as an APP NOTE card" } as const;
 /** The ears write down whoever talks. Whether it was said to the agent, only the agent can tell. */
 const missedWords = (said: string): string => `The person said this out loud and you did not take it in: ${said}\nIf they said it to you, answer it or do it now. If it came from a TV or from somebody else, say nothing about it.`;
-/** The ears begin to write a sentence a little after it began: the agent's voice that stopped this lately was still playing then. */
+/** The ears begin to write a sentence a little after it began: the agent's voice or a cue that stopped this lately was still playing then. */
 const EARS_BEGIN_LATE_MS = 700;
 const notHeard = (said: string): string => `They did not hear you say "${said}": they were talking, so it was not played. Say it again only if they still need it.`;
 const inOneGo = (news: readonly string[]): string => (news.length === 1 ? (news[0] ?? "") : news.map((item, index) => `${index + 1}. ${item}`).join("\n"));
@@ -276,8 +276,11 @@ export class LiveCall {
   /** The voice model wrote down something of the person's on this line; and what it had missed before that was given to it. */
   private tookIn = false;
   private passedOn = false;
-  /** The sentence the ears are in, and whether it began while the agent's voice played: it may be that voice, back through the speakers. */
-  private sentence = { id: "", overVoice: false };
+  /**
+   * The sentence the ears are in, and whether it is not known to be the person's or to be missed: it began while the agent's voice played, which can come back through the
+   * speakers, or beside a spoken cue, when what the voice model wrote of it was taken for the cue.
+   */
+  private sentence = { id: "", unsure: false };
   private readonly held: HeldVoice | undefined;
   private readonly turnOver: TurnOver | undefined;
   private agentTurnOpen = false;
@@ -886,9 +889,9 @@ export class LiveCall {
    * answered it yet, so nothing is passed on.
    */
   private passOn(id: string, text: string, over: boolean): void {
-    if (id !== this.sentence.id) this.sentence = { id, overVoice: this.sounding() || Date.now() - this.agentAt < EARS_BEGIN_LATE_MS };
+    if (id !== this.sentence.id) this.sentence = { id, unsure: this.sounding() || Date.now() - Math.max(this.agentAt, this.line?.cueUntil() ?? 0) < EARS_BEGIN_LATE_MS };
     const said = text.trim();
-    if (!over || !said || this.sentence.overVoice || this.tookIn || this.passedOn || !this.agentHeardAt || this.ticket?.protocol !== "interactions") return;
+    if (!over || !said || this.sentence.unsure || this.tookIn || this.passedOn || !this.agentHeardAt || this.ticket?.protocol !== "interactions") return;
     this.passedOn = true;
     this.line?.tell(missedWords(said), { missed: { still: () => !this.tookIn, gone: () => this.options.onMissedWords?.() } });
   }
@@ -913,7 +916,7 @@ export class LiveCall {
     this.forEars = [];
     this.caption = undefined;
     this.tookIn = this.passedOn = false;
-    this.sentence = { id: "", overVoice: false };
+    this.sentence = { id: "", unsure: false };
     this.line?.close();
     this.line = undefined;
     this.answers = [];

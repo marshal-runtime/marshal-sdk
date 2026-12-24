@@ -47,6 +47,8 @@ export interface Line {
   readonly takesText: boolean;
   /** The microphone and voice travel as media tracks, which only one line at a time can have. */
   readonly carriesSound: boolean;
+  /** Until when what the model writes as the person's is taken for the last spoken cue, coming back; long ago when none was played. */
+  cueUntil(): number;
   audio(pcm: Int16Array): void;
   /** Sends a picture unless the stream's last one was under a second ago or it is too long for the line. Says whether it went. */
   frame(base64Jpeg: string, stream?: string): boolean;
@@ -221,6 +223,7 @@ export function openLine(options: LineOptions): Promise<Line> {
   const line: Line = {
     takesText: wire.takesText,
     carriesSound: socket.carriesSound === true,
+    cueUntil: () => cueUntil,
     audio(pcm) {
       micAt = now();
       if (mic(pcm)) personAt = now();

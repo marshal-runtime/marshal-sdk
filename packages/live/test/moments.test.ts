@@ -921,6 +921,20 @@ test("missed words wait for the agent's pause, and are dropped when the voice mo
   }
 });
 
+test("a sentence said beside a spoken cue is not taken for missed: what the voice model wrote of it passed for the cue", async () => {
+  const it = await earsCall();
+  it.call.type("How many?");
+  await flush();
+  it.pass(1_800);
+  it.writes("t1", "Press Add a lantern.");
+  it.earsBegin("Press");
+  it.pass(1_400);
+  await it.earsFinish("Press Add a lantern.");
+  it.pass(5_000);
+  assert.deepEqual([it.cards(), it.gone()], [[], 0]);
+  it.finish();
+});
+
 test("the first words of a new line count as first again", async () => {
   const it = await earsCall({ reopen: true, retryDelay: async () => {} });
   it.writes("t1", "Hello.");
