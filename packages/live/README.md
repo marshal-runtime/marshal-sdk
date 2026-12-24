@@ -55,4 +55,4 @@ When they ask to be shown something ("highlight the export button"), the reflex 
 
 ## Tests
 
-`test/moments.test.ts` checks the news, quiet line and answer timing on a stand-in line. Bundle it with esbuild (`--bundle --platform=node --format=esm`), then `node --test` the result.
+`test/moments.test.ts` checks the news, quiet line and answer timing on a stand-in line. `test/web-audio.test.ts` checks that a Duplex voice that piles up loses only the silence between its words. Bundle it with esbuild (`--bundle --platform=node --format=esm`), then `node --test` the result.

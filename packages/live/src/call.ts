@@ -47,7 +47,8 @@ export interface CallAudio {
    * microphone took as well (`taken`): with stretches of it blanked, a loud fan stands out of the room and passes for the person (notOverThem).
    */
   start(onBlock: (pcm: Int16Array, taken?: Int16Array) => void): Promise<void>;
-  play(pcm: ArrayBuffer, sampleRate: number): void;
+  /** `realtime`: the voice of a Duplex line, in step with the microphone. It is never cut, held or lowered here; what piles up loses its silence (pcm.ts catchUp). */
+  play(pcm: ArrayBuffer, sampleRate: number, realtime?: boolean): void;
   /** The person cut in: drop everything not yet heard. */
   flush(): void;
   /** Where the microphone travels as a media track (WebRTC), muting has to silence it here: the call can only stop sending blocks. */
@@ -108,6 +109,8 @@ export interface LiveCallOptions {
    * While the person speaks, and until they have been quiet for a while, the agent's voice is held (hold-voice.ts): after a short word it goes on from the same place,
    * after more only what answers all of it is played. onEvent then has the voice as it is heard, and the agent is told what they did not hear. Only on an
    * Interactions line, which sends no event when it is interrupted; not for a voice that arrives as a media track.
+   *
+   * Leave it off: a Duplex model gives way by itself, and holding its voice makes it late (Google's Duplex guide; Omer, 2026-12-24). No surface sets it any more.
    */
   readonly notOverThem?: boolean;
   /**
@@ -833,7 +836,7 @@ export class LiveCall {
           this.agentHeardAt = this.soundAt;
           if (this.telling) this.telling.heardMs += (event.pcm.byteLength / 2 / (this.ticket?.outputRate ?? 24_000)) * 1_000;
         }
-        this.audio?.play(event.pcm, this.ticket?.outputRate ?? 24_000);
+        this.audio?.play(event.pcm, this.ticket?.outputRate ?? 24_000, this.ticket?.protocol === "interactions");
         return;
       case "remote_voice":
         this.soundAt = this.agentAt = Date.now();
