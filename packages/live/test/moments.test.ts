@@ -835,9 +835,10 @@ async function earsCall(options: Partial<LiveCallOptions> = {}, greets = true) {
       it.receive({ event_type: "output.transcript.delta", transcript_id: id, text });
     },
     earsBegin: (text: string) => ears.onmessage?.({ data: JSON.stringify({ serverContent: { interimInputTranscription: { text } } }) }),
-    earsFinish: async (text: string) => {
+    /** `last`: what the ears' last text of the sentence says. */
+    earsFinish: async (text: string, last = text) => {
       ears.onmessage?.({ data: JSON.stringify({ serverContent: { interimInputTranscription: { text } } }) });
-      ears.onmessage?.({ data: JSON.stringify({ serverContent: { inputTranscription: { text } } }) });
+      ears.onmessage?.({ data: JSON.stringify({ serverContent: { inputTranscription: { text: last } } }) });
       await flush();
     },
     /** The missed words that went up, each once. */
@@ -859,6 +860,20 @@ test("the first words that only the ears wrote go to the agent on a card, once, 
   await it.earsFinish("And now the weather.");
   it.pass(5_000);
   assert.deepEqual([it.cards(), it.gone()], [["Press Add a lantern."], 1], "one card on a line, whatever only the ears write after it");
+  it.finish();
+});
+
+test("a story the ears tell in their last text, asked for one, is nowhere taken for the person's words", async () => {
+  // As it came in a recorded call (v4, 2026-12-24): the running text had her sentence, the last one only this.
+  const story = "The lighthouse stood on a jagged rock, miles from the nearest town. Elias, the keeper, was a man of few words, content with the company of the gulls and the rhythmic sweep of the great light. He had been there for thirty years, ever since the sea had taken his father.";
+  const asked = "Tell me a long story about a lighthouse keeper, please.";
+  const heard: string[] = [];
+  const it = await earsCall({ onEvent: (event, from) => void (from === "ears" && event.type === "transcript" && heard.push(event.text)) });
+  await it.earsFinish(asked, story);
+  it.pass(300);
+  assert.deepEqual(it.cards(), [asked]);
+  assert.deepEqual(it.call.getState().lines.filter(({ who }) => who === "person").map(({ text }) => text.trim()), [asked]);
+  assert.deepEqual([...new Set(heard)], [asked]);
   it.finish();
 });
 
