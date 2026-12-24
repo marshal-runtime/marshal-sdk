@@ -389,7 +389,9 @@ export class LiveCall {
       if (run !== this.run) return audio.stop();
       await this.open();
     } catch (error) {
-      if (run === this.run) this.finish("failed", messageOf(error, "The call could not start."));
+      if (run !== this.run) return;
+      this.options.onProblem?.(error);
+      this.finish("failed", messageOf(error, "The call could not start."));
       return;
     }
     if (run !== this.run) return;
