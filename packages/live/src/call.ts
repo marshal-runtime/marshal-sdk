@@ -115,6 +115,8 @@ export interface LiveCallOptions {
    * words while the ears listen. The call goes by the ears' words and not by these; a host can only count from them whether the model took a turn in at all.
    */
   readonly onEvent?: (event: LiveEvent, from: "voice" | "ears" | "voice_unused") => void;
+  /** The ears are up and are given this first: what the microphone took while they were not, some of which the voice model may have written down already. For a host that counts. */
+  readonly onEarsGiven?: (kept: readonly { readonly at: number; readonly pcm: Int16Array }[]) => void;
   /** The host's words around news from tellWhenQuiet; several that came meanwhile go as one. */
   readonly newsWords?: (news: readonly string[]) => string;
   /**
@@ -850,6 +852,7 @@ export class LiveCall {
       this.ears = ears;
       const before = this.forEars ?? [];
       this.forEars = undefined;
+      if (before.length) this.options.onEarsGiven?.(before);
       for (const { pcm } of before) ears.audio(pcm);
     } catch (error) {
       again(error);

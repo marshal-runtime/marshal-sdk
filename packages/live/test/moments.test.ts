@@ -989,3 +989,33 @@ test("the first words of a new line count as first again", async () => {
   assert.deepEqual([it.cards(), it.gone()], [["What sold best?"], 1]);
   it.finish();
 });
+
+test("the host is told what the ears are given first when they come up late, and of nothing when no sound waited for them", async () => {
+  const real = globalThis.WebSocket;
+  let ears: Message = {};
+  globalThis.WebSocket = class {
+    readyState = 1;
+    constructor() {
+      ears = this;
+    }
+    send() {}
+    close() {}
+  } as unknown as typeof WebSocket;
+  const line = { model: "m", socketUrl: "wss://line.test", token: "t", inputRate: 16_000, outputRate: 24_000 };
+  try {
+    for (const spoke of [0, 400]) {
+      const given: { at: number; pcm: Int16Array }[][] = [];
+      const it = await startCall("interactions", { ticket: async () => ({ ...line, protocol: "interactions", interactionId: "i", ears: { ...line, protocol: "ears" } }), onEarsGiven: (kept) => void given.push([...kept]) });
+      const from = Date.now();
+      if (spoke) it.mic(spoke);
+      ears.onopen?.({});
+      ears.onmessage?.({ data: JSON.stringify({ setupComplete: {} }) });
+      await flush();
+      it.mic(400);
+      assert.deepEqual(given.map((kept) => [kept[0]!.at - from, kept.length]), spoke ? [[0, spoke / 40]] : []);
+      it.done();
+    }
+  } finally {
+    globalThis.WebSocket = real;
+  }
+});
