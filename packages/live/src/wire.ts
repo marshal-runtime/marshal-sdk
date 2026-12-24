@@ -126,8 +126,12 @@ function earsWire(ticket: LiveTicket): Wire {
   };
 }
 
+/** Who says each piece of writing that is open. A second line to the same interaction goes on with one the first line opened, and does not say again whose it is. */
+const openSides = new WeakMap<LiveTicket, Map<string, Side>>();
+
 function interactionsWire(ticket: LiveTicket): Wire {
-  const sides = new Map<string, Side>();
+  const sides = openSides.get(ticket) ?? new Map<string, Side>();
+  openSides.set(ticket, sides);
   return {
     takesText: false,
     url: `${ticket.socketUrl}?auth_token=${encodeURIComponent(ticket.token)}`,

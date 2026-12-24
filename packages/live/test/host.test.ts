@@ -153,6 +153,16 @@ test("when Google no longer has the interaction, the call goes on with a new one
   assert.equal(call.getState().phase, "live");
 });
 
+test("what he was saying as the line dropped is written down to its end", async (t) => {
+  const { call, line } = await start(t);
+  line(0).receive({ event_type: "output.transcript.start", transcript_id: "a", source: "model" });
+  line(0).receive({ event_type: "output.transcript.delta", transcript_id: "a", text: "It arrives " });
+  await line(0).drop();
+  await line(1).open();
+  line(1).receive({ event_type: "output.transcript.delta", transcript_id: "a", text: "on Thursday." });
+  assert.deepEqual(call.getState().lines.map(({ text }) => text), ["It arrives on Thursday."]);
+});
+
 test("a ticket that has expired is not tried again", async (t) => {
   const { asked, line } = await start(t, {}, "interactions", new Date(NOW + 60_000).toISOString());
   mock.timers.tick(61_000);
