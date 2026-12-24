@@ -145,3 +145,55 @@ test("without a cue what is only for memory waits for a card to act on, and the 
   const quiet = "Context only, don't speak about it.\nNew";
   assert.deepEqual(pictures.map(({ words }) => words), ["Act", "Act", "Act", quiet, quiet, quiet]);
 });
+
+test("words typed while the agent speaks get their card and cue once it pauses, and at once when it is silent", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"], now: 1_000_000 });
+  const cards: number[] = [];
+  const cues: number[] = [];
+  const first = cueSound().slice(0, 640).join();
+  const socket: LiveSocket = {
+    readyState: 1,
+    binaryType: "arraybuffer",
+    onopen: null,
+    onmessage: null,
+    onclose: null,
+    onerror: null,
+    send(data) {
+      const message = JSON.parse(String(data)) as { event_type: string; stream_id?: string; data?: string };
+      if (message.stream_id === "notes") cards.push(Date.now() - 1_000_000);
+      else if (message.event_type === "input.audio.append" && new Int16Array(bytesFromBase64(message.data ?? "")).join() === first) cues.push(Date.now() - 1_000_000);
+    },
+    close() {},
+  };
+  const opening = openLine({
+    ticket: { protocol: "interactions", model: "m", socketUrl: "wss://line.test", token: "t", interactionId: "i", inputRate: 16_000, outputRate: 24_000 },
+    createSocket: () => socket,
+    onEvent() {},
+    onDrop() {},
+    drawNote: () => "card",
+  });
+  const receive = (message: Record<string, unknown>) => socket.onmessage?.({ data: JSON.stringify(message) } as MessageEvent);
+  socket.onopen?.({} as Event);
+  receive({ event_type: "interaction.connected" });
+  const line = await opening;
+  const voice = async (ms: number, level: number) => {
+    const data = Buffer.from(new Int16Array(960).fill(level).buffer).toString("base64");
+    for (let at = 0; at < ms; at += 40) {
+      receive({ event_type: "output.audio.append", data });
+      t.mock.timers.tick(40);
+      await Promise.resolve();
+    }
+  };
+  await voice(1_000, 9_000);
+  line.tell("The person typed: how many?", { now: true });
+  await voice(3_000, 9_000);
+  assert.deepEqual([cards.length, cues.length], [0, 0], "nothing goes into his sentence");
+  await voice(5_000, 0);
+  assert.equal(cues.length, 1);
+  assert.ok(cues[0]! >= 4_000 && cues[0]! < 5_200, `the cue came at ${cues[0]}`);
+  assert.equal(cards[0], cues[0]);
+  line.tell("The person typed: and now?", { now: true });
+  const typedAt = Date.now() - 1_000_000;
+  await voice(2_000, 0);
+  assert.ok(cues[1]! - typedAt < 300, "he was silent: at once");
+});

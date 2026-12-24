@@ -52,7 +52,7 @@ export interface Line {
   frame(base64Jpeg: string, stream?: string): boolean;
   /**
    * Tells the model something mid-call: as text where it takes text, else drawn on its own picture stream, else with the next tool answer. turn: it should act on it,
-   * when nobody is talking. now: without waiting for that.
+   * when nobody is talking. now: as soon as the agent itself is not talking.
    */
   tell(words: string, options?: { turn?: boolean; now?: boolean }): void;
   /** Answers the model's calls. One too long for the line goes as an error that says so, for the model waits for every answer. Returns the calls whose own answer did not go. */
@@ -159,7 +159,9 @@ export function openLine(options: LineOptions): Promise<Line> {
     const next = notes[0];
     if (!next || closed) return;
     // Said over somebody's words, the cue is lost in them or cuts them off.
-    const waits = next.cue === "quiet" && now() - next.since < CUE_WAIT_MS && (agentTalks || now() - Math.max(personAt, agentAt) < CUE_QUIET_MS);
+    // That goes for the agent's own voice too: typed while he spoke, 2 of 6 questions were heard as a cue and never answered (real calls, 2026-12-24).
+    const agentSpeaks = agentTalks || speaking;
+    const waits = next.cue !== undefined && now() - next.since < CUE_WAIT_MS && (agentSpeaks || (next.cue === "quiet" && now() - Math.max(personAt, agentAt) < CUE_QUIET_MS));
     if (!waits && cueTimer === undefined && frame(next.jpeg, NOTE_STREAM)) {
       if (next.cue) playCue();
       next.cue = undefined;
