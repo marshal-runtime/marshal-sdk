@@ -110,8 +110,11 @@ export interface LiveCallOptions {
   readonly drawNote?: DrawNote;
   readonly onEnd?: (state: CallState) => void;
   readonly onProblem?: (error: unknown) => void;
-  /** Everything that comes over the line, before the call acts on it: for a trace or a host with its own screen. */
-  readonly onEvent?: (event: LiveEvent, from: "voice" | "ears") => void;
+  /**
+   * Everything that comes over the line, before the call acts on it: for a trace or a host with its own screen. "voice_unused": what the voice model wrote of the person's
+   * words while the ears listen. The call goes by the ears' words and not by these; a host can only count from them whether the model took a turn in at all.
+   */
+  readonly onEvent?: (event: LiveEvent, from: "voice" | "ears" | "voice_unused") => void;
   /** The host's words around news from tellWhenQuiet; several that came meanwhile go as one. */
   readonly newsWords?: (news: readonly string[]) => string;
   /**
@@ -968,7 +971,7 @@ export class LiveCall {
   }
 
   private onEvent(event: LiveEvent): void {
-    if (this.ears && (event.type === "transcript" || event.type === "transcript_end") && event.who === "person") return;
+    if (this.ears && (event.type === "transcript" || event.type === "transcript_end") && event.who === "person") return this.options.onEvent?.(event, "voice_unused");
     const held = this.isHeld();
     if (held && event.type === "transcript" && event.who === "person" && !event.interim) this.tellEnd(true);
     // The host hears of a held voice as it plays, and of a reply's end once (tellEnd).

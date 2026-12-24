@@ -745,3 +745,41 @@ for (const live of [true, false]) {
     it.done();
   });
 }
+
+test("what the voice model wrote of their words goes to the host as unused while the ears listen, and the call's lines stay the ears'", async () => {
+  const real = globalThis.WebSocket;
+  let ears: Message = {};
+  globalThis.WebSocket = class {
+    readyState = 1;
+    constructor() {
+      ears = this;
+    }
+    send() {}
+    close() {}
+  } as unknown as typeof WebSocket;
+  try {
+    const line = { model: "m", socketUrl: "wss://line.test", token: "t", inputRate: 16_000, outputRate: 24_000 };
+    const heard: string[] = [];
+    const it = await startCall("interactions", {
+      ticket: async () => ({ ...line, protocol: "interactions", interactionId: "i", ears: { ...line, protocol: "ears" } }),
+      onEvent: (event, from) => void (event.type === "transcript" && heard.push(`${from}: ${event.text}`)),
+    });
+    const writes = (id: string, text: string) => {
+      it.receive({ event_type: "output.transcript.start", transcript_id: id, source: "user" });
+      it.receive({ event_type: "output.transcript.delta", transcript_id: id, text });
+      it.receive({ event_type: "output.transcript.stop", transcript_id: id });
+    };
+    writes("t1", "Before the ears.");
+    ears.onopen?.({});
+    ears.onmessage?.({ data: JSON.stringify({ setupComplete: {} }) });
+    await flush();
+    writes("t2", "I call it");
+    ears.onmessage?.({ data: JSON.stringify({ serverContent: { interimInputTranscription: { text: "I call it Juniper." } } }) });
+    ears.onmessage?.({ data: JSON.stringify({ serverContent: { inputTranscription: { text: "x" } } }) });
+    assert.deepEqual(heard, ["voice: Before the ears.", "voice_unused: I call it", "ears: I call it Juniper.", "ears: I call it Juniper."]);
+    assert.deepEqual(it.call.getState().lines.filter((said) => said.who === "person").map((said) => said.text.trim()), ["Before the ears. I call it Juniper."]);
+    it.done();
+  } finally {
+    globalThis.WebSocket = real;
+  }
+});
