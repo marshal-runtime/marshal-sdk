@@ -3,7 +3,7 @@
  * A call (call.ts) opens a new line when one drops.
  */
 import { cueSound } from "./cue.js";
-import { base64FromBytes, createSpeechGate } from "./pcm.js";
+import { AUDIBLE_RMS, base64FromBytes, createSpeechGate, rmsOf } from "./pcm.js";
 import { createWire, type LiveEvent, type LiveTicket, type ToolResult } from "./wire.js";
 
 /** The part of WebSocket a line uses; webrtc.ts gives the same surface over a peer connection. */
@@ -76,6 +76,11 @@ const CUE_BLOCK = 640;
 const CUE_BLOCK_MS = 40;
 /** The model writes the cue down as the person's words; they are not. */
 const CUE_HEARD_LATE_MS = 1_500;
+/** The cue plays in the microphone's place. This much sound in a row, in a room that was quiet, is the person beginning to speak: a click is shorter. */
+const BEGINS_MS = 120;
+const ROOM_QUIET_MS = 200;
+/** What is kept of the microphone meanwhile, so that they are heard from their first word. */
+const ASIDE_MS = 480;
 
 export function openLine(options: LineOptions): Promise<Line> {
   const now = options.now ?? Date.now;
@@ -95,13 +100,18 @@ export function openLine(options: LineOptions): Promise<Line> {
   let micFirstUntil = 0;
   let keepAlive: ReturnType<typeof setInterval> | undefined;
   let noteTimer: ReturnType<typeof setTimeout> | undefined;
-  const notes: { jpeg: string; left: number; cue?: "now" | "quiet" | undefined; since: number }[] = [];
+  const notes: { jpeg: string; left: number; cue?: "now" | "quiet" | undefined; since: number; again?: true }[] = [];
   const mic = createSpeechGate(now);
   let personAt = -Infinity;
   let agentAt = -Infinity;
   let agentTalks = false;
   let cueTimer: ReturnType<typeof setInterval> | undefined;
+  let cueCard: string | undefined;
   let cueUntil = -Infinity;
+  let cueWritten = false;
+  let aside: Int16Array[] = [];
+  let loudMs = 0;
+  let roomQuietMs = 0;
   const theirs = new Set<string>();
   const cues = new Set<string>();
   let unshown: string[] = [];
@@ -126,7 +136,7 @@ export function openLine(options: LineOptions): Promise<Line> {
     lastFrameAt.set(stream, at);
     return true;
   };
-  const playCue = () => {
+  const playCue = (jpeg: string) => {
     const sound = cueSound();
     const heard = () => void (cueUntil = now() + (sound.length / CUE_BLOCK) * CUE_BLOCK_MS + CUE_HEARD_LATE_MS);
     // Words that come after a cue that never played are the person's own.
@@ -134,14 +144,34 @@ export function openLine(options: LineOptions): Promise<Line> {
     heard();
     let at = 0;
     clearInterval(cueTimer);
+    cueCard = jpeg;
+    cueWritten = false;
+    aside = [];
+    loudMs = 0;
+    roomQuietMs = now() - personAt >= CUE_QUIET_MS ? ROOM_QUIET_MS : 0;
     cueTimer = setInterval(() => {
       send(wire.audio(base64FromBytes(sound.subarray(at, at + CUE_BLOCK))));
       lastAudioAt = now();
       at += CUE_BLOCK;
       if (at < sound.length) return;
-      clearInterval(cueTimer);
-      cueTimer = undefined;
+      endCue(loudMs > 0);
     }, CUE_BLOCK_MS);
+  };
+  const endCue = (theySpeak: boolean) => {
+    clearInterval(cueTimer);
+    cueTimer = undefined;
+    if (theySpeak) for (const block of aside) if (send(wire.audio(base64FromBytes(block)))) lastAudioAt = now();
+    aside = [];
+  };
+  /** Whether the person begins to speak with this block, while the cue plays or is still to be written down. */
+  const begins = (pcm: Int16Array): boolean => {
+    const ms = (pcm.length / options.ticket.inputRate) * 1_000;
+    if (rmsOf(pcm) < AUDIBLE_RMS) {
+      loudMs = 0;
+      roomQuietMs += ms;
+    } else if (roomQuietMs >= ROOM_QUIET_MS) loudMs += ms;
+    else roomQuietMs = 0;
+    return loudMs >= BEGINS_MS;
   };
   const pumpNotes = () => {
     clearTimeout(noteTimer);
@@ -150,7 +180,7 @@ export function openLine(options: LineOptions): Promise<Line> {
     // Said over somebody's words, the cue is lost in them or cuts them off.
     const waits = next.cue === "quiet" && now() - next.since < CUE_WAIT_MS && (agentTalks || now() - Math.max(personAt, agentAt) < CUE_QUIET_MS);
     if (!waits && cueTimer === undefined && frame(next.jpeg, NOTE_STREAM)) {
-      if (next.cue) playCue();
+      if (next.cue) playCue(next.jpeg);
       next.cue = undefined;
       if (--next.left <= 0) notes.shift();
     }
@@ -162,10 +192,20 @@ export function openLine(options: LineOptions): Promise<Line> {
     clearTimeout(noteTimer);
     clearInterval(cueTimer);
   };
+  const dropAgain = () => {
+    const at = notes.findIndex(({ again }) => again);
+    if (at >= 0) notes.splice(at, 1);
+  };
   /** The cue comes back as if the person had said it. */
   const isCue = (event: LiveEvent): boolean => {
     if ((event.type !== "transcript" && event.type !== "transcript_end") || event.who !== "person") return false;
-    if (!theirs.has(event.id) && !cues.has(event.id)) (now() < cueUntil ? cues : theirs).add(event.id);
+    if (!theirs.has(event.id) && !cues.has(event.id)) {
+      const isTheirs = now() >= cueUntil;
+      (isTheirs ? theirs : cues).add(event.id);
+      if (!isTheirs) cueWritten = true;
+      // They said something, and the card is before the model: it needs no cue of its own any more.
+      else dropAgain();
+    }
     return cues.has(event.id);
   };
 
@@ -174,7 +214,23 @@ export function openLine(options: LineOptions): Promise<Line> {
     audio(pcm) {
       micAt = now();
       if (mic(pcm)) personAt = now();
-      if (socket.carriesSound || cueTimer !== undefined) return;
+      if (socket.carriesSound) return;
+      if (now() < cueUntil) {
+        const begun = begins(pcm);
+        if (cueTimer !== undefined) {
+          aside.push(pcm.slice());
+          while ((aside.length - 1) * pcm.length * 1_000 > ASIDE_MS * options.ticket.inputRate) aside.shift();
+          if (!begun) return;
+          endCue(true);
+          cueUntil = now();
+          cues.clear();
+          // Had it been no words, nothing would ask the model to look at the card.
+          dropAgain();
+          if (cueCard) notes.push({ jpeg: cueCard, left: 1, cue: "quiet", since: now(), again: true });
+          return pumpNotes();
+        }
+        if (begun && cueWritten) cueUntil = now();
+      }
       if (send(wire.audio(base64FromBytes(pcm)))) lastAudioAt = now();
     },
     frame: (jpeg, stream = "screen") => frame(jpeg, stream),
