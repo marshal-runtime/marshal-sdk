@@ -12,6 +12,7 @@ No dependencies. Runs in a page, an extension, Electron and Node.
 | `line.ts`, `webrtc.ts` | one open line, over a WebSocket or WebRTC |
 | `web-audio.ts`, `note-card.ts` | microphone and voice in a page; words drawn for a model that takes no text mid-call |
 | `host.ts` | `hostCall`: the one way to host a call. Picks the line, owns microphone and voice |
+| `internal.ts` | the parts below the host, as `@marshal/live-core/internal`: for platforms with sound of their own and surfaces from before `hostCall` |
 | `voice-player.ts` | plays the voice as it comes |
 | `call.ts` | the whole call: state, tools, eyes, typing, news, reconnecting |
 | `moments.ts` | when held news may be told, when a line went quiet, how long tool answers wait |

@@ -26,10 +26,11 @@ button.onclick = () => call.start();        // inside the click: browsers need i
 ## What the host owns
 
 - **Transport.** WebRTC wherever the platform has it. WebSocket only where it does not (a node process, the Mac app's script engine) and for gemini-4-live.
-- **Microphone.** Echo cancellation, noise suppression and gain control on. Mute sends silence; it never stops the stream.
+- **Microphone.** Echo cancellation, noise suppression and gain control on. Mute sends silence; it never stops the stream. Muted while the call is still connecting, it opens muted.
 - **Speaker.** Every word is played once, in order, as it comes. There is no pause, hold, volume or cut on a Duplex call, and no way to ask for one. Over a WebSocket a voice that is more than 250 ms behind catches up on silence only (below).
-- **Tool round trip.** Also across a dropped line.
-- **Reconnecting.** To the same `interaction.id` with the same ticket, microphone kept open and tools still running. A new ticket only after three failed tries, or when the ticket has expired: set its expiry to the longest call you allow. In 10 real calls cut while a tool ran, the call was back in 1.6 to 2.4 s and still knew what was said.
+- **Tool round trip.** Also across a dropped line: an answer, a typed word or news that the dead line may not have brought to the model is given again on the next one. The model can then get an answer a second time, under the same call id.
+- **Reconnecting.** To the same `interaction.id` with the same ticket, microphone kept open and tools still running. Without a network it is tried for 50 s (Google keeps a conversation for 60), and at once when the page is online again. A new ticket only after that, after three tries that Google refused, or when the ticket has expired: set its expiry to the longest call you allow. The new conversation is told what tools finished meanwhile and which still run. Over WebRTC, voice that the browser had not played yet ends with the dropped line.
+- **The end.** When Google ends the conversation, what the model said last is heard to its end (10 s at the most) before the call ends. In 10 real calls cut while a tool ran, the call was back in 1.6 to 2.4 s and still knew what was said.
 - **Measuring.** `call.sound()` says which transport runs and how far behind the voice is.
 
 ## What a surface may never do
@@ -38,12 +39,21 @@ button.onclick = () => call.start();        // inside the click: browsers need i
 2. Pause, hold, lower, cut, reorder or replay the voice, or decide from the microphone that it should.
 3. Wait for `interrupted`. Duplex never sends it.
 4. Copy the package's files.
+5. Import `@marshal/live-core/internal`. The package itself offers no player, no line and no `LiveCall`, and `context.call` in a tool is the same call a surface has.
 
 Need one of these? Change the host, for everyone, with a number.
 
 A screen that is worked from another process than the call's (a Marshal extension, while the app holds the call): that process makes the screen tools with `createHandsTools({ driver, decide })`, and the call's tools of the same names ask it.
 
-A platform with no web audio (the Mac app) passes a `device`: its microphone and its speaker. Four methods: start, play, flush, stop. The host paces the voice for it.
+`@marshal/live-core/internal` has the parts: for a platform with sound of its own, and for surfaces from before `hostCall`. Whoever uses it answers for the voice. A platform with no web audio (the Mac app) calls `hostCallOn(options, { device })` from there; `device` is its microphone and its speaker, in four methods: start, play, flush, stop. The host paces the voice for it.
+
+## Setting it up
+
+| Where | What it needs |
+|---|---|
+| Web page, Electron window | Load `dist/index.js` as it is or through a bundler. The content policy must allow `https://generativelanguage.googleapis.com` and `wss://generativelanguage.googleapis.com` in `connect-src`, and `blob:` in `script-src`; without `blob:`, use `tapUrl` |
+| Chrome extension | Its policy forbids `blob:` scripts, and without `tapUrl` the call fails at `start`. Copy `dist/mic-tap.js` into the extension and pass `tapUrl: chrome.runtime.getURL("mic-tap.js")` |
+| Node, a script engine | No microphone or speaker of its own: `hostCallOn` with a `device`. Without `OffscreenCanvas`, pass `drawNote` too, or typed words and news only reach a Duplex model with its next tool answer. Node 22 or later |
 
 ## Silence, over a WebSocket
 
@@ -58,6 +68,7 @@ Duplex sends ahead of the clock, silence included. Google: keep the queue near 2
 
 The last one is in Bots 0.8.24, confirmed on 12 live calls. The host's form of it (`catchUp` in `pcm.ts`) also keeps the quiet pieces next to a word. Replayed on 58 saved calls, over the whole call, a word is 0.21 s late (median) against 3.25 s with no limit.
 
+- What is already handed to the speakers (up to 250 ms) comes on top of the 250 ms that may wait, so silence starts to go at about 500 ms behind.
 - Only the inside of a pause goes: a soft consonant is as quiet as silence.
 - **There is no upper limit.** After a long network stall, or in one long sentence, the voice stays late until enough pauses have passed.
 - WebRTC needs none of this.

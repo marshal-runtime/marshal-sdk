@@ -16,6 +16,10 @@ export interface LiveSocket {
   readonly messageMax?: number;
   /** With carriesSound: plays 16 kHz sound into the call in place of the microphone. Resolves when it starts; false when it could not. */
   play?(sound: Int16Array): Promise<boolean>;
+  /** Where `onopen` does not say it: whether the server answered at all. */
+  readonly reached?: boolean;
+  /** The conversation is over: when the server hangs up now, the voice still on its way to the ear is heard to its end. close() closes it. */
+  linger?(): void;
   send(data: string): void;
   close(code?: number): void;
   onopen: ((event: Event) => void) | null;
@@ -47,6 +51,31 @@ export interface LineOptions {
   readonly now?: () => number;
 }
 
+/** Something the model was told, and when it went out. */
+interface Told {
+  readonly words: string;
+  readonly turn: boolean;
+  readonly now: boolean;
+  at?: number;
+}
+
+/** What a line that dropped may not have brought to the model. */
+export interface Unheard {
+  readonly answers: readonly ToolResult[];
+  readonly told: readonly { readonly words: string; readonly turn: boolean; readonly now: boolean }[];
+}
+
+/** A line that did not come up. `reached`: the server answered, and would not have it; otherwise nobody was there (no network). */
+export class LineRefused extends Error {
+  constructor(
+    message: string,
+    readonly reached: boolean,
+  ) {
+    super(message);
+    this.name = "LineRefused";
+  }
+}
+
 export interface Line {
   readonly takesText: boolean;
   /** The microphone and voice travel as media tracks, which only one line at a time can have. */
@@ -63,6 +92,10 @@ export interface Line {
   tell(words: string, options?: { turn?: boolean; now?: boolean }): void;
   /** Answers the model's calls. One too long for the line goes as an error that says so, for the model waits for every answer. Returns the calls whose own answer did not go. */
   results(results: readonly ToolResult[]): string[];
+  /** After a drop: what was never sent, or so shortly before the last word from the server that it may be lost. A dead line takes what it is given and says nothing. */
+  unheard(): Unheard;
+  /** The conversation is over; the voice is heard to its end before close(). */
+  linger(): void;
   close(): void;
 }
 
@@ -79,6 +112,8 @@ export const FRAME_GAP_MS = 1_050;
 const SILENCE_EVERY_MS = 250;
 /** Timers of a page in the background run late: this much is made up for at once, no more. */
 const SILENCE_MOST_MS = 2_000;
+/** What went out longer than this before the server was last heard has arrived. */
+const ARRIVES_MS = 1_000;
 const NOTE_STREAM = "notes";
 /** A note's picture is repeated so the model reliably reads it, then never again: an old note must not come back later in the call. */
 const NOTE_REPEATS = 2;
@@ -113,7 +148,12 @@ export function openLine(options: LineOptions): Promise<Line> {
   let micFirstUntil = 0;
   let keepAlive: ReturnType<typeof setInterval> | undefined;
   let noteTimer: ReturnType<typeof setTimeout> | undefined;
-  const notes: { jpeg: string; left: number; cue?: "now" | "quiet" | undefined; since: number }[] = [];
+  /** When the server was last heard, and what it was sent. */
+  let heardAt = now();
+  let told: Told[] = [];
+  let answered: { readonly answer: ToolResult; readonly at: number }[] = [];
+  const mayBeLost = ({ at }: { readonly at?: number }) => at === undefined || at >= heardAt - ARRIVES_MS;
+  const notes: { entry: Told; jpeg: string; left: number; cue?: "now" | "quiet" | undefined; since: number }[] = [];
   const mic = createSpeechGate(now);
   let personAt = -Infinity;
   let agentAt = -Infinity;
@@ -122,7 +162,7 @@ export function openLine(options: LineOptions): Promise<Line> {
   let cueUntil = -Infinity;
   const theirs = new Set<string>();
   const cues = new Set<string>();
-  let unshown: string[] = [];
+  let unshown: Told[] = [];
 
   const fits = (raw: string): boolean => socket.messageMax === undefined || encoder.encode(raw).length <= socket.messageMax;
   const send = (message: Record<string, unknown> | null): boolean => {
@@ -168,6 +208,7 @@ export function openLine(options: LineOptions): Promise<Line> {
     // Said over somebody's words, the cue is lost in them or cuts them off.
     const waits = next.cue === "quiet" && now() - next.since < CUE_WAIT_MS && (agentTalks || now() - Math.max(personAt, agentAt) < CUE_QUIET_MS);
     if (!waits && cueTimer === undefined && frame(next.jpeg, NOTE_STREAM)) {
+      next.entry.at ??= now();
       if (next.cue) playCue();
       next.cue = undefined;
       if (--next.left <= 0) notes.shift();
@@ -175,22 +216,27 @@ export function openLine(options: LineOptions): Promise<Line> {
     if (notes.length) noteTimer = setTimeout(pumpNotes, FRAME_GAP_MS / 4);
   };
   /** cue: false. The card that is up now, the last one to act on, and what to keep in mind that waits until a card to act on has been shown. */
-  let card: { jpeg: string; left: number; act: boolean } | undefined;
+  let card: { entry: Told; jpeg: string; left: number; act: boolean } | undefined;
   let before: string | undefined;
-  let quietNext: string | undefined;
+  let quietNext: { entry: Told; jpeg: string } | undefined;
   let asked = 0;
   const newest = { act: 0, quiet: 0 };
   const showCard = () => {
     clearTimeout(noteTimer);
     if (!card || closed) return;
     const wait = FRAME_GAP_MS - (now() - (lastFrameAt.get(NOTE_STREAM) ?? -Infinity));
-    if (wait <= 0 && frame(card.jpeg, NOTE_STREAM) && --card.left <= 0) {
-      card = quietNext === undefined ? undefined : { jpeg: quietNext, left: SHOWN_TIMES, act: false };
-      quietNext = undefined;
+    if (wait <= 0 && frame(card.jpeg, NOTE_STREAM)) {
+      // It took the place of the cards of its kind before it.
+      for (const entry of told.slice(0, told.indexOf(card.entry) + 1)) if (entry.turn === card.act) entry.at ??= now();
+      if (--card.left <= 0) {
+        card = quietNext && { ...quietNext, left: SHOWN_TIMES, act: false };
+        quietNext = undefined;
+      }
     }
     if (card) noteTimer = setTimeout(showCard, wait > 0 ? wait : FRAME_GAP_MS);
   };
-  const tellShown = (draw: DrawNote, words: string, turn: boolean, keep: () => void) => {
+  const tellShown = (draw: DrawNote, entry: Told, keep: () => void) => {
+    const { words, turn } = entry;
     const kind = turn ? "act" : "quiet";
     const order = (asked += 1);
     const text = !turn ? forMemory(words) : before === undefined ? words : `${words}\n\n${NOTE_HEADING}\n${before}`;
@@ -200,8 +246,8 @@ export function openLine(options: LineOptions): Promise<Line> {
       // Drawn later than the one that came after it.
       if (order < newest[kind]) return;
       newest[kind] = order;
-      if (!turn && card?.act) return void (quietNext = jpeg);
-      card = { jpeg, left: SHOWN_TIMES, act: turn };
+      if (!turn && card?.act) return void (quietNext = { entry, jpeg });
+      card = { entry, jpeg, left: SHOWN_TIMES, act: turn };
       showCard();
     }, keep);
   };
@@ -233,13 +279,20 @@ export function openLine(options: LineOptions): Promise<Line> {
     frame: (jpeg, stream = "screen") => frame(jpeg, stream),
     tell(words, { turn = true, now: atOnce = false } = {}) {
       if (wire.takesText) return void send(wire.say(words, turn));
-      const keep = () => void (unshown = [...unshown, words].slice(-6));
+      const entry: Told = { words, turn, now: atOnce };
+      told = [...told.filter(mayBeLost), entry];
+      const keep = () => {
+        unshown.push(entry);
+        if (unshown.length <= 6) return;
+        const oldest = unshown.shift();
+        told = told.filter((each) => each !== oldest);
+      };
       if (!options.drawNote) return keep();
-      if (options.cue === false) return tellShown(options.drawNote, words, turn, keep);
+      if (options.cue === false) return tellShown(options.drawNote, entry, keep);
       void Promise.resolve(options.drawNote(turn ? words : forMemory(words))).then(
         (jpeg) => {
           if (!jpeg) return keep();
-          notes.push({ jpeg, left: NOTE_REPEATS, since: now(), ...(turn ? { cue: atOnce ? "now" : "quiet" } : {}) });
+          notes.push({ entry, jpeg, left: NOTE_REPEATS, since: now(), ...(turn ? { cue: atOnce ? "now" : "quiet" } : {}) });
           pumpNotes();
         },
         keep,
@@ -253,13 +306,19 @@ export function openLine(options: LineOptions): Promise<Line> {
       const lost = results.filter((answer) => !carried(answer)).map(({ id }) => id);
       const answers = results.map((answer) => (lost.includes(answer.id) ? { id: answer.id, name: answer.name, result: TOO_LONG } : answer));
       const [first, ...rest] = answers as [ToolResult, ...ToolResult[]];
-      const telling = { ...first, result: { ...first.result, while_we_talked: unshown } };
+      const telling = { ...first, result: { ...first.result, while_we_talked: unshown.map(({ words }) => words) } };
       const tells = unshown.length > 0 && carried(telling);
       const sent = wire.results(tells ? [telling, ...rest] : answers).map(send);
       if (sent.includes(false)) return results.map(({ id }) => id);
-      if (tells) unshown = [];
+      answered = [...answered.filter(mayBeLost), ...results.map((answer) => ({ answer, at: now() }))];
+      if (tells) {
+        for (const entry of unshown) entry.at = now();
+        unshown = [];
+      }
       return lost;
     },
+    unheard: () => ({ answers: answered.filter(mayBeLost).map(({ answer }) => answer), told: told.filter(mayBeLost).map(({ words, turn, now: atOnce }) => ({ words, turn, now: atOnce })) }),
+    linger: () => socket.linger?.(),
     close() {
       if (closed) return;
       if (ready || !options.again) send(wire.bye);
@@ -277,14 +336,16 @@ export function openLine(options: LineOptions): Promise<Line> {
   };
 
   return new Promise<Line>((resolve, reject) => {
+    let opened = false;
     const refuse = (why: string) => {
       if (ready || closed) return;
       clearTimeout(timeout);
       line.close();
-      reject(new Error(why));
+      reject(new LineRefused(why, socket.reached ?? opened));
     };
     const timeout = setTimeout(() => refuse("The call took too long to connect."), options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS);
     socket.onopen = () => {
+      opened = true;
       if (!send(wire.hello)) refuse("The line failed to open.");
     };
     socket.onerror = () => refuse("The line failed to open.");
@@ -296,6 +357,7 @@ export function openLine(options: LineOptions): Promise<Line> {
       options.onDrop(why);
     };
     socket.onmessage = ({ data }) => {
+      heardAt = now();
       const raw = typeof data === "string" ? data : data && typeof data === "object" && "byteLength" in data ? decoder.decode(data as ArrayBuffer) : null;
       if (raw === null) return;
       let message: unknown;

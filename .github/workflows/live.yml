@@ -40,6 +40,7 @@ jobs:
           npm init -y > /dev/null
           npm install "$GITHUB_WORKSPACE"/packed/*.tgz
           node --input-type=module -e 'import { hostCall } from "@marshal/live-core"; import { mintLiveCall } from "@marshal/live-core/server"; if (typeof hostCall !== "function" || typeof mintLiveCall !== "function") process.exit(1);'
+          node --input-type=module -e 'import * as surface from "@marshal/live-core"; import { hostCallOn, LiveCall } from "@marshal/live-core/internal"; if ("LiveCall" in surface || typeof hostCallOn !== "function" || typeof LiveCall !== "function") process.exit(1);'
           test -s node_modules/@marshal/live-core/dist/mic-tap.js
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:

@@ -27,6 +27,8 @@ export function createRtcSocket(url: string, audio: WebAudio, onProblem?: (error
   let outgoing: RTCRtpSender | undefined;
   let theirMic: MediaStreamTrack | null = null;
   let cue: object | undefined;
+  let reached = false;
+  let lingering = false;
 
   const deliver = (data: string) => socket.onmessage?.({ data } as MessageEvent);
   const post = (raw: string) => {
@@ -87,7 +89,9 @@ export function createRtcSocket(url: string, audio: WebAudio, onProblem?: (error
       };
       opened.onopen = flush;
       opened.onmessage = ({ data }) => deliver(typeof data === "string" ? data : new TextDecoder().decode(data as ArrayBuffer));
-      opened.onclose = () => end(1000, "events channel closed");
+      opened.onclose = () => {
+        if (!lingering) end(1000, "events channel closed");
+      };
       if (opened.readyState === "open") flush();
     };
     await connection.setLocalDescription(await connection.createOffer());
@@ -104,6 +108,7 @@ export function createRtcSocket(url: string, audio: WebAudio, onProblem?: (error
       headers: { "content-type": "application/json", "x-goog-api-key": token },
       body: JSON.stringify({ offer_sdp: connection.localDescription?.sdp ?? "" }),
     });
+    reached = true;
     if (!response.ok) return end(1011, `answer refused ${response.status}`);
     const { answer_sdp: sdp } = (await response.json()) as { answer_sdp?: string };
     if (!sdp) return end(1011, "no answer sdp");
@@ -112,7 +117,14 @@ export function createRtcSocket(url: string, audio: WebAudio, onProblem?: (error
 
   const socket: LiveSocket = {
     get readyState() {
-      return state;
+      // A channel that was open and is not any more takes nothing: what is sent now would wait for a channel that never comes.
+      return state === 1 && (channel?.readyState === "closing" || channel?.readyState === "closed") ? 2 : state;
+    },
+    get reached() {
+      return reached;
+    },
+    linger() {
+      lingering = true;
     },
     binaryType: "arraybuffer",
     carriesSound: true,

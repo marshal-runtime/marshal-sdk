@@ -2,7 +2,7 @@
  * The one way to host a live audio call. A surface brings a ticket and tools, and gets a call; the microphone, the voice, the line and going back to it after a drop
  * are the host's, the same everywhere. HOST.md says what a surface may count on, and what it may never do.
  */
-import { LiveCall, type CallAudio, type CallState, type LiveCallOptions } from "./call.js";
+import { LiveCall, type CallAudio, type CallState, type CallTool, type LiveCallOptions, type ToolContext } from "./call.js";
 import type { LiveSocket } from "./line.js";
 import { drawNoteCard } from "./note-card.js";
 import { createVoicePlayer } from "./voice-player.js";
@@ -21,9 +21,14 @@ export interface VoiceDevice {
   stop(): void;
 }
 
-type HostsOwn = "audio" | "socket" | "notOverThem" | "askTurnOver" | "unheardWords" | "straight" | "onEnd" | "onProblem" | "onEvent";
+type HostsOwn = "audio" | "socket" | "notOverThem" | "askTurnOver" | "unheardWords" | "straight" | "onEnd" | "onProblem" | "onEvent" | "tools" | "otherTool";
+export type HostedTool = CallTool<HostedCall>;
+export type HostedToolContext = ToolContext<HostedCall>;
 
 export interface HostOptions extends Omit<LiveCallOptions, HostsOwn>, WebAudioOptions {
+  readonly tools?: Readonly<Record<string, HostedTool>>;
+  /** Runs every tool not in `tools` (a host whose tools live on a server). */
+  readonly otherTool?: (name: string, args: Record<string, unknown>, context: HostedToolContext) => Promise<Record<string, unknown>>;
   readonly on?: {
     /** Every change of what a screen shows. */
     readonly state?: (state: CallState) => void;
@@ -32,6 +37,10 @@ export interface HostOptions extends Omit<LiveCallOptions, HostsOwn>, WebAudioOp
     /** What comes over the line, for a trace. The voice itself is not in it. */
     readonly event?: (event: Exclude<LiveEvent, { type: "audio" }>) => void;
   };
+}
+
+/** What a platform brings that a page does not. Not for a surface: it reaches the sound (internal.ts). */
+export interface Platform {
   readonly device?: VoiceDevice;
   /** "websocket" where WebRTC exists needs a number that was measured at the speaker (HOST.md). */
   readonly transport?: "websocket";
@@ -64,14 +73,30 @@ const deviceAudio = (device: VoiceDevice): CallAudio => {
 };
 
 /** Makes a call. `start()` belongs in the click that asks for it: a browser lets sound begin only there. */
-export function hostCall({ on = {}, device, transport, tapUrl, microphone, ...options }: HostOptions): HostedCall {
+export const hostCall = (options: HostOptions): HostedCall => hostCallOn(options, {});
+
+/** The same call on a platform with sound of its own (the Mac app), or on a line of the caller's choice. */
+export function hostCallOn({ on = {}, tapUrl, microphone, tools, otherTool, ...options }: HostOptions, { device, transport }: Platform): HostedCall {
   let protocol: string | undefined;
   let audio: CallAudio | undefined;
   let carried: CallSound["transport"] | undefined;
   const problem = (error: unknown) => on.problem?.(error);
+  // A tool is handed the call a surface has, not the one that holds the sound.
+  const known = (context: ToolContext): HostedToolContext => ({ ...context, call: hosted });
   const call = new LiveCall({
     drawNote: drawNoteCard,
     ...options,
+    ...(tools
+      ? {
+          tools: Object.fromEntries(
+            Object.entries(tools).map(([name, tool]): [string, CallTool] => [
+              name,
+              { ...(tool.parallel ? { parallel: true } : {}), ...(tool.doing ? { doing: (args) => tool.doing?.(args) ?? name } : {}), run: (args, context) => tool.run(args, known(context)) },
+            ]),
+          ),
+        }
+      : {}),
+    ...(otherTool ? { otherTool: (name, args, context) => otherTool(name, args, known(context)) } : {}),
     straight: true,
     ticket: async (...asked) => {
       const ticket = await options.ticket(...asked);
@@ -89,7 +114,23 @@ export function hostCall({ on = {}, device, transport, tapUrl, microphone, ...op
     onEvent: (event) => (event.type === "audio" ? undefined : on.event?.(event)),
   });
   if (on.state) call.subscribe(() => on.state?.(call.getState()));
-  return Object.assign(call, {
+  const hosted: HostedCall = {
+    start: () => call.start(),
+    end: (reason) => call.end(reason),
+    setMuted: (muted) => call.setMuted(muted),
+    type: (text) => call.type(text),
+    tell: (text, how) => call.tell(text, how),
+    tellWhenQuiet: (news) => call.tellWhenQuiet(news),
+    pointed: (spot, how) => call.pointed(spot, how),
+    show: (jpeg, stream) => call.show(jpeg, stream),
+    lookAt: (name) => call.lookAt(name),
+    stopWork: () => call.stopWork(),
+    getState: () => call.getState(),
+    subscribe: (listener) => call.subscribe(listener),
+    get active() {
+      return call.active;
+    },
     sound: () => (!carried || !call.active ? undefined : { transport: carried, ...(carried === "websocket" ? { behindMs: Math.round(audio?.behindMs?.() ?? 0) } : {}) }),
-  });
+  };
+  return hosted;
 }

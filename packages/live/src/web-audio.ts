@@ -59,8 +59,13 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
   let microphone: MediaStream | undefined;
   let tap: AudioWorkletNode | undefined;
   let stopped = false;
+  let muted = false;
   let voice: VoicePlayer | undefined;
 
+  // A line that carries the microphone as a media track hears whatever the track carries, so the track itself goes quiet.
+  const quieten = () => {
+    for (const track of microphone?.getAudioTracks() ?? []) track.enabled = !muted;
+  };
   const flush = () => voice?.flush();
   const release = () => {
     flush();
@@ -83,6 +88,8 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
       voice = createVoicePlayer(speakers(player));
       await Promise.all([mic.resume(), player.resume()]);
       microphone = await (options.microphone?.() ?? navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } }));
+      // Muted while the person was still being asked for it: it opens muted.
+      quieten();
       if (stopped) return release();
       const url = options.tapUrl ?? URL.createObjectURL(new Blob([TAP], { type: "text/javascript" }));
       try {
@@ -146,9 +153,9 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
     flush,
     playing: () => voice?.playing() ?? false,
     behindMs: () => voice?.behindMs() ?? 0,
-    setMuted(muted) {
-      // A line that carries the microphone as a media track hears whatever the track carries, so the track itself goes quiet.
-      for (const track of microphone?.getAudioTracks() ?? []) track.enabled = !muted;
+    setMuted(next) {
+      muted = next;
+      quieten();
     },
     stop() {
       if (stopped) return;
