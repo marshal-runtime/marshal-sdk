@@ -9,6 +9,7 @@ export * from "./line.js";
 export * from "./moments.js";
 export * from "./note-card.js";
 export * from "./pcm.js";
+export { PersonVoice } from "./person-voice.js";
 export * from "./reflex.js";
 export * from "./session.js";
 export { TurnOver, type AskTurnOver, type TurnOverOptions } from "./turn-over.js";
