@@ -3,6 +3,7 @@
  */
 export { hostCall, type CallSound, type HostedCall, type HostedTool, type HostedToolContext, type HostOptions } from "./host.js";
 export { HANDS_TOOLS, SCREEN_TOOLS, type CallAction, type CallLine, type CallPhase, type CallState, type Eye } from "./call.js";
+export type { FrameSource, Sight } from "./sight.js";
 export type { DrawNote } from "./line.js";
 export type { QuietLine } from "./moments.js";
 export type { LiveEvent, LiveTicket, Side, ToolCall, ToolResult } from "./wire.js";

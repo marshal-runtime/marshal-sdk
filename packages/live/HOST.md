@@ -6,21 +6,22 @@ A surface asks for a call. The host runs it. The surface never touches sound.
 const call = hostCall({
   ticket: (carry) => api.openCall(carry),   // your server: a one-use token, never a key
   tools: { search_orders: { run: (args, { signal }) => api.search(args, signal) } },
-  eyes:  { screen: { frame: () => screenshotJpeg() } },
+  sight: { kind: "captured", frame: () => pictureOfTheirTab() },   // or "none", said out loud
   hands: { driver, decide },
   on: { state: draw, problem: report, end: saveNotes },
 });
 button.onclick = () => call.start();        // inside the click: browsers need it for sound
 ```
 
-## The five things a surface works with
+## The six things a surface works with
 
 | | What it is | Rule |
 |---|---|---|
 | **Ticket** | what your server returns to open one call: model, address, one-use token | instructions, voice and tool schemas are set on the server, when the call is made |
 | **Call** | `start`, `end`, `setMuted`, `type`, `tell`, `tellWhenQuiet`, `getState` | one object for the whole call, whatever happens to the line |
 | **Tools** | functions the model may call | answer within 15 s; trust the call you received, not the model saying "done" |
-| **Eyes and hands** | pictures of a screen (1 a second), and a driver that acts on it | optional |
+| **Sight** | who supplies the picture of what the person is looking at, one a second | every surface says it: a frame source, several in order, or `"none"` |
+| **Hands** | a driver that acts on the screen | optional |
 | **Events** | state, transcript lines, problems, end | for drawing and notes; never for steering the voice |
 
 ## What the host owns
@@ -35,6 +36,44 @@ button.onclick = () => call.start();        // inside the click: browsers need i
 - **The end.** When Google ends the conversation, what the model said last is heard to its end (10 s at the most) before the call ends. In 10 real calls cut while a tool ran, the call was back in 1.6 to 2.4 s and still knew what was said.
 - **Measuring.** `call.sound()` says which transport runs and how far behind the voice is.
 - **Sound the browser pauses** (a phone call, another app, a device that changed). The host starts it again at once, or with the next click or key where the browser insists on one; `problem` says so after a second. Words that came over a WebSocket meanwhile are heard then, not dropped.
+
+## Sight
+
+A model that sees the screen does what it is asked; one that does not, often only says so. Spoken orders on one test page, and how many got the press requested (24 Dec, real Duplex calls, recorded English voices):
+
+| What the call saw | Marley's setup | Google's bare sample |
+|---|---|---|
+| Nothing | 9 of 48 | 4 of 24 |
+| A drawing the page makes of itself | 29 of 48 | not run |
+| A screenshot a second | 41 of 48 | 18 of 24 |
+
+He does not act sooner with a picture, only more often. In a smaller run side by side the screenshot got 18 of 24 and the drawing 16 of 24, so the gap between those two is not settled.
+
+**Who supplies it.** A `FrameSource`: `{ kind, start?, frame, stop? }`.
+
+| `kind` | Who | When |
+|---|---|---|
+| `"captured"` | a host that can take real pixels: the Chrome extension its tab, the Mac app or Electron the window, a page the tab the person shared | first choice |
+| `"drawn"` | the page draws its own view, without asking the person | when nobody captures. It cannot show another tab, the inside of a frame, or a picture another site protects |
+| `"none"` instead of a source | nobody | a call that is not about a screen. The server's instructions then say that the model sees nothing |
+
+Give several in order (`sight: [captured, drawn]`): each second the first that has a picture is used, so a capture that stops is covered, and takes over again when it is back.
+
+**What the source owes.** `frame()` answers with what the person is on *now*, as base64 JPEG: it follows them to another tab or window, and never answers with a tab they left. With nothing to show it throws the reason in words a person can read ("Chrome does not let this page be captured"). A page that draws itself does so when it is hidden: the person is somewhere else. A password shows as dots, and what may not leave the machine is the source's to leave out.
+
+**What the host does.**
+
+- One picture a second on the stream `screen`, also when nothing changed. Google silently drops a second one within a second, per stream. A page that is slow to draw is asked less often, so drawing takes a fifth of its time at the most.
+- At most 1280 px on the long edge. Over WebRTC a picture must also fit one message (about 48 KB of JPEG): a larger one is made smaller, first in quality, then in size.
+- A source that does not answer within 3 s counts as having none for that second.
+- After 3 s without any picture the model is told so, once, on a card it does not speak about: it cannot see the screen, why, that the last picture is old, and to use its tools or ask. Once more when it sees again. A new conversation after a drop is told anew.
+- `getState().sight` says which kind the call sees now, `sightProblem` why it sees nothing. A surface shows the person that the call is looking.
+
+**What it costs.** $0.105 a minute with pictures against $0.09 without (Google's prices).
+
+`eyes` and `lookAt` stay for something beside the screen that is looked at for a while, such as a camera. Its name is its stream, so it may not be called `screen` on a call with sight.
+
+**Open.** Google prefers a video track to pictures for a screen over WebRTC: it would carry more than 48 KB a second allows, but it cannot be started in the middle of a call. Not built or measured.
 
 ## What a surface may never do
 

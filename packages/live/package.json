@@ -1,6 +1,6 @@
 {
   "name": "@marshal/live-core",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "One live voice and interface-control core: the Gemini Live line, the call, and the hands that drive any interface. No dependencies; runs in a browser, an extension, Electron and Node.",
   "type": "module",

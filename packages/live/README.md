@@ -14,6 +14,7 @@ No dependencies. Runs in a page, an extension, Electron and Node.
 | `host.ts` | `hostCall`: the one way to host a call. Picks the line, owns microphone and voice |
 | `internal.ts` | the parts below the host, as `@marshal/live-core/internal`: for platforms with sound of their own and surfaces from before `hostCall` |
 | `voice-player.ts` | plays the voice as it comes |
+| `sight.ts` | the picture a second of what the person is looking at: who supplies it, its size, what the model is told without one |
 | `call.ts` | the whole call: state, tools, eyes, typing, news, reconnecting |
 | `moments.ts` | when held news may be told, when a line went quiet, how long tool answers wait |
 | `driver.ts` | what an interface implements once to be driven |

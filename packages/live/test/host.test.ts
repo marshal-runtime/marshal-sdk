@@ -156,7 +156,7 @@ test("a page with WebRTC uses it for Duplex", async (t) => {
     mock.timers.reset();
   });
   const microphone = async () => ({ getTracks: () => [], getAudioTracks: () => [] }) as unknown as MediaStream;
-  const call = hostCall({ microphone, tapUrl: "tap.js", ticket: async () => ({ protocol: "interactions", model: "m", socketUrl: "wss://line.test/live", token: "t", interactionId: "i", inputRate: 16_000, outputRate: 24_000 }) });
+  const call = hostCall({ sight: "none", microphone, tapUrl: "tap.js", ticket: async () => ({ protocol: "interactions", model: "m", socketUrl: "wss://line.test/live", token: "t", interactionId: "i", inputRate: 16_000, outputRate: 24_000 }) });
   const started = call.start();
   await flush();
   mock.timers.tick(1);

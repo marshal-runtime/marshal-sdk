@@ -11,6 +11,7 @@ import { AUDIBLE_RMS, rmsOf } from "./pcm.js";
 import { MicTail } from "./mic-tail.js";
 import { PersonVoice } from "./person-voice.js";
 import { Reflex, type ReflexOptions } from "./reflex.js";
+import { fitPicture, SIGHT_STREAM, SightLoop, type FrameSource, type Sight } from "./sight.js";
 import { TurnOver, type AskTurnOver } from "./turn-over.js";
 import type { Spot } from "./driver.js";
 import type { LiveEvent, LiveTicket, Side, ToolCall, ToolResult } from "./wire.js";
@@ -40,6 +41,9 @@ export interface CallState {
   readonly lines: readonly CallLine[];
   readonly actions: readonly CallAction[];
   readonly startedAt?: number;
+  /** Who supplies the picture of the person's screen that the model sees now; without one, `sightProblem` says why. */
+  readonly sight?: FrameSource["kind"];
+  readonly sightProblem?: string;
   readonly eyes?: string;
   readonly eyesProblem?: string;
 }
@@ -104,7 +108,9 @@ export interface LiveCallOptions {
   readonly otherTool?: (name: string, args: Record<string, unknown>, context: ToolContext) => Promise<Record<string, unknown>>;
   /** Hands on an interface. The call then also answers the tools in HANDS_TOOLS. */
   readonly hands?: HandsOptions & { /** false: only the model's own tool calls move the hands. minConfidence: higher where most talk is not about the screen. */ readonly reflex?: false | Pick<ReflexOptions, "minConfidence" | "onDecision" | "when" | "show">; /** The eyes whose pictures show exactly what these hands work on. With one, a part of the picture can be pointed at. */ readonly eye?: string | readonly string[] };
-  /** What the call can look at, by name. The name is also the picture stream's. */
+  /** Who supplies a picture a second of what the person is looking at (sight.ts). */
+  readonly sight?: Sight;
+  /** What the call can look at beside that, by name. The name is also the picture stream's. */
   readonly eyes?: Readonly<Record<string, Eye>>;
   readonly drawNote?: DrawNote;
   /** false: note cards are only shown, without the spoken cue that takes the microphone's place for 1.4 s (line.ts). */
@@ -209,6 +215,8 @@ const WORDS_LATE_MAX_MS = 10_000;
 const STARTED: Record<string, unknown> = { ok: true, state: "started", note: "running; its result will arrive as an APP NOTE card" };
 const notHeard = (said: string): string => `They did not hear you say "${said}": they were talking, so it was not played. Say it again only if they still need it.`;
 const inOneGo = (news: readonly string[]): string => (news.length === 1 ? (news[0] ?? "") : news.map((item, index) => `${index + 1}. ${item}`).join("\n"));
+const cannotSee = (why: string): string => `You cannot see their screen now: ${why} Any picture of it from before is old. Don't say or guess what is on it: use your tools, or ask them.`;
+const SEES_AGAIN = "You see their screen again: the newest picture is what they are looking at now.";
 const POINTED_TEXT = 400;
 const stillAtWork = (names: readonly string[]): string => `Still at work from before, do not start it again: ${names.join(", ")}. What it brings will be told when it is done.`;
 const MAX_FAILED_REOPENS = 3;
@@ -335,9 +343,14 @@ export class LiveCall {
   private eyesRun = 0;
   private lastPicture: string | undefined;
   private eye: Eye | undefined;
+  private sight: SightLoop | undefined;
+  /** Whether the model was last told that it sees nothing; undefined when a line dropped before that surely arrived. And the words it was told so in. */
+  private toldBlind: boolean | undefined = false;
+  private readonly sightWords = new Set<string>();
 
   constructor(private readonly options: LiveCallOptions) {
     const { hands } = options;
+    if (this.frameSources().length && options.eyes?.[SIGHT_STREAM]) throw new Error(`On a call with sight no eye may be called "${SIGHT_STREAM}".`);
     let handsTools: Readonly<Record<string, CallTool>> = {};
     if (hands) {
       const made = createHandsTools({
@@ -346,7 +359,7 @@ export class LiveCall {
           this.showStep(step);
           hands.onStep?.(step);
         },
-        seeing: () => this.current.eyes,
+        seeing: () => this.current.eyes ?? (this.current.sight && SIGHT_STREAM),
         reflex: () => this.reflex,
         stop: () => this.stopWork(),
       });
@@ -429,6 +442,7 @@ export class LiveCall {
     this.movedAt = Date.now();
     this.moments = setInterval(() => this.atMoment(), MOMENT_EVERY_MS);
     this.set({ phase: "live", startedAt: Date.now() });
+    this.openSight();
   }
 
   end(reason = "Call ended"): void {
@@ -693,9 +707,11 @@ export class LiveCall {
     this.eye = source;
     const once = async (): Promise<string | undefined> => {
       try {
-        const picture = await source.frame();
+        const taken = await source.frame();
         if (eyesRun !== this.eyesRun) return undefined;
-        if (!picture) return "No picture came.";
+        if (!taken) return "No picture came.";
+        const picture = await fitPicture(taken, this.line?.pictureMax);
+        if (eyesRun !== this.eyesRun) return undefined;
         // A line that just opened may refuse this one for coming too soon; the next is a second away.
         if (picture !== this.lastPicture && this.line?.frame(picture, name)) this.lastPicture = picture;
         return undefined;
@@ -728,6 +744,31 @@ export class LiveCall {
     return undefined;
   }
 
+  private frameSources(): readonly FrameSource[] {
+    const { sight = "none" } = this.options;
+    return sight === "none" ? [] : [sight].flat();
+  }
+
+  private openSight(): void {
+    const sources = this.frameSources();
+    if (!sources.length) return;
+    this.sight = new SightLoop({
+      sources,
+      everyMs: this.options.frameEveryMs ?? FRAME_GAP_MS,
+      send: (jpeg) => this.line?.frame(jpeg, SIGHT_STREAM) ?? false,
+      maxChars: () => this.line?.pictureMax,
+      onChange: ({ kind, problem }) => {
+        if (kind !== this.current.sight || problem !== this.current.sightProblem) this.set({ sight: kind, sightProblem: problem });
+        const blind = problem !== undefined;
+        if (blind === this.toldBlind || this.current.phase !== "live" || !this.line) return;
+        this.toldBlind = blind;
+        const words = blind ? cannotSee(problem) : SEES_AGAIN;
+        this.sightWords.add(words);
+        this.tell(words, { turn: false });
+      },
+    });
+  }
+
   private closeEyes(): void {
     this.eyesRun += 1;
     this.lastPicture = undefined;
@@ -754,8 +795,9 @@ export class LiveCall {
     if (lineRun !== this.lineRun) return line.close();
     this.line = line;
     this.giveLateWords(line);
-    // A new line has seen nothing yet.
+    // A new line has seen nothing yet, and was told nothing.
     this.lastPicture = undefined;
+    this.toldBlind = false;
   }
 
   private connect(ticket: LiveTicket, audio: CallAudio, on: { event(event: LiveEvent): void; drop(): void }, again = false): Promise<Line> {
@@ -776,6 +818,7 @@ export class LiveCall {
     this.ticket = ticket;
     this.line = line;
     this.lastPicture = undefined;
+    this.toldBlind = false;
     this.openEars(ticket, lineRun);
   }
 
@@ -952,7 +995,9 @@ export class LiveCall {
       if (!this.news.length) this.newsSince = Date.now();
       this.news.unshift(...telling.news);
     }
-    this.late.unshift(...told.filter(({ words }) => words !== telling?.words));
+    // What it sees may have changed since: the next look tells how it is then.
+    if (told.some(({ words }) => this.sightWords.has(words))) this.toldBlind = undefined;
+    this.late.unshift(...told.filter(({ words }) => words !== telling?.words && !this.sightWords.has(words)));
   }
 
   /** Google ended the conversation. What it said last is still on its way to the ear: the call ends when that was heard. */
@@ -1016,6 +1061,8 @@ export class LiveCall {
     this.late = [];
     this.telling = undefined;
     this.closeEyes();
+    this.sight?.stop();
+    this.sight = undefined;
     this.stopWork();
     this.outlived.clear();
     this.closeLine();
@@ -1024,7 +1071,7 @@ export class LiveCall {
     this.held?.stop();
     this.audio?.stop();
     this.audio = undefined;
-    this.set({ phase, reason, speaking: false, eyes: undefined, eyesProblem: undefined, actions: this.current.actions.map((action) => (action.status === "running" ? { ...action, status: "failed" as const } : action)) });
+    this.set({ phase, reason, speaking: false, eyes: undefined, eyesProblem: undefined, sight: undefined, sightProblem: undefined, actions: this.current.actions.map((action) => (action.status === "running" ? { ...action, status: "failed" as const } : action)) });
     this.options.onEnd?.(this.current);
   }
 

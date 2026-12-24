@@ -5,6 +5,7 @@
 import { LiveCall, type CallAudio, type CallState, type CallTool, type LiveCallOptions, type ToolContext } from "./call.js";
 import type { LiveSocket } from "./line.js";
 import { drawNoteCard } from "./note-card.js";
+import type { Sight } from "./sight.js";
 import { createVoicePlayer } from "./voice-player.js";
 import { createWebAudio, type WebAudio, type WebAudioOptions } from "./web-audio.js";
 import { createRtcSocket } from "./webrtc.js";
@@ -25,7 +26,9 @@ type HostsOwn = "audio" | "socket" | "notOverThem" | "askTurnOver" | "unheardWor
 export type HostedTool = CallTool<HostedCall>;
 export type HostedToolContext = ToolContext<HostedCall>;
 
-export interface HostOptions extends Omit<LiveCallOptions, HostsOwn>, WebAudioOptions {
+export interface HostOptions extends Omit<LiveCallOptions, HostsOwn | "sight">, WebAudioOptions {
+  /** Who supplies a picture a second of what the person is looking at. "none" for a call that is not about a screen: the server's instructions then say that it sees nothing. */
+  readonly sight: Sight;
   readonly tools?: Readonly<Record<string, HostedTool>>;
   /** Runs every tool not in `tools` (a host whose tools live on a server). */
   readonly otherTool?: (name: string, args: Record<string, unknown>, context: HostedToolContext) => Promise<Record<string, unknown>>;

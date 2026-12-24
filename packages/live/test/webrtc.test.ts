@@ -131,6 +131,7 @@ function page(t: TestContext, options: Partial<HostOptions> = {}) {
   const before = Object.fromEntries(Object.keys(globals).map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
   for (const [name, value] of Object.entries(globals)) Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
   const call = hostCall({
+    sight: "none",
     tapUrl: "tap.js",
     microphone: () => new Promise((resolve) => void (allow = resolve)),
     ticket: async () => ({ protocol: "interactions", model: "m", socketUrl: "wss://line.test/live", token: "t", interactionId: "i", inputRate: 16_000, outputRate: 24_000 }),

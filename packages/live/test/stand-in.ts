@@ -60,6 +60,7 @@ export async function start(t: TestContext, options: Partial<HostOptions> = {}, 
       return { protocol, model: "m", socketUrl: "wss://line.test/live", token: `t${asked.length}`, interactionId: `i${asked.length}`, inputRate: 16_000, outputRate: 24_000, ...(expiresAt ? { expiresAt } : {}) };
     },
     retryDelay: async () => {},
+    sight: "none",
     ...options,
   }, {
     device: { start: async (onBlock) => void (device.mic = onBlock), play: (pcm) => void played.push(new Int16Array(pcm)[0] ?? 0), flush: () => void (device.flushed += 1), stop: () => void (device.stopped += 1) },

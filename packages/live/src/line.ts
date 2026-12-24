@@ -90,6 +90,8 @@ export interface Line {
   readonly takesText: boolean;
   /** The microphone and voice travel as media tracks, which only one line at a time can have. */
   readonly carriesSound: boolean;
+  /** The longest picture (base64) one message carries; undefined without a limit. */
+  readonly pictureMax: number | undefined;
   /** Whether what is sent now goes out. */
   readonly open: boolean;
   /** `silent`: nobody speaks in it (mic-tail.ts); it matters only while late words go before it. */
@@ -116,6 +118,8 @@ export interface Line {
 
 const OPEN = 1;
 const TOO_LONG = { ok: false, error: "The answer was too long for this call and was left out. What was asked for may have been done. Ask for less at a time." };
+/** What a message holds beside its picture. */
+const PICTURE_ENVELOPE = 500;
 const encoder = new TextEncoder();
 const CONNECT_TIMEOUT_MS = 15_000;
 /** The Interactions API silently drops a stream's pictures sent faster than one a second. */
@@ -303,6 +307,7 @@ export function openLine(options: LineOptions): Promise<Line> {
   const line: Line = {
     takesText: wire.takesText,
     carriesSound: socket.carriesSound === true,
+    pictureMax: socket.messageMax === undefined ? undefined : socket.messageMax - PICTURE_ENVELOPE,
     get open() {
       return !closed && socket.readyState === OPEN;
     },
