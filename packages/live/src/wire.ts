@@ -39,6 +39,8 @@ export type LiveEvent =
   | { type: "resume_handle"; handle: string }
   /** The server is about to drop this line: open another. leftMs: how long it still works, where the server says so. */
   | { type: "moving"; leftMs?: number }
+  /** The conversation is over on the server: there is nothing to go back to. */
+  | { type: "completed" }
   | { type: "error"; message: string };
 
 /** What a server hands a client to open one line. It carries no key. */
@@ -124,8 +126,12 @@ function earsWire(ticket: LiveTicket): Wire {
   };
 }
 
+/** Who says each piece of writing that is open. A second line to the same interaction goes on with one the first line opened, and does not say again whose it is. */
+const openSides = new WeakMap<LiveTicket, Map<string, Side>>();
+
 function interactionsWire(ticket: LiveTicket): Wire {
-  const sides = new Map<string, Side>();
+  const sides = openSides.get(ticket) ?? new Map<string, Side>();
+  openSides.set(ticket, sides);
   return {
     takesText: false,
     url: `${ticket.socketUrl}?auth_token=${encodeURIComponent(ticket.token)}`,
@@ -167,6 +173,8 @@ function interactionsWire(ticket: LiveTicket): Wire {
           return message.status === "idle" ? [{ type: "turn_complete" }] : [];
         case "interaction.requires_reconnection":
           return [{ type: "moving" }];
+        case "interaction.completed":
+          return [{ type: "completed" }];
         case "error":
           return [{ type: "error", message: text(isRecord(message.error) ? message.error.message : message.error) || "The line failed." }];
         default:

@@ -3,14 +3,17 @@
  * still talking, and the line reopened with what was said when it drops. A surface gives it a way to get a ticket, its sound, its tools and its driver.
  */
 import { HeldVoice } from "./hold-voice.js";
-import { Hands, type HandsOptions, type HandsStep } from "./hands.js";
-import { FRAME_GAP_MS, openLine, type DrawNote, type Line, type LiveSocket } from "./line.js";
+import type { Hands, HandsOptions, HandsStep } from "./hands.js";
+import { createHandsTools } from "./hands-tools.js";
+import { FRAME_GAP_MS, LineRefused, openLine, type DrawNote, type Line, type LiveSocket, type Unheard } from "./line.js";
 import { answersWaitMs, LINE_QUIET_MS, MOVE_QUIET_MS, NEWS_HEARD_MS, newsMayGo, PERSON_WAITS_MS, SENTENCE_OVER_MS, type QuietLine } from "./moments.js";
 import { AUDIBLE_RMS, rmsOf } from "./pcm.js";
+import { MicTail } from "./mic-tail.js";
 import { PersonVoice } from "./person-voice.js";
 import { Reflex, type ReflexOptions } from "./reflex.js";
+import { fitPicture, SIGHT_STREAM, SightLoop, type FrameSource, type Sight } from "./sight.js";
 import { TurnOver, type AskTurnOver } from "./turn-over.js";
-import type { Area, Mark, Spot } from "./driver.js";
+import type { Spot } from "./driver.js";
 import type { LiveEvent, LiveTicket, Side, ToolCall, ToolResult } from "./wire.js";
 import { wordStarts } from "./words.js";
 
@@ -38,6 +41,9 @@ export interface CallState {
   readonly lines: readonly CallLine[];
   readonly actions: readonly CallAction[];
   readonly startedAt?: number;
+  /** Who supplies the picture of the person's screen that the model sees now; without one, `sightProblem` says why. */
+  readonly sight?: FrameSource["kind"];
+  readonly sightProblem?: string;
   readonly eyes?: string;
   readonly eyesProblem?: string;
 }
@@ -48,22 +54,25 @@ export interface CallAudio {
    * microphone took as well (`taken`): with stretches of it blanked, a loud fan stands out of the room and passes for the person (notOverThem).
    */
   start(onBlock: (pcm: Int16Array, taken?: Int16Array) => void): Promise<void>;
-  play(pcm: ArrayBuffer, sampleRate: number): void;
+  /** `realtime`: the voice of a Duplex line, in step with the microphone. It is never cut, held or lowered here; what piles up loses its silence (pcm.ts catchUp). */
+  play(pcm: ArrayBuffer, sampleRate: number, realtime?: boolean): void;
   /** The person cut in: drop everything not yet heard. */
   flush(): void;
   /** Where the microphone travels as a media track (WebRTC), muting has to silence it here: the call can only stop sending blocks. */
   setMuted?(muted: boolean): void;
   /** Whether the voice is still coming out of the speakers. Without it the call takes the voice to be over when it stops arriving. */
   playing?(): boolean;
+  /** How far behind the line the voice is heard, where this side plays it. */
+  behindMs?(): number;
   stop(): void;
 }
 
-export interface ToolContext {
+export interface ToolContext<Call = LiveCall> {
   /** Every tool the model asked for in the same breath, this one included. */
   readonly batch: readonly string[];
   /** Fires when the model takes the call back, the person says stop, or the call ends. */
   readonly signal: AbortSignal;
-  readonly call: LiveCall;
+  readonly call: Call;
   /** Rewrites the line the screen shows for this call of the tool ("Sent to Airflow monitor"). */
   label(text: string): void;
   /** Sends a picture of the screen (base64 JPEG) with this answer. */
@@ -78,12 +87,12 @@ export interface Eye {
   stop?(): void;
 }
 
-export interface CallTool {
+export interface CallTool<Call = LiveCall> {
   /** What the screen shows while it runs. */
   readonly doing?: (args: Record<string, unknown>) => string;
   /** Beside whatever else runs. Otherwise tools run in the order they were asked for. */
   readonly parallel?: boolean;
-  run(args: Record<string, unknown>, context: ToolContext): Promise<Record<string, unknown>>;
+  run(args: Record<string, unknown>, context: ToolContext<Call>): Promise<Record<string, unknown>>;
 }
 
 export interface LiveCallOptions {
@@ -99,9 +108,13 @@ export interface LiveCallOptions {
   readonly otherTool?: (name: string, args: Record<string, unknown>, context: ToolContext) => Promise<Record<string, unknown>>;
   /** Hands on an interface. The call then also answers the tools in HANDS_TOOLS. */
   readonly hands?: HandsOptions & { /** false: only the model's own tool calls move the hands. minConfidence: higher where most talk is not about the screen. */ readonly reflex?: false | Pick<ReflexOptions, "minConfidence" | "onDecision" | "when" | "show">; /** The eyes whose pictures show exactly what these hands work on. With one, a part of the picture can be pointed at. */ readonly eye?: string | readonly string[] };
-  /** What the call can look at, by name. The name is also the picture stream's. */
+  /** Who supplies a picture a second of what the person is looking at (sight.ts). */
+  readonly sight?: Sight;
+  /** What the call can look at beside that, by name. The name is also the picture stream's. */
   readonly eyes?: Readonly<Record<string, Eye>>;
   readonly drawNote?: DrawNote;
+  /** false: note cards are only shown, without the spoken cue that takes the microphone's place for 1.4 s (line.ts). */
+  readonly cue?: false;
   readonly onEnd?: (state: CallState) => void;
   readonly onProblem?: (error: unknown) => void;
   /** Everything that comes over the line, before the call acts on it: for a trace or a host with its own screen. */
@@ -112,8 +125,16 @@ export interface LiveCallOptions {
    * While the person speaks, and until they have been quiet for a while, the agent's voice is held (hold-voice.ts): after a short word it goes on from the same place,
    * after more only what answers all of it is played. onEvent then has the voice as it is heard, and the agent is told what they did not hear. Only on an
    * Interactions line, which sends no event when it is interrupted; not for a voice that arrives as a media track.
+   *
+   * Leave it off: a Duplex model gives way by itself, and holding its voice makes it late (Google's Duplex guide; Omer, 2026-12-24). No surface sets it any more.
    */
   readonly notOverThem?: boolean;
+  /**
+   * On an Interactions line, as Google's guide has it: the voice goes to `audio` as it comes, silence included, and is never flushed; and a line that drops is opened
+   * again to the same interaction, which still knows the talk and waits for the answers of the tools that run. host.ts always sets it. Without effect on a Bidi line;
+   * notOverThem does not go with it.
+   */
+  readonly straight?: true;
   /**
    * With notOverThem: asked once they go quiet, whether they have finished. Sure that they have, the voice waits 0.9 s of quiet instead of 2 s; sure that they stopped
    * in the middle of a thought, 3.2 s (hold-voice.ts waitFor). Without it, or without an answer, it is always 2 s.
@@ -191,12 +212,24 @@ const ACTIONS_KEPT = 6;
 const MOMENT_EVERY_MS = 400;
 /** Words written down now were said this lately at the most. */
 const WORDS_LATE_MAX_MS = 10_000;
-const STARTED = { ok: true, state: "started", note: "running; its result will arrive as an APP NOTE card" } as const;
+const STARTED: Record<string, unknown> = { ok: true, state: "started", note: "running; its result will arrive as an APP NOTE card" };
 const notHeard = (said: string): string => `They did not hear you say "${said}": they were talking, so it was not played. Say it again only if they still need it.`;
 const inOneGo = (news: readonly string[]): string => (news.length === 1 ? (news[0] ?? "") : news.map((item, index) => `${index + 1}. ${item}`).join("\n"));
+const cannotSee = (why: string): string => `You cannot see their screen now: ${why} Any picture of it from before is old. Don't say or guess what is on it: use your tools, or ask them.`;
+const SEES_AGAIN = "You see their screen again: the newest picture is what they are looking at now.";
 const POINTED_TEXT = 400;
 const stillAtWork = (names: readonly string[]): string => `Still at work from before, do not start it again: ${names.join(", ")}. What it brings will be told when it is done.`;
 const MAX_FAILED_REOPENS = 3;
+/** Google keeps a conversation nobody is connected to for 60 s: it is tried for this long, each try for BACK_TIMEOUT_MS at the most. */
+const BACK_WITHIN_MS = 50_000;
+const BACK_TIMEOUT_MS = 8_000;
+const BACK_EVERY_MS = 4_000;
+/** Duplex sends sound without a break. Its longest pause in 11 recorded calls was 5.1 s; after this long without anything the line is dead. */
+const DEAD_AFTER_MS = 10_000;
+/** A try to open a new conversation is not spent on a page that has no network; it is waited for this long. */
+const OFFLINE_WAIT_MS = 30_000;
+/** The end of the voice after Google ended the conversation is waited for this long. */
+const HEARD_OUT_MS = 10_000;
 /** A line that is about to be dropped and does not say when is used for this long at most. */
 const LINE_LEFT_MS = 60_000;
 /** The call is on another line this long before the old one is dropped, also when nobody paused. */
@@ -214,13 +247,20 @@ const EARS_KEPT_MS = 10_000;
 /** The voice model writes words down up to this long after they were said. */
 const MODEL_WRITES_LATE_MS = 3_000;
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
-/** A model's box, [top, left, bottom, right] from 0 to 1000, as shares of the view. */
-function areaOf(box: unknown): Area | undefined {
-  if (!Array.isArray(box) || box.length !== 4) return undefined;
-  const [top, left, bottom, right] = box.map((edge) => Math.min(1, Math.max(0, Number(edge) / 1_000)));
-  return top !== undefined && left !== undefined && bottom !== undefined && right !== undefined && bottom > top && right > left ? [left, top, right, bottom] : undefined;
-}
+/** Only a page says these; elsewhere there is nothing to listen to. */
+const page = globalThis as { addEventListener?: Window["addEventListener"]; removeEventListener?: Window["removeEventListener"]; navigator?: { onLine?: boolean } };
+const offline = () => page.navigator?.onLine === false;
+/** This long, or until the page says that its network is back. */
+const sleepOrOnline = (ms: number) =>
+  new Promise<void>((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      page.removeEventListener?.("online", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    page.addEventListener?.("online", done);
+  });
 const words = (value: unknown): string => (typeof value === "string" ? value : "");
 const messageOf = (error: unknown, fallback: string): string => (error instanceof Error && error.message ? error.message : fallback);
 
@@ -236,6 +276,10 @@ export class LiveCall {
   /** Bumped by every start and end, so what an earlier call was still waiting for is dropped. */
   private run = 0;
   private lineRun = 0;
+  /** The line dropped and is being opened again to the same interaction. */
+  private goingBack = false;
+  /** Google ended the conversation; the last of the voice is still being heard. */
+  private over = false;
   private queue: Promise<unknown> = Promise.resolve();
   private readonly running = new Map<string, { readonly name: string; readonly stop: AbortController }>();
   /** The calls that run one after another and are not done. */
@@ -278,17 +322,20 @@ export class LiveCall {
   private askedAt = 0;
   private agentHeardAt = 0;
   private personVoice = new PersonVoice();
+  private readonly micTail = new MicTail();
+  /** From when on no line may have heard the person; undefined while one does. */
+  private unheardSince: number | undefined;
   private movedAt = 0;
   private personWaits = false;
   private quietTold = false;
   private news: string[] = [];
   private newsSince = 0;
   /** News it was given and has not finished telling: a line that drops now takes it along, so the next line is given it again. */
-  private telling: { readonly news: readonly string[]; readonly at: number; heardMs: number; lostMs: number } | undefined;
+  private telling: { readonly news: readonly string[]; readonly words: string; readonly at: number; heardMs: number; lostMs: number } | undefined;
   /** News that was cut short and told again: it is once, or a person who talks a lot hears it over and over. */
   private toldAgain = new Set<string>();
-  /** What tools brought that a line gone since had asked for: the next line is told. */
-  private late: { readonly words: string; readonly picture?: string }[] = [];
+  /** What the next line is told: what tools brought that a line gone since had asked for, and what was said to the agent while there was none. */
+  private late: { readonly words: string; readonly picture?: string; readonly turn?: boolean; readonly now?: boolean }[] = [];
   private moments: ReturnType<typeof setInterval> | undefined;
   private answersSince = 0;
   private answersTimer: ReturnType<typeof setTimeout> | undefined;
@@ -296,23 +343,32 @@ export class LiveCall {
   private eyesRun = 0;
   private lastPicture: string | undefined;
   private eye: Eye | undefined;
-  private changeOkay = false;
+  private sight: SightLoop | undefined;
+  /** Whether the model was last told that it sees nothing; undefined when a line dropped before that surely arrived. And the words it was told so in. */
+  private toldBlind: boolean | undefined = false;
+  private readonly sightWords = new Set<string>();
 
   constructor(private readonly options: LiveCallOptions) {
     const { hands } = options;
+    if (this.frameSources().length && options.eyes?.[SIGHT_STREAM]) throw new Error(`On a call with sight no eye may be called "${SIGHT_STREAM}".`);
+    let handsTools: Readonly<Record<string, CallTool>> = {};
     if (hands) {
-      this.hands = new Hands({
+      const made = createHandsTools({
         ...hands,
-        allowChange: async (step, look, goal, asked) => this.changeOkay || (await (hands.allowChange?.(step, look, goal, asked) ?? false)),
         onStep: (step) => {
           this.showStep(step);
           hands.onStep?.(step);
         },
+        seeing: () => this.current.eyes ?? (this.current.sight && SIGHT_STREAM),
+        reflex: () => this.reflex,
+        stop: () => this.stopWork(),
       });
+      this.hands = made.hands;
+      handsTools = made.tools;
       hands.driver.onStop?.(() => this.stopWork());
       if (hands.reflex !== false) this.reflex = new Reflex({ hands: this.hands, ...hands.reflex, ...(options.onProblem ? { onProblem: options.onProblem } : {}) });
     }
-    if (options.notOverThem)
+    if (options.notOverThem && !options.straight)
       this.held = new HeldVoice({
         deliver: (event) => this.onEvent(event),
         onUnheard: (said, ms) => {
@@ -331,7 +387,7 @@ export class LiveCall {
         ask: options.askTurnOver,
         ...(options.onProblem ? { onProblem: options.onProblem } : {}),
       });
-    this.tools = { ...(this.hands ? this.handsTools(this.hands) : {}), ...options.tools };
+    this.tools = { ...handsTools, ...options.tools };
   }
 
   getState = (): CallState => this.current;
@@ -350,10 +406,12 @@ export class LiveCall {
     const run = ++this.run;
     this.queue = Promise.resolve();
     this.answers = [];
-    this.agentTurnOpen = false;
+    this.agentTurnOpen = this.goingBack = this.over = false;
     this.leaving = undefined;
     this.soundAt = this.replyAt = this.agentAt = this.personAt = this.movedAt = this.askedAt = this.agentHeardAt = 0;
     this.personVoice = new PersonVoice();
+    this.micTail.clear();
+    this.unheardSince = undefined;
     this.personWaits = this.quietTold = false;
     this.news = [];
     this.telling = undefined;
@@ -368,19 +426,23 @@ export class LiveCall {
         if (this.current.muted) return;
         this.personVoice.mic(taken ?? pcm, this.ticket?.inputRate ?? 16_000, this.sounding() || Date.now() - this.agentHeardAt < SENTENCE_OVER_MS);
         if (this.ticket?.protocol === "interactions") this.held?.mic(taken ?? pcm);
-        this.line?.audio(pcm);
+        const { silent } = this.micTail.add(pcm);
+        this.line?.audio(pcm, silent);
         this.toEars(pcm);
       });
       if (run !== this.run) return audio.stop();
       await this.open();
     } catch (error) {
-      if (run === this.run) this.finish("failed", messageOf(error, "The call could not start."));
+      if (run !== this.run) return;
+      this.options.onProblem?.(error);
+      this.finish("failed", messageOf(error, "The call could not start."));
       return;
     }
     if (run !== this.run) return;
     this.movedAt = Date.now();
     this.moments = setInterval(() => this.atMoment(), MOMENT_EVERY_MS);
     this.set({ phase: "live", startedAt: Date.now() });
+    this.openSight();
   }
 
   end(reason = "Call ended"): void {
@@ -389,19 +451,22 @@ export class LiveCall {
 
   setMuted(muted: boolean): void {
     this.audio?.setMuted?.(muted);
+    if (muted) this.line?.hush();
     this.set({ muted });
   }
 
   /** The person typed instead of talking: the hands act on it at once, and the model is told. */
   type(text: string): void {
     const said = text.trim();
-    if (!said || !this.line) return;
+    if (!said || (!this.line && this.current.phase !== "reconnecting")) return;
     this.set({ lines: [...this.current.lines, { id: `typed-${++this.actionSeq}`, who: "person", text: said }] });
     this.reflex?.begin();
     this.reflex?.hear(said, true);
     this.tellEnd(true);
     this.personSpoke();
-    this.line.tell(this.options.typedWords?.(said) ?? `The person typed: ${said}`, { now: true });
+    const told = this.options.typedWords?.(said) ?? `The person typed: ${said}`;
+    if (this.line) this.line.tell(told, { now: true });
+    else this.late.push({ words: told, now: true });
   }
 
   /**
@@ -430,7 +495,8 @@ export class LiveCall {
   tell(text: string, options: { turn?: boolean; person?: boolean } = {}): void {
     const { person, ...told } = options;
     if (person) this.personSpoke();
-    this.line?.tell(text, told);
+    if (this.line) this.line.tell(text, told);
+    else if (this.current.phase === "reconnecting") this.late.push({ words: text, ...told });
     if (told.turn !== false) this.movedAt = Date.now();
   }
 
@@ -469,6 +535,10 @@ export class LiveCall {
     return this.held !== undefined && this.ticket?.protocol === "interactions";
   }
 
+  private isStraight(ticket = this.ticket): boolean {
+    return this.options.straight === true && ticket?.protocol === "interactions";
+  }
+
   private sounding(): boolean {
     // Only an Interactions line says when its voice falls quiet; a Bidi turn can end on a loud word.
     // A page can still owe sound that was handed on to it: it opens its speakers only once the microphone's prompt is answered.
@@ -483,7 +553,7 @@ export class LiveCall {
 
   /** Looks whether held news may go now, and whether the line went quiet. */
   private atMoment(): void {
-    if (this.current.phase !== "live" || !this.line) return;
+    if (this.current.phase !== "live" || !this.line || this.over) return;
     const now = Date.now();
     const sounding = this.sounding();
     if (sounding) this.agentAt = now;
@@ -613,8 +683,9 @@ export class LiveCall {
   }
 
   private tellNews(news: readonly string[]): void {
-    this.telling = { news, at: Date.now(), heardMs: 0, lostMs: 0 };
-    this.tell((this.options.newsWords ?? inOneGo)(news));
+    const words = (this.options.newsWords ?? inOneGo)(news);
+    this.telling = { news, words, at: Date.now(), heardMs: 0, lostMs: 0 };
+    this.tell(words);
   }
 
   /** Stops every running tool and the hands, without ending the call. */
@@ -634,11 +705,14 @@ export class LiveCall {
       return name ? `There is no ${name} to look at.` : undefined;
     }
     this.eye = source;
+    const fit = { step: 0 };
     const once = async (): Promise<string | undefined> => {
       try {
-        const picture = await source.frame();
+        const taken = await source.frame();
         if (eyesRun !== this.eyesRun) return undefined;
-        if (!picture) return "No picture came.";
+        if (!taken) return "No picture came.";
+        const picture = await fitPicture(taken, this.line?.pictureMax, fit);
+        if (eyesRun !== this.eyesRun) return undefined;
         // A line that just opened may refuse this one for coming too soon; the next is a second away.
         if (picture !== this.lastPicture && this.line?.frame(picture, name)) this.lastPicture = picture;
         return undefined;
@@ -671,69 +745,36 @@ export class LiveCall {
     return undefined;
   }
 
+  private frameSources(): readonly FrameSource[] {
+    const { sight = "none" } = this.options;
+    return sight === "none" ? [] : [sight].flat();
+  }
+
+  private openSight(): void {
+    const sources = this.frameSources();
+    if (!sources.length) return;
+    this.sight = new SightLoop({
+      sources,
+      everyMs: this.options.frameEveryMs ?? FRAME_GAP_MS,
+      send: (jpeg) => this.line?.frame(jpeg, SIGHT_STREAM) ?? false,
+      maxChars: () => this.line?.pictureMax,
+      onChange: ({ kind, problem }) => {
+        if (kind !== this.current.sight || problem !== this.current.sightProblem) this.set({ sight: kind, sightProblem: problem });
+        const blind = problem !== undefined;
+        if (blind === this.toldBlind || this.current.phase !== "live" || !this.line) return;
+        this.toldBlind = blind;
+        const words = blind ? cannotSee(problem) : SEES_AGAIN;
+        this.sightWords.add(words);
+        this.tell(words, { turn: false });
+      },
+    });
+  }
+
   private closeEyes(): void {
     this.eyesRun += 1;
     this.lastPicture = undefined;
     this.eye?.stop?.();
     this.eye = undefined;
-  }
-
-  private handsTools(hands: Hands): Record<string, CallTool> {
-    return {
-      do: {
-        doing: (args) => words(args.goal) || "Working on it",
-        run: async (args, { signal }) => {
-          const values = (Array.isArray(args.values) ? args.values : []).flatMap((value) => (isRecord(value) && words(value.name) && words(value.text) ? [{ name: words(value.name), about: words(value.about), text: words(value.text) }] : []));
-          this.changeOkay = args.their_yes === true;
-          try {
-            const result = await hands.run(words(args.goal), values, signal, words(args.window) || undefined);
-            const already = hands.history.filter((step) => step.by === "heard").slice(-4).map((step) => step.did);
-            return { ok: result.state === "done", ...result, ...(already.length ? { already_done_as_they_spoke: already } : {}) };
-          } finally {
-            this.changeOkay = false;
-          }
-        },
-      },
-      stop_hands: {
-        parallel: true,
-        doing: () => "Stopping",
-        run: async () => {
-          this.stopWork();
-          return { ok: true };
-        },
-      },
-      read_screen: {
-        parallel: true,
-        doing: () => "Looking",
-        run: async (args, { signal }) => {
-          const [window, find] = [words(args.window), words(args.find)];
-          const { picture: _picture, ...look } = await hands.options.driver.look(signal, { things: true, ...(find ? { find } : {}), ...(window ? { window } : {}) });
-          const outlined = this.reflex?.outlined;
-          return { ok: true, ...look, ...(outlined ? { already_outlined_as_they_spoke: outlined } : {}) };
-        },
-      },
-      point_at: {
-        parallel: true,
-        doing: () => "Pointing",
-        run: async (args) => {
-          if (!hands.options.driver.annotate) return { ok: false, error: "Nothing can be drawn on this screen." };
-          const asked = (Array.isArray(args.marks) ? args.marks : []).filter(isRecord);
-          const seen = [this.options.hands?.eye ?? []].flat();
-          const eye = seen.find((name) => name === this.current.eyes);
-          if (asked.some((mark) => mark.box && !words(mark.ref)) && !eye) return { ok: false, error: seen.length ? `A box needs your eyes on ${seen.join(" or ")}: look there first, or use a ref from read_screen.` : "Use a ref from read_screen." };
-          const marks = asked.flatMap((mark): Mark[] => {
-            const label = words(mark.label);
-            if (words(mark.ref)) return [{ kind: "outline", ref: words(mark.ref), label }];
-            const area = areaOf(mark.box);
-            return area ? [{ kind: "area", area, label, ...(eye ? { eye } : {}) }] : mark.box ? [] : [{ kind: "text", text: label }];
-          });
-          this.reflex?.marked();
-          const drawn = await hands.options.driver.annotate(marks);
-          const missing = asked.length - (drawn ?? marks.length);
-          return missing > 0 ? { ok: missing < asked.length, marked: asked.length - missing, error: `${missing} of them could not be found on the screen now. Read the screen again.` } : { ok: true };
-        },
-      },
-    };
   }
 
   private async open(carry?: readonly CallLine[], atPause = false): Promise<void> {
@@ -749,23 +790,27 @@ export class LiveCall {
         if (lineRun === this.lineRun) this.onLine(event);
       },
       drop: () => {
-        if (lineRun === this.lineRun) void this.reopen();
+        if (lineRun === this.lineRun) void this.goBack();
       },
     });
     if (lineRun !== this.lineRun) return line.close();
     this.line = line;
-    // A new line has seen nothing yet.
+    this.giveLateWords(line);
+    // A new line has seen nothing yet, and was told nothing.
     this.lastPicture = undefined;
+    this.toldBlind = false;
   }
 
-  private connect(ticket: LiveTicket, audio: CallAudio, on: { event(event: LiveEvent): void; drop(): void }): Promise<Line> {
+  private connect(ticket: LiveTicket, audio: CallAudio, on: { event(event: LiveEvent): void; drop(): void }, again = false): Promise<Line> {
     return openLine({
       ticket,
       createSocket: (url) => this.options.socket?.(url, audio) ?? (new WebSocket(url) as unknown as LiveSocket),
       onEvent: on.event,
       onDrop: on.drop,
+      ...(this.isStraight(ticket) ? { deadAfterMs: DEAD_AFTER_MS, onSound: (pcm: ArrayBuffer) => audio.play(pcm, ticket.outputRate, true) } : {}),
       ...(this.options.drawNote ? { drawNote: this.options.drawNote } : {}),
-      ...(this.options.connectTimeoutMs ? { connectTimeoutMs: this.options.connectTimeoutMs } : {}),
+      ...(this.options.cue === false ? { cue: false } : {}),
+      ...(again ? { again, connectTimeoutMs: BACK_TIMEOUT_MS } : this.options.connectTimeoutMs ? { connectTimeoutMs: this.options.connectTimeoutMs } : {}),
     });
   }
 
@@ -774,6 +819,7 @@ export class LiveCall {
     this.ticket = ticket;
     this.line = line;
     this.lastPicture = undefined;
+    this.toldBlind = false;
     this.openEars(ticket, lineRun);
   }
 
@@ -869,6 +915,8 @@ export class LiveCall {
     this.caption = undefined;
     this.line?.close();
     this.line = undefined;
+    // The work is done and the next line never asked for it: it is told, as what still runs will be.
+    if (keepWork) for (const { name, result, picture } of this.answers) if (result !== STARTED) this.late.push(this.lateWords(name, result, picture));
     this.answers = [];
     clearTimeout(this.answersTimer);
     this.agentTurnOpen = this.endOwed = this.replyClosed = false;
@@ -882,14 +930,100 @@ export class LiveCall {
     this.running.clear();
   }
 
-  /** `planned`: the line still works, but not for long: left while nobody waits for a word, or as late as can be. */
-  private async reopen(planned?: "in time" | "at a pause"): Promise<void> {
+  /**
+   * The line dropped. The interaction is still there, with all of the talk: a new line to it, on the same ticket, and nothing has to be told again. The microphone, the
+   * ears, the voice that is still playing (over a WebSocket: a media track ends with its line) and the tools go on meanwhile. Without a network it is tried until Google
+   * lets go of the conversation; when Google will not have it, the call goes on with a new one. What the old line may not have brought to the model is given again.
+   */
+  private async goBack(): Promise<void> {
+    if (this.over) return this.line?.carriesSound ? this.finish("ended", "Call ended") : undefined;
+    const { ticket, audio, run, lineRun } = this;
+    if (this.current.phase !== "live" || !ticket || !audio || !this.isStraight()) return this.reopen();
+    const mine = () => run === this.run && lineRun === this.lineRun;
+    if (this.line) {
+      const unheard = this.line.unheard();
+      this.takeBack(unheard);
+      this.unheardSince ??= unheard.since;
+    }
+    this.line = undefined;
+    this.goingBack = true;
+    this.agentTurnOpen = false;
+    this.set({ phase: "reconnecting", speaking: false });
+    const until = Math.min(Date.now() + BACK_WITHIN_MS, ticket.expiresAt ? Date.parse(ticket.expiresAt) || Infinity : Infinity);
+    for (let failures = 0, refused = 0; refused < MAX_FAILED_REOPENS && Date.now() < until; ) {
+      try {
+        const line = await this.connect(ticket, audio, { event: (event) => (mine() ? this.onLine(event) : undefined), drop: () => (mine() ? void this.goBack() : undefined) }, true);
+        if (!mine()) return line.close();
+        this.goingBack = false;
+        this.line = line;
+        this.giveLateWords(line);
+        this.lastPicture = undefined;
+        this.set({ phase: "live" });
+        // Nobody was heard while the line was down: that was not a silence of theirs.
+        this.movedAt = Date.now();
+        this.flushAnswers();
+        this.tellLate();
+        return;
+      } catch (error) {
+        if (!mine()) return;
+        const reached = error instanceof LineRefused && error.reached;
+        // Told once that there is no network, not at every try.
+        if (reached || !failures) this.options.onProblem?.(error);
+        failures += 1;
+        if (reached) refused += 1;
+        await (this.options.retryDelay ?? ((count) => sleepOrOnline(Math.min(500 * 2 ** (count - 1), BACK_EVERY_MS))))(failures);
+        if (!mine()) return;
+      }
+    }
+    this.goingBack = false;
+    this.current = { ...this.current, phase: "live" };
+    return this.reopen("with its work");
+  }
+
+  /** They talk on while the line is down: the next one hears those words first. */
+  private giveLateWords(line: Line): void {
+    const since = this.unheardSince;
+    this.unheardSince = undefined;
+    if (since !== undefined && !this.current.muted) line.late(this.micTail.since(since));
+  }
+
+  /** What a line that dropped may not have brought to the model, for the next one: answers by their call, news as news, and the rest as it was told. */
+  private takeBack({ answers, told }: Unheard): void {
+    this.answers = [...answers.filter(({ id }) => !this.answers.some((answer) => answer.id === id)), ...this.answers];
+    const { telling } = this;
+    if (telling && told.some(({ words }) => words === telling.words)) {
+      this.telling = undefined;
+      if (!this.news.length) this.newsSince = Date.now();
+      this.news.unshift(...telling.news);
+    }
+    // What it sees may have changed since: the next look tells how it is then.
+    if (told.some(({ words }) => this.sightWords.has(words))) this.toldBlind = undefined;
+    this.late.unshift(...told.filter(({ words }) => words !== telling?.words && !this.sightWords.has(words)));
+  }
+
+  /** Google ended the conversation. What it said last is still on its way to the ear: the call ends when that was heard. */
+  private hearOut(): void {
+    const { line, run } = this;
+    this.over = true;
+    line?.linger();
+    const until = Date.now() + HEARD_OUT_MS;
+    const look = () => {
+      if (run !== this.run) return;
+      const heard = line?.carriesSound ? !this.current.speaking : !this.audio?.playing?.();
+      if (heard || Date.now() >= until) return this.finish("ended", "Call ended");
+      setTimeout(look, 100);
+    };
+    look();
+  }
+
+  /** `planned`: the line still works, but not for long: left while nobody waits for a word, or as late as can be. "with its work": it is gone, and what runs goes on. */
+  private async reopen(planned?: "in time" | "at a pause" | "with its work"): Promise<void> {
     if (this.current.phase !== "live") return;
     if (this.options.reopen === false) return this.finish("ended", "The call dropped.");
     const run = this.run;
     this.set({ phase: "reconnecting", speaking: false });
     this.closeLine(planned !== undefined);
-    (this.held ?? this.audio)?.flush();
+    if (!this.isStraight()) (this.held ?? this.audio)?.flush();
     // It was saying this when the line dropped, so it goes on with it at once; only the person's own words come before it.
     const cutOff = this.telling?.news;
     this.telling = undefined;
@@ -915,7 +1049,7 @@ export class LiveCall {
         this.options.onProblem?.(error);
         failures += 1;
         if (failures >= MAX_FAILED_REOPENS) return this.finish("failed", "The line dropped and could not be reopened.");
-        await (this.options.retryDelay ?? ((count) => sleep(500 * count)))(failures);
+        await (this.options.retryDelay ?? ((count) => (offline() ? sleepOrOnline(OFFLINE_WAIT_MS) : sleep(500 * count))))(failures);
         if (run !== this.run) return;
       }
     }
@@ -928,6 +1062,8 @@ export class LiveCall {
     this.late = [];
     this.telling = undefined;
     this.closeEyes();
+    this.sight?.stop();
+    this.sight = undefined;
     this.stopWork();
     this.outlived.clear();
     this.closeLine();
@@ -936,7 +1072,7 @@ export class LiveCall {
     this.held?.stop();
     this.audio?.stop();
     this.audio = undefined;
-    this.set({ phase, reason, speaking: false, eyes: undefined, eyesProblem: undefined, actions: this.current.actions.map((action) => (action.status === "running" ? { ...action, status: "failed" as const } : action)) });
+    this.set({ phase, reason, speaking: false, eyes: undefined, eyesProblem: undefined, sight: undefined, sightProblem: undefined, actions: this.current.actions.map((action) => (action.status === "running" ? { ...action, status: "failed" as const } : action)) });
     this.options.onEnd?.(this.current);
   }
 
@@ -969,7 +1105,7 @@ export class LiveCall {
           this.agentHeardAt = this.soundAt;
           if (this.telling) this.telling.heardMs += (event.pcm.byteLength / 2 / (this.ticket?.outputRate ?? 24_000)) * 1_000;
         }
-        this.audio?.play(event.pcm, this.ticket?.outputRate ?? 24_000);
+        if (!this.isStraight()) this.audio?.play(event.pcm, this.ticket?.outputRate ?? 24_000, this.ticket?.protocol === "interactions");
         return;
       case "remote_voice":
         this.soundAt = this.agentAt = Date.now();
@@ -981,7 +1117,7 @@ export class LiveCall {
         return;
       case "interrupted":
         this.agentTurnOpen = this.endOwed = false;
-        (this.held ?? this.audio)?.flush();
+        if (!this.isStraight()) (this.held ?? this.audio)?.flush();
         this.set({ speaking: false, lines: this.current.lines.map((line, index, all) => (index === all.length - 1 && line.who === "agent" ? { ...line, cut: true as const } : line)) });
         this.flushAnswers();
         return;
@@ -1012,8 +1148,13 @@ export class LiveCall {
         this.tellEnd();
         return;
       case "moving":
+        // The server closes this line itself, and goBack follows it to the next.
+        if (this.isStraight()) return;
         // Moved at once, it cut off what was being said and left the question unanswered (real calls, 2026-12-24). Without a way to carry the talk on, the line is used until it closes.
         if (this.options.reopen !== false) this.leaving ??= { by: Date.now() + movesWithin(event.leftMs ?? LINE_LEFT_MS), from: 0, tries: 0, busy: false };
+        return;
+      case "completed":
+        if (this.isStraight()) this.hearOut();
         return;
       case "error":
         this.options.onProblem?.(new Error(event.message));
@@ -1061,7 +1202,7 @@ export class LiveCall {
         : setTimeout(() => {
             if (lineRun !== this.lineRun || this.takenBack.has(call.id)) return;
             started = true;
-            answered({ id: call.id, name: call.name, result: { ...STARTED } });
+            answered({ id: call.id, name: call.name, result: STARTED });
           }, slowAfter);
     const work = async () => {
       if (lineRun !== this.lineRun && !this.outlived.has(running)) return clearTimeout(slow);
@@ -1079,7 +1220,7 @@ export class LiveCall {
       clearTimeout(slow);
       this.settleAction(action, result.ok !== false && result.success !== false);
       const takenBack = this.takenBack.delete(call.id);
-      const late = () => ({ words: this.options.lateWords?.(call.name, result) ?? `${call.name} is done: ${JSON.stringify(result)}`, ...(picture ? { picture } : {}) });
+      const late = () => this.lateWords(call.name, result, picture);
       if (lineRun !== this.lineRun) {
         this.outlived.delete(running);
         // It was done all the same, and the line that took over knows nothing of it.
@@ -1097,17 +1238,22 @@ export class LiveCall {
     else this.queue = this.queue.then(work, work);
   }
 
+  private lateWords(name: string, result: Record<string, unknown>, picture?: string) {
+    return { words: this.options.lateWords?.(name, result) ?? `${name} is done: ${JSON.stringify(result)}`, ...(picture ? { picture } : {}) };
+  }
+
   private tellLate(): void {
     if (this.current.phase !== "live" || !this.line) return;
-    for (const { words, picture } of this.late.splice(0)) {
+    for (const { words, picture, turn = true, now = false } of this.late.splice(0)) {
       if (picture) this.line.frame(picture, "screen");
       this.quietTold = false;
-      this.tell(words);
+      this.line.tell(words, { turn, now });
+      if (turn) this.movedAt = Date.now();
     }
   }
 
   private flushAnswers(): void {
-    if (!this.answers.length || !this.line) return;
+    if (!this.answers.length || !this.line || (this.isStraight() && !this.line.open)) return;
     clearTimeout(this.answersTimer);
     if (this.ticket?.protocol === "bidi") {
       if (this.inTurn.size) return;
@@ -1119,6 +1265,8 @@ export class LiveCall {
     this.movedAt = Date.now();
     this.quietTold = this.replyClosed = false;
     const lost = this.line.results(answers);
+    // It closed as they were sent: they wait for the next one.
+    if (lost.length && this.isStraight() && !this.line.open) return void (this.answers = answers);
     if (lost.length) this.options.onProblem?.(new Error(`These answers did not reach the model: ${answers.filter(({ id }) => lost.includes(id)).map(({ name }) => name).join(", ")}.`));
   }
 

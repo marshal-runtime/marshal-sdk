@@ -3,13 +3,15 @@
  * browser's own echo cancellation and jitter buffer), and events go over one data channel.
  */
 import type { LiveSocket } from "./line.js";
-import type { WebAudio } from "./web-audio.js";
+import { speakers, type WebAudio } from "./web-audio.js";
 
 const ORIGIN = "https://generativelanguage.googleapis.com/v1beta/interactions";
 /** A data channel message is at most 64 KiB. */
 const MESSAGE_MAX = 62_000;
 const ICE_WAIT_MS = 4_000;
 const PLAYER_WAIT_MS = 1_000;
+/** How often it is looked at whether sound still arrives. */
+const ARRIVES_EVERY_MS = 500;
 const VOICE_FROM = 0.012;
 const VOICE_UNTIL = 0.006;
 /** 100 ms ticks: two loud ones open the voice's turn, fourteen quiet ones close it, so a pause inside a sentence does not. */
@@ -26,7 +28,14 @@ export function createRtcSocket(url: string, audio: WebAudio, onProblem?: (error
   let state = 0;
   let outgoing: RTCRtpSender | undefined;
   let theirMic: MediaStreamTrack | null = null;
+  /** What goes into the call in place of the microphone until its words have caught up, and when Google's sound last arrived. */
+  let instead: MediaStreamTrack | undefined;
+  let heardAt: number | undefined;
+  let packets = 0;
+  let arrivals: ReturnType<typeof setInterval> | undefined;
   let cue: object | undefined;
+  let reached = false;
+  let lingering = false;
 
   const deliver = (data: string) => socket.onmessage?.({ data } as MessageEvent);
   const post = (raw: string) => {
@@ -36,6 +45,7 @@ export function createRtcSocket(url: string, audio: WebAudio, onProblem?: (error
   const end = (code: number, reason: string) => {
     if (state === 3) return;
     state = 3;
+    clearInterval(arrivals);
     stopVoice?.();
     channel?.close();
     peer?.close();
@@ -67,13 +77,28 @@ export function createRtcSocket(url: string, audio: WebAudio, onProblem?: (error
         const allowed = later?.getAudioTracks()[0];
         if (!allowed || state === 3) return;
         theirMic = allowed;
-        if (!cue) return sender.replaceTrack(allowed);
+        if (!cue && !instead) return sender.replaceTrack(allowed);
       }).catch((error: unknown) => onProblem?.(error));
     connection.addTransceiver("video", { direction: "recvonly" });
     // The server opens the channel that carries events; ours only has to be in the offer.
     connection.createDataChannel("events");
     connection.ontrack = ({ track: arrived }) => {
-      if (arrived.kind === "audio") voice(arrived);
+      if (arrived.kind !== "audio") return;
+      voice(arrived);
+      clearInterval(arrivals);
+      // Google sends sound without a break, silence too.
+      arrivals = setInterval(() => {
+        connection.getStats(arrived).then(
+          (stats) => {
+            let count = 0;
+            stats.forEach((entry: { type?: string; packetsReceived?: number }) => void (entry.type === "inbound-rtp" && (count += entry.packetsReceived ?? 0)));
+            if (count > packets) heardAt = Date.now();
+            packets = count;
+          },
+          // oxlint-disable-next-line landmines/no-silent-catch, zygstinct/no-swallowed-catch -- a connection that is being closed has no numbers to give
+          () => undefined,
+        );
+      }, ARRIVES_EVERY_MS);
     };
     connection.onconnectionstatechange = () => {
       if (connection.connectionState === "failed" || connection.connectionState === "closed") end(1006, `webrtc ${connection.connectionState}`);
@@ -87,7 +112,9 @@ export function createRtcSocket(url: string, audio: WebAudio, onProblem?: (error
       };
       opened.onopen = flush;
       opened.onmessage = ({ data }) => deliver(typeof data === "string" ? data : new TextDecoder().decode(data as ArrayBuffer));
-      opened.onclose = () => end(1000, "events channel closed");
+      opened.onclose = () => {
+        if (!lingering) end(1000, "events channel closed");
+      };
       if (opened.readyState === "open") flush();
     };
     await connection.setLocalDescription(await connection.createOffer());
@@ -104,6 +131,7 @@ export function createRtcSocket(url: string, audio: WebAudio, onProblem?: (error
       headers: { "content-type": "application/json", "x-goog-api-key": token },
       body: JSON.stringify({ offer_sdp: connection.localDescription?.sdp ?? "" }),
     });
+    reached = true;
     if (!response.ok) return end(1011, `answer refused ${response.status}`);
     const { answer_sdp: sdp } = (await response.json()) as { answer_sdp?: string };
     if (!sdp) return end(1011, "no answer sdp");
@@ -112,7 +140,17 @@ export function createRtcSocket(url: string, audio: WebAudio, onProblem?: (error
 
   const socket: LiveSocket = {
     get readyState() {
-      return state;
+      // A channel that was open and is not any more takes nothing: what is sent now would wait for a channel that never comes.
+      return state === 1 && (channel?.readyState === "closing" || channel?.readyState === "closed") ? 2 : state;
+    },
+    get heardAt() {
+      return heardAt;
+    },
+    get reached() {
+      return reached;
+    },
+    linger() {
+      lingering = true;
     },
     binaryType: "arraybuffer",
     carriesSound: true,
@@ -126,6 +164,32 @@ export function createRtcSocket(url: string, audio: WebAudio, onProblem?: (error
       // The first message says which interaction to join, and starts the negotiation.
       if (message.event_type === "interaction.connect") void start(message.id ?? "").catch((error: unknown) => end(1011, error instanceof Error ? error.name : "webrtc failed"));
       else post(raw);
+    },
+    instead() {
+      const sender = outgoing;
+      if (!sender || state === 3) return undefined;
+      const context = new AudioContext();
+      const out = context.createMediaStreamDestination();
+      const track = out.stream.getAudioTracks()[0];
+      let over = false;
+      const begin = async () => {
+        const started = await Promise.race([context.resume().then(() => true), new Promise<false>((resolve) => setTimeout(() => resolve(false), PLAYER_WAIT_MS))]);
+        if (!started || !track || over || state === 3) return false;
+        instead = track;
+        if (!cue) await sender.replaceTrack(track);
+        return true;
+      };
+      return {
+        ...speakers(context, out),
+        ready: begin().catch((error: unknown) => (onProblem?.(error), false)),
+        end() {
+          if (over) return;
+          over = true;
+          instead = undefined;
+          if (!cue && state !== 3) sender.replaceTrack(theirMic).catch((error: unknown) => onProblem?.(error));
+          context.close().catch((error: unknown) => onProblem?.(error));
+        },
+      };
     },
     play(sound) {
       const sender = outgoing;
@@ -152,7 +216,7 @@ export function createRtcSocket(url: string, audio: WebAudio, onProblem?: (error
         void context.close();
         if (cue !== mine) return;
         cue = undefined;
-        if (state !== 3) sender.replaceTrack(theirMic).catch((error: unknown) => onProblem?.(error));
+        if (state !== 3) sender.replaceTrack(instead ?? theirMic).catch((error: unknown) => onProblem?.(error));
       };
       node.onended = giveBack;
       const start = async () => {
