@@ -5,21 +5,18 @@
 import { LiveCall, type CallAudio, type CallState, type LiveCallOptions } from "./call.js";
 import type { LiveSocket } from "./line.js";
 import { drawNoteCard } from "./note-card.js";
-import { createCatchUp } from "./voice-player.js";
+import { createVoicePlayer } from "./voice-player.js";
 import { createWebAudio, type WebAudio, type WebAudioOptions } from "./web-audio.js";
 import { createRtcSocket } from "./webrtc.js";
 import type { LiveEvent } from "./wire.js";
 
-/** Microphone and speaker of a platform that has no web audio (a Mac app). It plays every piece it is given, once and in order. */
+/** Microphone and speaker of a platform that has no web audio (a Mac app). The host hands it the voice at most a quarter second ahead. */
 export interface VoiceDevice {
   /** Opens the microphone, echo-cancelled, and hands on 40 ms blocks of 16 kHz mono PCM. */
   start(onBlock: (pcm: Int16Array) => void): Promise<void>;
+  /** Plays a piece right after the one before it. */
   play(pcm: ArrayBuffer, sampleRate: number): void;
-  /** How long a piece given now would wait for the ones before it. */
-  behindMs(): number;
-  /** Whether there is voice, not only silence, still to be heard. */
-  playing(): boolean;
-  /** Drops what was not heard: when gemini-4-live says it was interrupted. Never called on gemini-live-duplex-1. */
+  /** Drops what was not heard: when gemini-4-live says it was interrupted, and at the end of a call. Never during a call on gemini-live-duplex-1. */
   flush(): void;
   stop(): void;
 }
@@ -52,14 +49,17 @@ export type HostedCall = Pick<LiveCall, "start" | "end" | "setMuted" | "type" | 
 };
 
 const deviceAudio = (device: VoiceDevice): CallAudio => {
-  const keep = createCatchUp();
+  const voice = createVoicePlayer({ now: Date.now, start: (pcm, sampleRate) => device.play(pcm, sampleRate), drop: () => device.flush() });
   return {
     start: (onBlock) => device.start(onBlock),
-    play: (pcm, sampleRate) => (keep(pcm, sampleRate, device.behindMs()) ? device.play(pcm, sampleRate) : undefined),
-    behindMs: () => device.behindMs(),
-    playing: () => device.playing(),
-    flush: () => device.flush(),
-    stop: () => device.stop(),
+    play: voice.play,
+    behindMs: voice.behindMs,
+    playing: voice.playing,
+    flush: voice.flush,
+    stop() {
+      voice.flush();
+      device.stop();
+    },
   };
 };
 

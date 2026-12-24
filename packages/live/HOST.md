@@ -29,7 +29,7 @@ button.onclick = () => call.start();        // inside the click: browsers need i
 - **Microphone.** Echo cancellation, noise suppression and gain control on. Mute sends silence; it never stops the stream.
 - **Speaker.** Every word is played once, in order, as it comes. There is no pause, hold, volume or cut on a Duplex call, and no way to ask for one. Over a WebSocket a voice that is more than 250 ms behind catches up on silence only (below).
 - **Tool round trip.** Also across a dropped line.
-- **Reconnecting.** To the same `interaction.id` with the same ticket, microphone kept open and tools still running. A new ticket only after three failed tries, or when the ticket has expired: set its expiry to the longest call you allow. In 6 real calls cut while a tool ran, the call was back in 1.6 to 2.2 s, still knew what was said, and told the tool's answer.
+- **Reconnecting.** To the same `interaction.id` with the same ticket, microphone kept open and tools still running. A new ticket only after three failed tries, or when the ticket has expired: set its expiry to the longest call you allow. In 10 real calls cut while a tool ran, the call was back in 1.6 to 2.4 s and still knew what was said.
 - **Measuring.** `call.sound()` says which transport runs and how far behind the voice is.
 
 ## What a surface may never do
@@ -41,18 +41,24 @@ button.onclick = () => call.start();        // inside the click: browsers need i
 
 Need one of these? Change the host, for everyone, with a number.
 
-A platform with no web audio (the Mac app) passes a `device`: its microphone and its speaker. It plays every chunk it is given, in order, and says how far behind it is.
+A platform with no web audio (the Mac app) passes a `device`: its microphone and its speaker. Four methods: start, play, flush, stop. The host paces the voice for it.
 
 ## Silence, over a WebSocket
 
-The model streams without a break, silence included, and runs seconds ahead. Google: keep the queue near 250 ms, and do not cut the voice. Both hold only if the queue shortens on silence.
+Duplex sends ahead of the clock, silence included. Google: keep the queue near 250 ms, and do not cut the voice. Both hold only if the queue shortens on silence. On 40 recorded streams (2,061 s of voice), in the 5 s after the person cuts in:
 
-| 54 saved real calls, replayed from when each chunk arrived (a simulation, not the speaker) | A word is heard late, median | Worst call |
+| Rule | Words lost | Worst lateness |
 |---|---|---|
-| Every chunk played | 3.7 s | 11.1 s |
-| Silence left out while more than 250 ms behind; 200 ms of each pause kept | 0.12 s | 1.7 s |
+| No limit | 0 | 5.6 s |
+| 250 ms limit that drops | 59.6 s | 0.5 s |
+| 400 ms limit that drops | 53.2 s | 0.65 s |
+| **When more than 250 ms waits, drop only silence between words** | 0 | 1.8 s, median 0.1 s |
 
-No speech is left out. About 5 s of silence is, in a call of 80 s. During one long sentence the voice can still run 1 to 7 s behind, because there is no silence to catch up on. WebRTC needs none of this.
+The last one is in Bots 0.8.24, confirmed on 12 live calls. The host's form of it (`catchUp` in `pcm.ts`) also keeps the quiet pieces next to a word. Replayed on 58 saved calls, over the whole call, a word is 0.21 s late (median) against 3.25 s with no limit.
+
+- Only the inside of a pause goes: a soft consonant is as quiet as silence.
+- **There is no upper limit.** After a long network stall, or in one long sentence, the voice stays late until enough pauses have passed.
+- WebRTC needs none of this.
 
 ## Where we depart from Google's guide
 
@@ -60,10 +66,11 @@ Google's Duplex guide is the default to the letter. A row here needs a recorded 
 
 | Departure | Number | Status |
 |---|---|---|
-| WebSocket from a page | First word 3.0 against 3.7 s. His own echo taken for the owner in 0 of 6 against 6 of 6 calls (zygstinct #4618) | **Not in.** The echo was mixed in by software, not heard by a microphone, and the site's echo gate works on the blocks a WebSocket sends. It is a real warning: measure WebRTC with a real speaker before Marley's page moves |
+| WebSocket from a page | First word 3.0 against 3.7 s. His own echo taken for the owner in 0 of 6 against 6 of 6 calls (zygstinct #4618). Quiet 1.0 against 2.0 s after an early cut-in in the side panel, 8 calls each; a later test found no such gap (1.5 against 1.4 to 1.7 s) | **Not in.** The echo was mixed in by software, not heard by a microphone, and the site's echo gate works on the blocks a WebSocket sends. It is a real warning: measure WebRTC with a real speaker before Marley's page moves |
 | Holding his voice while the owner speaks | Began in 8 of 48 pauses against 26 of 48; answers start 0.8 s later (zygstinct docs/knowledge/duplex-line-20261223.md) | **Not in.** Omer, 24 Dec |
 | Dropping queued voice over 400 ms (marshal #754) | A simulation on 32 saved calls: speech lost in 28 | **Not in.** WebRTC needs no such cap |
-| A spoken cue with a note card | Typed request done 4 of 4, against 0 of 10 with the card alone (cue.ts) | **In, for typed words and news only.** The model takes no text mid-call. It covers the person's microphone for 1.4 s. It is a count of answers, not of sound at the speaker, so it is the one row that does not meet the rule |
+| Leaving out silence when over 250 ms waits | The table above. From recorded streams and live calls, not at a speaker | **In, over a WebSocket only.** It is how the guide's 250 ms is met without cutting a word |
+| A spoken cue with a note card | Typed request done 4 of 4, against 0 of 10 with the card alone (cue.ts) | **In, for typed words and news only.** The model takes no text mid-call. It covers the person's microphone for 1.4 s. It is a count of answers, not of sound at the speaker, so it does not meet the rule either. `cue: false` turns it off: cards are then only shown, three times |
 | "Frequency: LOW" blocks | none | **Not in.** Optional in the guide; Omer said no on 17 Dec |
 
 ## Known and not solved by any host

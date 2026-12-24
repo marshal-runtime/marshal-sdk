@@ -24,8 +24,8 @@ export interface LiveSocket {
   onerror: ((event: Event) => void) | null;
 }
 
-/** Draws words as a JPEG (base64) for a model that can only be shown them; null where nothing can draw. */
-export type DrawNote = (words: string) => string | null | Promise<string | null>;
+/** Draws words as a JPEG (base64) for a model that can only be shown them; null where nothing can draw. `alone` is drawn instead where the words don't fit the line at full size. */
+export type DrawNote = (words: string, alone?: string) => string | null | Promise<string | null>;
 
 export interface LineOptions {
   readonly ticket: LiveTicket;
@@ -38,6 +38,11 @@ export interface LineOptions {
   /** Not called for a close this side asked for. */
   readonly onDrop: (why: string) => void;
   readonly drawNote?: DrawNote;
+  /**
+   * false: no spoken cue is played in the microphone's place, so the person loses no words to it. A card is only shown: at once, three times, with the one before it
+   * underneath. The model's instructions must tell it to act on a new one.
+   */
+  readonly cue?: boolean;
   readonly connectTimeoutMs?: number;
   readonly now?: () => number;
 }
@@ -77,6 +82,10 @@ const SILENCE_MOST_MS = 2_000;
 const NOTE_STREAM = "notes";
 /** A note's picture is repeated so the model reliably reads it, then never again: an old note must not come back later in the call. */
 const NOTE_REPEATS = 2;
+/** Without the cue the picture is all that tells of the news: shown twice, each card alone, he passed over 6 of 21 that came while nobody spoke (real calls, 2026-12-24). */
+const SHOWN_TIMES = 3;
+const NOTE_HEADING = "APP NOTE";
+const forMemory = (words: string): string => `Context only, don't speak about it.\n${words}`;
 /** The cue waits for this much quiet from both sides, but not for ever. */
 const CUE_QUIET_MS = 700;
 const CUE_WAIT_MS = 12_000;
@@ -165,6 +174,37 @@ export function openLine(options: LineOptions): Promise<Line> {
     }
     if (notes.length) noteTimer = setTimeout(pumpNotes, FRAME_GAP_MS / 4);
   };
+  /** cue: false. The card that is up now, the last one to act on, and what to keep in mind that waits until a card to act on has been shown. */
+  let card: { jpeg: string; left: number; act: boolean } | undefined;
+  let before: string | undefined;
+  let quietNext: string | undefined;
+  let asked = 0;
+  const newest = { act: 0, quiet: 0 };
+  const showCard = () => {
+    clearTimeout(noteTimer);
+    if (!card || closed) return;
+    const wait = FRAME_GAP_MS - (now() - (lastFrameAt.get(NOTE_STREAM) ?? -Infinity));
+    if (wait <= 0 && frame(card.jpeg, NOTE_STREAM) && --card.left <= 0) {
+      card = quietNext === undefined ? undefined : { jpeg: quietNext, left: SHOWN_TIMES, act: false };
+      quietNext = undefined;
+    }
+    if (card) noteTimer = setTimeout(showCard, wait > 0 ? wait : FRAME_GAP_MS);
+  };
+  const tellShown = (draw: DrawNote, words: string, turn: boolean, keep: () => void) => {
+    const kind = turn ? "act" : "quiet";
+    const order = (asked += 1);
+    const text = !turn ? forMemory(words) : before === undefined ? words : `${words}\n\n${NOTE_HEADING}\n${before}`;
+    if (turn) before = words;
+    void Promise.resolve(text === words ? draw(text) : draw(text, turn ? words : undefined)).then((jpeg) => {
+      if (!jpeg) return keep();
+      // Drawn later than the one that came after it.
+      if (order < newest[kind]) return;
+      newest[kind] = order;
+      if (!turn && card?.act) return void (quietNext = jpeg);
+      card = { jpeg, left: SHOWN_TIMES, act: turn };
+      showCard();
+    }, keep);
+  };
   const stop = () => {
     closed = true;
     clearInterval(keepAlive);
@@ -195,7 +235,8 @@ export function openLine(options: LineOptions): Promise<Line> {
       if (wire.takesText) return void send(wire.say(words, turn));
       const keep = () => void (unshown = [...unshown, words].slice(-6));
       if (!options.drawNote) return keep();
-      void Promise.resolve(options.drawNote(turn ? words : `Context only, don't speak about it.\n${words}`)).then(
+      if (options.cue === false) return tellShown(options.drawNote, words, turn, keep);
+      void Promise.resolve(options.drawNote(turn ? words : forMemory(words))).then(
         (jpeg) => {
           if (!jpeg) return keep();
           notes.push({ jpeg, left: NOTE_REPEATS, since: now(), ...(turn ? { cue: atOnce ? "now" : "quiet" } : {}) });

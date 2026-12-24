@@ -53,13 +53,13 @@ async function start(t: TestContext, options: Partial<HostOptions> = {}, protoco
   mock.property(globalThis, "WebSocket", FakeSocket as unknown as typeof WebSocket);
   const played: number[] = [];
   const asked: unknown[] = [];
-  const device = { behind: 0, flushed: 0, stopped: 0 };
+  const device = { flushed: 0, stopped: 0 };
   const call = hostCall({
     ticket: async (carry) => {
       asked.push(carry);
       return { protocol, model: "m", socketUrl: "wss://line.test/live", token: `t${asked.length}`, interactionId: `i${asked.length}`, inputRate: 16_000, outputRate: 24_000, ...(expiresAt ? { expiresAt } : {}) };
     },
-    device: { start: async () => {}, play: (pcm) => void played.push(new Int16Array(pcm)[0] ?? 0), behindMs: () => device.behind, playing: () => false, flush: () => void (device.flushed += 1), stop: () => void (device.stopped += 1) },
+    device: { start: async () => {}, play: (pcm) => void played.push(new Int16Array(pcm)[0] ?? 0), flush: () => void (device.flushed += 1), stop: () => void (device.stopped += 1) },
     retryDelay: async () => {},
     ...options,
   });
@@ -85,15 +85,19 @@ test("the voice is played as it comes, silence too, and nothing cuts it on Duple
   line(0).receive({ event_type: "output.interrupted" });
   assert.deepEqual(played, levels);
   assert.equal(device.flushed, 0);
-  assert.deepEqual(call.sound(), { transport: "websocket", behindMs: 0 });
+  assert.deepEqual(call.sound(), { transport: "websocket", behindMs: 290 });
 });
 
-test("a device that is behind is not given more silence, but every word", async (t) => {
-  const { device, line, played } = await start(t);
-  device.behind = 2_000;
-  for (let count = 0; count < 20; count += 1) line(0).receive(sound(3));
-  line(0).receive(sound(4_000));
-  assert.deepEqual(played, [3, 3, 3, 3, 3, 4_000]);
+test("a device gets every word of a voice that is far ahead, and less of its silence", async (t) => {
+  const { line, played } = await start(t);
+  for (let word = 1; word <= 10; word += 1) {
+    for (let count = 0; count < 5; count += 1) line(0).receive(sound(4_000 + word));
+    for (let count = 0; count < 10; count += 1) line(0).receive(sound(3));
+  }
+  for (let at = 0; at < 6_000; at += 20) mock.timers.tick(20);
+  assert.deepEqual(played.filter((level) => level > 3), Array.from({ length: 50 }, (_, index) => 4_001 + Math.floor(index / 5)));
+  const silent = played.length - 50;
+  assert.ok(silent >= 20 && silent < 60, String(silent));
 });
 
 test("gemini-4-live, which says that it was interrupted, is silenced", async (t) => {

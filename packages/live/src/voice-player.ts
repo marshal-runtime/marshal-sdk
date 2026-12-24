@@ -1,34 +1,24 @@
 /**
- * The voice, straight through: each piece goes to the speakers as it comes, once and in order. Nothing here waits, holds, lowers or cuts it.
- *
- * Over a WebSocket gemini-live-duplex-1 sends sound without a break, silence included, and runs seconds ahead of the clock. Played whole, every word of a call came
- * 3.7 s late (median of 54 saved calls, the worst 11 s), and stayed late. Google's guide asks for a queue near 250 ms, so a queue longer than that catches up on
- * silence: 0.12 s late on the same calls, and no word is lost (a replay of when their pieces arrived, 2026-12-24). Over WebRTC the browser paces the voice, and none
- * of this runs.
+ * The voice on its way to the speakers, the same for a page and for a platform with speakers of its own: each piece once, in order, handed on as it comes and at most
+ * a quarter second ahead. A Duplex voice (`realtime`) runs ahead of the clock over a WebSocket, silence included; what piles up of it loses the inside of its pauses
+ * and no word (pcm.ts catchUp). Over WebRTC the browser plays the voice, and none of this runs.
  */
-import { AUDIBLE_RMS, rmsOf } from "./pcm.js";
+import { AUDIBLE_RMS, catchUp, rmsOf } from "./pcm.js";
 
 /** The first piece after a gap starts this much later, so the next one is there in time. */
-const LEAD_S = 0.05;
-const BEHIND_MS = 250;
-/** Below this there is nothing to hear: the model's silence is nearly digital, and the soft start of a word is louder. */
-const SILENT_RMS = 30;
-/** Of every pause this much stays. */
-const PAUSE_KEPT_MS = 200;
+const LEAD_MS = 50;
+const AHEAD_MS = 250;
 
-const msOf = (pcm: ArrayBuffer, sampleRate: number): number => (Math.floor(pcm.byteLength / 2) / sampleRate) * 1_000;
-
-/** Whether a piece is played, given how far behind the voice is. Only silence is ever left out. */
-export function createCatchUp(): (pcm: ArrayBuffer, sampleRate: number, behindMs: number) => boolean {
-  let silentMs = 0;
-  return (pcm, sampleRate, behindMs) => {
-    silentMs = rmsOf(pcm) < SILENT_RMS ? silentMs + msOf(pcm, sampleRate) : 0;
-    return silentMs <= PAUSE_KEPT_MS || behindMs <= BEHIND_MS;
-  };
+export interface VoiceOutput {
+  /** The clock of the speakers, in milliseconds. */
+  now(): number;
+  start(pcm: ArrayBuffer, sampleRate: number, at: number): void;
+  /** Drops what was started and not heard. */
+  drop(): void;
 }
 
 export interface VoicePlayer {
-  play(pcm: ArrayBuffer, sampleRate: number): void;
+  play(pcm: ArrayBuffer, sampleRate: number, realtime?: boolean): void;
   /** How long a piece that came now would wait for the ones before it. */
   behindMs(): number;
   /** Whether there is voice, not only silence, still to be heard. */
@@ -37,37 +27,43 @@ export interface VoicePlayer {
   flush(): void;
 }
 
-export function createVoicePlayer(context: Pick<AudioContext, "currentTime" | "destination" | "createBuffer" | "createBufferSource">): VoicePlayer {
-  const keep = createCatchUp();
-  const scheduled = new Set<AudioBufferSourceNode>();
+interface Piece {
+  readonly pcm: ArrayBuffer;
+  readonly sampleRate: number;
+  readonly silent: boolean;
+  readonly ms: number;
+}
+
+export function createVoicePlayer(output: VoiceOutput): VoicePlayer {
+  let waiting: Piece[] = [];
   let endsAt = 0;
   let voiceUntil = 0;
-  const behindMs = () => Math.max(0, endsAt - context.currentTime) * 1_000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const pump = () => {
+    clearTimeout(timer);
+    while (waiting.length && endsAt - output.now() <= AHEAD_MS) {
+      const piece = waiting.shift()!;
+      const at = endsAt > output.now() ? endsAt : output.now() + LEAD_MS;
+      output.start(piece.pcm, piece.sampleRate, at);
+      endsAt = at + piece.ms;
+      if (!piece.silent) voiceUntil = endsAt;
+    }
+    if (waiting.length) timer = setTimeout(pump, Math.max(20, endsAt - output.now() - AHEAD_MS));
+  };
   return {
-    behindMs,
-    play(pcm, sampleRate) {
-      if (pcm.byteLength < 2 || !keep(pcm, sampleRate, behindMs())) return;
-      const samples = new Int16Array(pcm, 0, Math.floor(pcm.byteLength / 2));
-      const clip = context.createBuffer(1, samples.length, sampleRate);
-      clip.getChannelData(0).set(Float32Array.from(samples, (sample) => sample / 32_768));
-      const node = context.createBufferSource();
-      node.buffer = clip;
-      node.connect(context.destination);
-      const startsAt = endsAt > context.currentTime ? endsAt : context.currentTime + LEAD_S;
-      node.start(startsAt);
-      endsAt = startsAt + clip.duration;
-      if (rmsOf(pcm) >= AUDIBLE_RMS) voiceUntil = endsAt;
-      scheduled.add(node);
-      node.onended = () => void scheduled.delete(node);
+    play(pcm, sampleRate, realtime = false) {
+      if (pcm.byteLength < 2) return;
+      waiting.push({ pcm, sampleRate, silent: rmsOf(pcm) < AUDIBLE_RMS, ms: (Math.floor(pcm.byteLength / 2) / sampleRate) * 1_000 });
+      pump();
+      if (realtime) waiting = catchUp(waiting);
     },
-    playing: () => voiceUntil > context.currentTime,
+    behindMs: () => Math.max(0, endsAt - output.now()) + waiting.reduce((sum, { ms }) => sum + ms, 0),
+    playing: () => voiceUntil > output.now() || waiting.some(({ silent }) => !silent),
     flush() {
+      clearTimeout(timer);
+      waiting = [];
       endsAt = voiceUntil = 0;
-      for (const node of scheduled) {
-        node.onended = null;
-        node.stop();
-      }
-      scheduled.clear();
+      output.drop();
     },
   };
 }

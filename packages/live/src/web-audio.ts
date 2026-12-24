@@ -3,7 +3,7 @@
  * comes (voice-player.ts).
  */
 import type { CallAudio } from "./call.js";
-import { createVoicePlayer, type VoicePlayer } from "./voice-player.js";
+import { createVoicePlayer, type VoiceOutput, type VoicePlayer } from "./voice-player.js";
 
 const INPUT_RATE = 16_000;
 const BLOCK = 640;
@@ -26,6 +26,32 @@ export interface WebAudioOptions {
 }
 
 export const micTapSource = TAP;
+
+function speakers(context: AudioContext): VoiceOutput {
+  const started = new Set<AudioBufferSourceNode>();
+  return {
+    now: () => context.currentTime * 1_000,
+    start(pcm, sampleRate, at) {
+      const samples = new Int16Array(pcm, 0, Math.floor(pcm.byteLength / 2));
+      const clip = context.createBuffer(1, samples.length, sampleRate);
+      const channel = clip.getChannelData(0);
+      for (let index = 0; index < samples.length; index += 1) channel[index] = (samples[index] ?? 0) / 32_768;
+      const node = context.createBufferSource();
+      node.buffer = clip;
+      node.connect(context.destination);
+      node.start(at / 1_000);
+      started.add(node);
+      node.onended = () => void started.delete(node);
+    },
+    drop() {
+      for (const node of started) {
+        node.onended = null;
+        node.stop();
+      }
+      started.clear();
+    },
+  };
+}
 
 export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
   let mic: AudioContext | undefined;
@@ -54,7 +80,7 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
       // Made before the first await: a phone only lets a tap start sound.
       mic = new AudioContext();
       player = new AudioContext();
-      voice = createVoicePlayer(player);
+      voice = createVoicePlayer(speakers(player));
       await Promise.all([mic.resume(), player.resume()]);
       microphone = await (options.microphone?.() ?? navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } }));
       if (stopped) return release();
@@ -94,8 +120,8 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
         offset = at - used;
       };
     },
-    play(pcm, sampleRate) {
-      if (!stopped) voice?.play(pcm, sampleRate);
+    play(pcm, sampleRate, realtime) {
+      if (!stopped) voice?.play(pcm, sampleRate, realtime);
     },
     playTrack(track, onLevel) {
       const stream = new MediaStream([track]);
