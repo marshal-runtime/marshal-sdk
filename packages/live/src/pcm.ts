@@ -28,8 +28,25 @@ export function rmsOf(data: ArrayBuffer | ArrayBufferView): number {
 }
 
 /** gemini-live-duplex-1 streams sound without a break, silence between words included. */
-const AUDIBLE_RMS = 250;
+export const AUDIBLE_RMS = 250;
 const HANG_MS = 700;
+
+/** A Duplex voice is one stream in step with the microphone. More of it than this waiting to be played is late. */
+export const VOICE_WAITS_MS = 250;
+
+/**
+ * What of a Duplex voice still waits to be played: while more than VOICE_WAITS_MS of it does, silence goes, oldest first, until it has caught up. Only the inside of
+ * a pause goes, a silent piece between two silent ones: a soft consonant and the end of a word are as quiet as silence (real calls, 2026-12-24). Its words all
+ * stay, in order, so a long sentence that came at once is late until its next pauses. (Google's Duplex guide: play what comes, never cut it.)
+ */
+export function catchUp<Piece extends { readonly silent: boolean; readonly ms: number }>(waiting: readonly Piece[]): Piece[] {
+  let waitMs = waiting.reduce((sum, { ms }) => sum + ms, 0);
+  return waiting.filter(({ silent, ms }, index) => {
+    if (waitMs <= VOICE_WAITS_MS || !silent || !waiting[index - 1]?.silent || !waiting[index + 1]?.silent) return true;
+    waitMs -= ms;
+    return false;
+  });
+}
 
 /** True for a block that is part of speech: loud enough, or within HANG_MS of one that was (a pause inside a sentence). */
 export function createSpeechGate(now: () => number = Date.now): (pcm: ArrayBuffer | ArrayBufferView) => boolean {

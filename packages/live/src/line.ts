@@ -24,8 +24,8 @@ export interface LiveSocket {
   onerror: ((event: Event) => void) | null;
 }
 
-/** Draws words as a JPEG (base64) for a model that can only be shown them; null where nothing can draw. */
-export type DrawNote = (words: string) => string | null | Promise<string | null>;
+/** Draws words as a JPEG (base64) for a model that can only be shown them; null where nothing can draw. `alone` is drawn instead where the words don't fit the line at full size. */
+export type DrawNote = (words: string, alone?: string) => string | null | Promise<string | null>;
 
 export interface LineOptions {
   readonly ticket: LiveTicket;
@@ -34,12 +34,19 @@ export interface LineOptions {
   /** Not called for a close this side asked for. */
   readonly onDrop: (why: string) => void;
   readonly drawNote?: DrawNote;
+  /**
+   * false: no spoken cue is played in the microphone's place, so the person loses no words to it. A card is only shown: at once, three times, with the one before it
+   * underneath. The model's instructions must tell it to act on a new one.
+   */
+  readonly cue?: boolean;
   readonly connectTimeoutMs?: number;
   readonly now?: () => number;
 }
 
 export interface Line {
   readonly takesText: boolean;
+  /** The microphone and voice travel as media tracks, which only one line at a time can have. */
+  readonly carriesSound: boolean;
   audio(pcm: Int16Array): void;
   /** Sends a picture unless the stream's last one was under a second ago or it is too long for the line. Says whether it went. */
   frame(base64Jpeg: string, stream?: string): boolean;
@@ -59,12 +66,20 @@ const encoder = new TextEncoder();
 const CONNECT_TIMEOUT_MS = 15_000;
 /** The Interactions API silently drops a stream's pictures sent faster than one a second. */
 export const FRAME_GAP_MS = 1_050;
-/** A quiet WebSocket line is dropped after 60 s, and the model hears time pass only through sound. */
+/**
+ * A quiet WebSocket line is dropped after 60 s, and the model hears time pass only through sound: a muted or missing microphone is made up for with as much silence
+ * as time went by. With 100 ms of it for every 250 the voice came in pieces, 200 ms in every 500 (real calls, 2026-12-24).
+ */
 const SILENCE_EVERY_MS = 250;
-const SILENCE = new Uint8Array(3_200);
+/** Timers of a page in the background run late: this much is made up for at once, no more. */
+const SILENCE_MOST_MS = 2_000;
 const NOTE_STREAM = "notes";
 /** A note's picture is repeated so the model reliably reads it, then never again: an old note must not come back later in the call. */
 const NOTE_REPEATS = 2;
+/** Without the cue the picture is all that tells of the news: shown twice, each card alone, he passed over 6 of 21 that came while nobody spoke (real calls, 2026-12-24). */
+const SHOWN_TIMES = 3;
+const NOTE_HEADING = "APP NOTE";
+const forMemory = (words: string): string => `Context only, don't speak about it.\n${words}`;
 /** The cue waits for this much quiet from both sides, but not for ever. */
 const CUE_QUIET_MS = 700;
 const CUE_WAIT_MS = 12_000;
@@ -80,11 +95,15 @@ export function openLine(options: LineOptions): Promise<Line> {
   socket.binaryType = "arraybuffer";
   const decoder = new TextDecoder();
   const speech = createSpeechGate(now);
-  const silence = base64FromBytes(SILENCE);
+  const silence = (ms: number) => base64FromBytes(new Uint8Array(Math.round((Math.min(ms, SILENCE_MOST_MS) * options.ticket.inputRate) / 1_000) * 2));
   const lastFrameAt = new Map<string, number>();
   let closed = false;
   let speaking = false;
   let lastAudioAt = now();
+  /** When the microphone last handed on sound, and when the silence was last looked after. */
+  let micAt = Number.NEGATIVE_INFINITY;
+  let tickedAt = now();
+  let micFirstUntil = 0;
   let keepAlive: ReturnType<typeof setInterval> | undefined;
   let noteTimer: ReturnType<typeof setTimeout> | undefined;
   const notes: { jpeg: string; left: number; cue?: "now" | "quiet" | undefined; since: number }[] = [];
@@ -148,6 +167,37 @@ export function openLine(options: LineOptions): Promise<Line> {
     }
     if (notes.length) noteTimer = setTimeout(pumpNotes, FRAME_GAP_MS / 4);
   };
+  /** cue: false. The card that is up now, the last one to act on, and what to keep in mind that waits until a card to act on has been shown. */
+  let card: { jpeg: string; left: number; act: boolean } | undefined;
+  let before: string | undefined;
+  let quietNext: string | undefined;
+  let asked = 0;
+  const newest = { act: 0, quiet: 0 };
+  const showCard = () => {
+    clearTimeout(noteTimer);
+    if (!card || closed) return;
+    const wait = FRAME_GAP_MS - (now() - (lastFrameAt.get(NOTE_STREAM) ?? -Infinity));
+    if (wait <= 0 && frame(card.jpeg, NOTE_STREAM) && --card.left <= 0) {
+      card = quietNext === undefined ? undefined : { jpeg: quietNext, left: SHOWN_TIMES, act: false };
+      quietNext = undefined;
+    }
+    if (card) noteTimer = setTimeout(showCard, wait > 0 ? wait : FRAME_GAP_MS);
+  };
+  const tellShown = (draw: DrawNote, words: string, turn: boolean, keep: () => void) => {
+    const kind = turn ? "act" : "quiet";
+    const order = (asked += 1);
+    const text = !turn ? forMemory(words) : before === undefined ? words : `${words}\n\n${NOTE_HEADING}\n${before}`;
+    if (turn) before = words;
+    void Promise.resolve(text === words ? draw(text) : draw(text, turn ? words : undefined)).then((jpeg) => {
+      if (!jpeg) return keep();
+      // Drawn later than the one that came after it.
+      if (order < newest[kind]) return;
+      newest[kind] = order;
+      if (!turn && card?.act) return void (quietNext = jpeg);
+      card = { jpeg, left: SHOWN_TIMES, act: turn };
+      showCard();
+    }, keep);
+  };
   const stop = () => {
     closed = true;
     clearInterval(keepAlive);
@@ -163,7 +213,9 @@ export function openLine(options: LineOptions): Promise<Line> {
 
   const line: Line = {
     takesText: wire.takesText,
+    carriesSound: socket.carriesSound === true,
     audio(pcm) {
+      micAt = now();
       if (mic(pcm)) personAt = now();
       if (socket.carriesSound || cueTimer !== undefined) return;
       if (send(wire.audio(base64FromBytes(pcm)))) lastAudioAt = now();
@@ -173,7 +225,8 @@ export function openLine(options: LineOptions): Promise<Line> {
       if (wire.takesText) return void send(wire.say(words, turn));
       const keep = () => void (unshown = [...unshown, words].slice(-6));
       if (!options.drawNote) return keep();
-      void Promise.resolve(options.drawNote(turn ? words : `Context only, don't speak about it.\n${words}`)).then(
+      if (options.cue === false) return tellShown(options.drawNote, words, turn, keep);
+      void Promise.resolve(options.drawNote(turn ? words : forMemory(words))).then(
         (jpeg) => {
           if (!jpeg) return keep();
           notes.push({ jpeg, left: NOTE_REPEATS, since: now(), ...(turn ? { cue: atOnce ? "now" : "quiet" } : {}) });
@@ -250,7 +303,12 @@ export function openLine(options: LineOptions): Promise<Line> {
           clearTimeout(timeout);
           if (!socket.carriesSound)
             keepAlive = setInterval(() => {
-              if (now() - lastAudioAt >= SILENCE_EVERY_MS && send(wire.audio(silence))) lastAudioAt = now();
+              // The page stood still while its microphone was on: what the owner said meanwhile waits behind this timer. Silence put before it would make every later word late.
+              if (now() - tickedAt >= SILENCE_EVERY_MS && micAt >= tickedAt - SILENCE_EVERY_MS) micFirstUntil = now() + SILENCE_EVERY_MS / 2;
+              tickedAt = now();
+              if (tickedAt < micFirstUntil) return;
+              const missing = now() - lastAudioAt;
+              if (missing >= SILENCE_EVERY_MS && send(wire.audio(silence(missing)))) lastAudioAt = now();
             }, SILENCE_EVERY_MS / 2);
           resolve(line);
           continue;

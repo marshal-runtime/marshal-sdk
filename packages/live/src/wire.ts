@@ -37,8 +37,8 @@ export type LiveEvent =
   | { type: "tool_cancel"; ids: string[] }
   | { type: "turn_complete" }
   | { type: "resume_handle"; handle: string }
-  /** The server is about to drop this line: open another. */
-  | { type: "moving" }
+  /** The server is about to drop this line: open another. leftMs: how long it still works, where the server says so. */
+  | { type: "moving"; leftMs?: number }
   | { type: "error"; message: string };
 
 /** What a server hands a client to open one line. It carries no key. */
@@ -63,6 +63,11 @@ export interface LiveTicket {
 type Json = Record<string, unknown>;
 const isRecord = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
 const text = (value: unknown): string => (typeof value === "string" ? value : "");
+/** Its timeLeft is a protobuf Duration: "300s", "4.5s". */
+const goingAway = (goAway: unknown): LiveEvent => {
+  const seconds = isRecord(goAway) ? /^(\d+(?:\.\d+)?)s$/.exec(text(goAway.timeLeft))?.[1] : undefined;
+  return { type: "moving", ...(seconds === undefined ? {} : { leftMs: Number(seconds) * 1_000 }) };
+};
 
 export interface Wire {
   /** Whether the model accepts text while the call is open. */
@@ -103,7 +108,7 @@ function earsWire(ticket: LiveTicket): Wire {
       if (!isRecord(message)) return [];
       const out: LiveEvent[] = [];
       if (message.setupComplete !== undefined) out.push({ type: "ready" });
-      if (message.goAway !== undefined) out.push({ type: "moving" });
+      if (message.goAway !== undefined) out.push(goingAway(message.goAway));
       const content = isRecord(message.serverContent) ? message.serverContent : {};
       const words = isRecord(content.interimInputTranscription) ? text(content.interimInputTranscription.text).trim() : "";
       if (words) {
@@ -222,7 +227,7 @@ function bidiWire(ticket: LiveTicket): Wire {
       }
       if (isRecord(message.toolCallCancellation) && Array.isArray(message.toolCallCancellation.ids)) out.push({ type: "tool_cancel", ids: message.toolCallCancellation.ids.filter((id) => typeof id === "string") });
       if (isRecord(message.sessionResumptionUpdate) && message.sessionResumptionUpdate.resumable === true && text(message.sessionResumptionUpdate.newHandle)) out.push({ type: "resume_handle", handle: text(message.sessionResumptionUpdate.newHandle) });
-      if (message.goAway !== undefined) out.push({ type: "moving" });
+      if (message.goAway !== undefined) out.push(goingAway(message.goAway));
       return out;
     },
   };

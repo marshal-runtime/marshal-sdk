@@ -5,6 +5,9 @@ const WIDTH = 960;
 const HEIGHT = 540;
 const TEXT_WIDTH = WIDTH - 48;
 const CHARS_MAX = 48_000;
+const QUALITIES = [0.65, 0.45, 0.3];
+/** A card too dense for the line is sent smaller: small print can be read, a card that was never sent can't. */
+const SMALLER = [0.9, 0.8, 0.7, 0.6, 0.5, 0.4];
 
 /** What the model must be told about the cards, in its instructions. */
 export const NOTE_INSTRUCTIONS =
@@ -24,7 +27,19 @@ function pieces(word: string, width: (text: string) => number): string[] {
   return cut.length ? [...cut, piece] : [word];
 }
 
-export const drawNoteCard: DrawNote = async (words) => {
+/** The card as base64 JPEG at the best quality that fits the line, or null. */
+async function fitted(canvas: OffscreenCanvas): Promise<string | null> {
+  for (const quality of QUALITIES) {
+    const bytes = new Uint8Array(await (await canvas.convertToBlob({ type: "image/jpeg", quality })).arrayBuffer());
+    let binary = "";
+    for (let at = 0; at < bytes.length; at += 0x8000) binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+    const data = btoa(binary);
+    if (data.length <= CHARS_MAX) return data;
+  }
+  return null;
+}
+
+export const drawNoteCard: DrawNote = async (words, alone) => {
   if (typeof OffscreenCanvas === "undefined") return null;
   const canvas = new OffscreenCanvas(WIDTH, HEIGHT);
   const context = canvas.getContext("2d");
@@ -50,12 +65,16 @@ export const drawNoteCard: DrawNote = async (words) => {
       line = word ?? "";
     }
   }
-  for (const quality of [0.65, 0.45, 0.3]) {
-    const bytes = new Uint8Array(await (await canvas.convertToBlob({ type: "image/jpeg", quality })).arrayBuffer());
-    let binary = "";
-    for (let at = 0; at < bytes.length; at += 0x8000) binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
-    const data = btoa(binary);
-    if (data.length <= CHARS_MAX) return data;
+  const full = await fitted(canvas);
+  if (full) return full;
+  if (alone !== undefined) return drawNoteCard(alone);
+  for (const scale of SMALLER) {
+    const small = new OffscreenCanvas(Math.round(WIDTH * scale), Math.round(HEIGHT * scale));
+    const smaller = small.getContext("2d");
+    if (!smaller) return null;
+    smaller.drawImage(canvas, 0, 0, small.width, small.height);
+    const data = await fitted(small);
+    if (data) return data;
   }
   return null;
 };

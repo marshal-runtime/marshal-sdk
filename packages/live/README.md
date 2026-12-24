@@ -9,7 +9,8 @@ No dependencies. Runs in a page, an extension, Electron and Node. Each host vend
 | `wire.ts` | Google's two Live protocols as one set of events (`gemini-live-duplex-1`, `gemini-4-live`) |
 | `line.ts`, `webrtc.ts` | one open line, over a WebSocket or WebRTC |
 | `web-audio.ts`, `note-card.ts` | microphone and voice in a page; words drawn for a model that takes no text mid-call |
-| `call.ts` | the whole call: state, tools, eyes, typing, reconnecting |
+| `call.ts` | the whole call: state, tools, eyes, typing, news, reconnecting |
+| `moments.ts` | when held news may be told, when a line went quiet, how long tool answers wait |
 | `driver.ts` | what an interface implements once to be driven |
 | `dom.ts` | that driver for any web page the code runs in |
 | `frames.ts` | the same hands inside a page's sealed frames: `serveFrame` goes in as the frame's first script, `createDomDriver({ frames: true })` reaches them |
@@ -47,6 +48,11 @@ When they ask to be shown something ("highlight the export button"), the reflex 
 - `bench/reaction.ts` times a tool call.
 - `bench/greeting.ts` times the silence before a call that is to speak first does.
 - `bench/talk.ts` runs a whole call in a real Chrome on `bench/shop.html`, where the page reports its own changes.
+- `bench/stops.ts` measures how soon the voice is quiet when the person takes the talk, over a WebSocket and over WebRTC, and when held news is told.
 - `bench/decide.ts` asks the decisions alone, on written screens.
 - `bench/show.ts` asks whether they want to be shown something, and which thing it is.
 - `bench/pace.ts <out> <label> bench/ears.json` replays nine recorded requests, with their real timing, against small simulated apps.
+
+## Tests
+
+`test/moments.test.ts` checks the news, quiet line and answer timing on a stand-in line. `test/web-audio.test.ts` checks that a Duplex voice that piles up loses only the silence between its words. Bundle it with esbuild (`--bundle --platform=node --format=esm`), then `node --test` the result.

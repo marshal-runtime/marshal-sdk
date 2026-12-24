@@ -1,8 +1,10 @@
 /**
  * A call's sound in any browser page, extension panel or web view: an echo-cancelled microphone cut into 40 ms blocks of 16 kHz PCM, and the voice played without
- * gaps. The model sends its voice seconds ahead; only a quarter second is handed to the speakers at a time, so it goes quiet at once when the person cuts in.
+ * gaps. A model that speaks in turns sends its voice seconds ahead; only a quarter second is handed to the speakers at a time, so it goes quiet at once when the
+ * line says that the person cut in. A Duplex voice (`realtime`) yields by itself: it is played as it comes, and when it piles up only silence is left out (catchUp).
  */
 import type { CallAudio } from "./call.js";
+import { AUDIBLE_RMS, catchUp, rmsOf } from "./pcm.js";
 
 const INPUT_RATE = 16_000;
 const BLOCK = 640;
@@ -36,7 +38,7 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
   let stopped = false;
   let playAt = 0;
   let playing: AudioBufferSourceNode[] = [];
-  let waiting: AudioBuffer[] = [];
+  let waiting: { readonly clip: AudioBuffer; readonly silent: boolean; readonly ms: number }[] = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   const pump = () => {
@@ -44,7 +46,7 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
     if (!player || stopped) return;
     while (waiting.length && playAt - player.currentTime <= PLAY_AHEAD_S) {
       const node = player.createBufferSource();
-      node.buffer = waiting.shift() ?? null;
+      node.buffer = waiting.shift()?.clip ?? null;
       node.connect(player.destination);
       playAt = Math.max(playAt, player.currentTime + PLAY_LEAD_S);
       node.start(playAt);
@@ -120,14 +122,15 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
         offset = at - used;
       };
     },
-    play(pcm, sampleRate) {
+    play(pcm, sampleRate, realtime = false) {
       if (!player || stopped || pcm.byteLength < 2) return;
       const samples = new Int16Array(pcm, 0, Math.floor(pcm.byteLength / 2));
       const clip = player.createBuffer(1, samples.length, sampleRate);
       const channel = clip.getChannelData(0);
       for (let index = 0; index < samples.length; index += 1) channel[index] = (samples[index] ?? 0) / 32_768;
-      waiting.push(clip);
+      waiting.push({ clip, silent: rmsOf(samples) < AUDIBLE_RMS, ms: clip.duration * 1_000 });
       pump();
+      if (realtime) waiting = catchUp(waiting);
     },
     playTrack(track, onLevel) {
       const stream = new MediaStream([track]);
@@ -150,6 +153,7 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
       };
     },
     flush,
+    playing: () => waiting.length > 0 || playing.length > 0,
     setMuted(muted) {
       // A line that carries the microphone as a media track hears whatever the track carries, so the track itself goes quiet.
       for (const track of microphone?.getAudioTracks() ?? []) track.enabled = !muted;
