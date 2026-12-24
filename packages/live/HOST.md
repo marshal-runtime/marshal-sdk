@@ -41,6 +41,8 @@ button.onclick = () => call.start();        // inside the click: browsers need i
 
 Need one of these? Change the host, for everyone, with a number.
 
+A screen that is worked from another process than the call's (a Marshal extension, while the app holds the call): that process makes the screen tools with `createHandsTools({ driver, decide })`, and the call's tools of the same names ask it.
+
 A platform with no web audio (the Mac app) passes a `device`: its microphone and its speaker. Four methods: start, play, flush, stop. The host paces the voice for it.
 
 ## Silence, over a WebSocket

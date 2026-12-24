@@ -39,7 +39,8 @@ async function fitted(canvas: OffscreenCanvas): Promise<string | null> {
   return null;
 }
 
-export const drawNoteCard: DrawNote = async (words, alone) => {
+/** Cards under another header, for a server whose instructions name one. */
+export const noteCard = (header: string): DrawNote => async (words, alone) => {
   if (typeof OffscreenCanvas === "undefined") return null;
   const canvas = new OffscreenCanvas(WIDTH, HEIGHT);
   const context = canvas.getContext("2d");
@@ -49,7 +50,7 @@ export const drawNoteCard: DrawNote = async (words, alone) => {
   context.fillStyle = "#000";
   context.textBaseline = "top";
   context.font = "bold 24px sans-serif";
-  context.fillText("APP NOTE", 24, 18);
+  context.fillText(header, 24, 18);
   context.font = "21px sans-serif";
   let y = 56;
   for (const paragraph of words.split("\n")) {
@@ -67,7 +68,7 @@ export const drawNoteCard: DrawNote = async (words, alone) => {
   }
   const full = await fitted(canvas);
   if (full) return full;
-  if (alone !== undefined) return drawNoteCard(alone);
+  if (alone !== undefined) return noteCard(header)(alone);
   for (const scale of SMALLER) {
     const small = new OffscreenCanvas(Math.round(WIDTH * scale), Math.round(HEIGHT * scale));
     const smaller = small.getContext("2d");
@@ -78,3 +79,5 @@ export const drawNoteCard: DrawNote = async (words, alone) => {
   }
   return null;
 };
+
+export const drawNoteCard: DrawNote = noteCard("APP NOTE");

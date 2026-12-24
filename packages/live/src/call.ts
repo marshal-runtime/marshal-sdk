@@ -3,14 +3,15 @@
  * still talking, and the line reopened with what was said when it drops. A surface gives it a way to get a ticket, its sound, its tools and its driver.
  */
 import { HeldVoice } from "./hold-voice.js";
-import { Hands, type HandsOptions, type HandsStep } from "./hands.js";
+import type { Hands, HandsOptions, HandsStep } from "./hands.js";
+import { createHandsTools } from "./hands-tools.js";
 import { FRAME_GAP_MS, openLine, type DrawNote, type Line, type LiveSocket } from "./line.js";
 import { answersWaitMs, LINE_QUIET_MS, MOVE_QUIET_MS, NEWS_HEARD_MS, newsMayGo, PERSON_WAITS_MS, SENTENCE_OVER_MS, type QuietLine } from "./moments.js";
 import { AUDIBLE_RMS, rmsOf } from "./pcm.js";
 import { PersonVoice } from "./person-voice.js";
 import { Reflex, type ReflexOptions } from "./reflex.js";
 import { TurnOver, type AskTurnOver } from "./turn-over.js";
-import type { Area, Mark, Spot } from "./driver.js";
+import type { Spot } from "./driver.js";
 import type { LiveEvent, LiveTicket, Side, ToolCall, ToolResult } from "./wire.js";
 import { wordStarts } from "./words.js";
 
@@ -229,13 +230,6 @@ const EARS_KEPT_MS = 10_000;
 /** The voice model writes words down up to this long after they were said. */
 const MODEL_WRITES_LATE_MS = 3_000;
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
-/** A model's box, [top, left, bottom, right] from 0 to 1000, as shares of the view. */
-function areaOf(box: unknown): Area | undefined {
-  if (!Array.isArray(box) || box.length !== 4) return undefined;
-  const [top, left, bottom, right] = box.map((edge) => Math.min(1, Math.max(0, Number(edge) / 1_000)));
-  return top !== undefined && left !== undefined && bottom !== undefined && right !== undefined && bottom > top && right > left ? [left, top, right, bottom] : undefined;
-}
 const words = (value: unknown): string => (typeof value === "string" ? value : "");
 const messageOf = (error: unknown, fallback: string): string => (error instanceof Error && error.message ? error.message : fallback);
 
@@ -313,19 +307,23 @@ export class LiveCall {
   private eyesRun = 0;
   private lastPicture: string | undefined;
   private eye: Eye | undefined;
-  private changeOkay = false;
 
   constructor(private readonly options: LiveCallOptions) {
     const { hands } = options;
+    let handsTools: Readonly<Record<string, CallTool>> = {};
     if (hands) {
-      this.hands = new Hands({
+      const made = createHandsTools({
         ...hands,
-        allowChange: async (step, look, goal, asked) => this.changeOkay || (await (hands.allowChange?.(step, look, goal, asked) ?? false)),
         onStep: (step) => {
           this.showStep(step);
           hands.onStep?.(step);
         },
+        seeing: () => this.current.eyes,
+        reflex: () => this.reflex,
+        stop: () => this.stopWork(),
       });
+      this.hands = made.hands;
+      handsTools = made.tools;
       hands.driver.onStop?.(() => this.stopWork());
       if (hands.reflex !== false) this.reflex = new Reflex({ hands: this.hands, ...hands.reflex, ...(options.onProblem ? { onProblem: options.onProblem } : {}) });
     }
@@ -348,7 +346,7 @@ export class LiveCall {
         ask: options.askTurnOver,
         ...(options.onProblem ? { onProblem: options.onProblem } : {}),
       });
-    this.tools = { ...(this.hands ? this.handsTools(this.hands) : {}), ...options.tools };
+    this.tools = { ...handsTools, ...options.tools };
   }
 
   getState = (): CallState => this.current;
@@ -700,64 +698,6 @@ export class LiveCall {
     this.lastPicture = undefined;
     this.eye?.stop?.();
     this.eye = undefined;
-  }
-
-  private handsTools(hands: Hands): Record<string, CallTool> {
-    return {
-      do: {
-        doing: (args) => words(args.goal) || "Working on it",
-        run: async (args, { signal }) => {
-          const values = (Array.isArray(args.values) ? args.values : []).flatMap((value) => (isRecord(value) && words(value.name) && words(value.text) ? [{ name: words(value.name), about: words(value.about), text: words(value.text) }] : []));
-          this.changeOkay = args.their_yes === true;
-          try {
-            const result = await hands.run(words(args.goal), values, signal, words(args.window) || undefined);
-            const already = hands.history.filter((step) => step.by === "heard").slice(-4).map((step) => step.did);
-            return { ok: result.state === "done", ...result, ...(already.length ? { already_done_as_they_spoke: already } : {}) };
-          } finally {
-            this.changeOkay = false;
-          }
-        },
-      },
-      stop_hands: {
-        parallel: true,
-        doing: () => "Stopping",
-        run: async () => {
-          this.stopWork();
-          return { ok: true };
-        },
-      },
-      read_screen: {
-        parallel: true,
-        doing: () => "Looking",
-        run: async (args, { signal }) => {
-          const [window, find] = [words(args.window), words(args.find)];
-          const { picture: _picture, ...look } = await hands.options.driver.look(signal, { things: true, ...(find ? { find } : {}), ...(window ? { window } : {}) });
-          const outlined = this.reflex?.outlined;
-          return { ok: true, ...look, ...(outlined ? { already_outlined_as_they_spoke: outlined } : {}) };
-        },
-      },
-      point_at: {
-        parallel: true,
-        doing: () => "Pointing",
-        run: async (args) => {
-          if (!hands.options.driver.annotate) return { ok: false, error: "Nothing can be drawn on this screen." };
-          const asked = (Array.isArray(args.marks) ? args.marks : []).filter(isRecord);
-          const seen = [this.options.hands?.eye ?? []].flat();
-          const eye = seen.find((name) => name === this.current.eyes);
-          if (asked.some((mark) => mark.box && !words(mark.ref)) && !eye) return { ok: false, error: seen.length ? `A box needs your eyes on ${seen.join(" or ")}: look there first, or use a ref from read_screen.` : "Use a ref from read_screen." };
-          const marks = asked.flatMap((mark): Mark[] => {
-            const label = words(mark.label);
-            if (words(mark.ref)) return [{ kind: "outline", ref: words(mark.ref), label }];
-            const area = areaOf(mark.box);
-            return area ? [{ kind: "area", area, label, ...(eye ? { eye } : {}) }] : mark.box ? [] : [{ kind: "text", text: label }];
-          });
-          this.reflex?.marked();
-          const drawn = await hands.options.driver.annotate(marks);
-          const missing = asked.length - (drawn ?? marks.length);
-          return missing > 0 ? { ok: missing < asked.length, marked: asked.length - missing, error: `${missing} of them could not be found on the screen now. Read the screen again.` } : { ok: true };
-        },
-      },
-    };
   }
 
   private async open(carry?: readonly CallLine[], atPause = false): Promise<void> {

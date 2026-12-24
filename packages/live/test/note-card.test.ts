@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import { drawNoteCard } from "../src/note-card.js";
+import { drawNoteCard, noteCard } from "../src/note-card.js";
 
 const CHARS_MAX = 48_000;
 
@@ -55,4 +55,10 @@ test("where two notes don't fit at full size, the new one goes alone at full siz
   assert.ok(await drawNoteCard(`New\n\nAPP NOTE\n${DENSE}`, "New"));
   assert.deepEqual(made.at(-1)!.words, ["APP NOTE", "New"]);
   assert.equal(made.at(-1)!.width, 960);
+});
+
+test("a card can carry the header a server's instructions name", async (t) => {
+  const made = canvases(t);
+  assert.ok(await noteCard("APP NOTE (from the app, not the owner)")("New"));
+  assert.deepEqual(made[0]!.words, ["APP NOTE (from the app, not the owner)", "New"]);
 });

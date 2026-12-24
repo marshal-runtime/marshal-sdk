@@ -5,6 +5,7 @@ export * from "./driver.js";
 export { HeldVoice, type HeldVoiceOptions, type VoiceEvent } from "./hold-voice.js";
 export * from "./frames.js";
 export * from "./hands.js";
+export * from "./hands-tools.js";
 export * from "./host.js";
 export * from "./line.js";
 export * from "./moments.js";
