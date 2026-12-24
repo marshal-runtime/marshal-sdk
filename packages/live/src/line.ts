@@ -83,6 +83,8 @@ const forMemory = (words: string): string => `Context only, don't speak about it
 /** The cue waits for this much quiet from both sides, but not for ever. */
 const CUE_QUIET_MS = 700;
 const CUE_WAIT_MS = 12_000;
+/** What the person typed waits longer: a cue 12 s after it, in the middle of a story he went on telling, was passed over 2 of 2 times (real calls, 2026-12-24). */
+const TYPED_WAIT_MS = 60_000;
 const CUE_BLOCK = 640;
 const CUE_BLOCK_MS = 40;
 /** The model writes the cue down as the person's words; they are not. */
@@ -161,7 +163,7 @@ export function openLine(options: LineOptions): Promise<Line> {
     // Said over somebody's words, the cue is lost in them or cuts them off.
     // That goes for the agent's own voice too: what is typed while he speaks gets its turn at his next pause, not in the middle of his sentence.
     const agentSpeaks = agentTalks || speaking;
-    const waits = next.cue !== undefined && now() - next.since < CUE_WAIT_MS && (agentSpeaks || (next.cue === "quiet" && now() - Math.max(personAt, agentAt) < CUE_QUIET_MS));
+    const waits = next.cue !== undefined && now() - next.since < (next.cue === "now" ? TYPED_WAIT_MS : CUE_WAIT_MS) && (agentSpeaks || (next.cue === "quiet" && now() - Math.max(personAt, agentAt) < CUE_QUIET_MS));
     if (!waits && cueTimer === undefined && frame(next.jpeg, NOTE_STREAM)) {
       if (next.cue) playCue();
       next.cue = undefined;

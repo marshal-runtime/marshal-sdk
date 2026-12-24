@@ -196,4 +196,10 @@ test("words typed while the agent speaks get their card and cue once it pauses, 
   const typedAt = Date.now() - 1_000_000;
   await voice(2_000, 0);
   assert.ok(cues[1]! - typedAt < 300, "he was silent: at once");
+  await voice(2_000, 9_000);
+  line.tell("The person typed: in a long story?", { now: true });
+  await voice(30_000, 9_000);
+  assert.equal(cues.length, 2, "not into a story he goes on telling");
+  await voice(2_000, 0);
+  assert.equal(cues.length, 3, "at the end of it");
 });
