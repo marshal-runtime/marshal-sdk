@@ -74,6 +74,8 @@ const SILENCE_MOST_MS = 2_000;
 const NOTE_STREAM = "notes";
 /** A note's picture is repeated so the model reliably reads it, then never again: an old note must not come back later in the call. */
 const NOTE_REPEATS = 2;
+/** Without the cue the picture is all that tells of the news: shown twice, he passed over 6 of 21 cards that came while nobody spoke (real calls, 2026-12-24). */
+const NOTE_REPEATS_NO_CUE = 3;
 /** The cue waits for this much quiet from both sides, but not for ever. */
 const CUE_QUIET_MS = 700;
 const CUE_WAIT_MS = 12_000;
@@ -190,7 +192,7 @@ export function openLine(options: LineOptions): Promise<Line> {
       void Promise.resolve(options.drawNote(turn ? words : `Context only, don't speak about it.\n${words}`)).then(
         (jpeg) => {
           if (!jpeg) return keep();
-          notes.push({ jpeg, left: NOTE_REPEATS, since: now(), ...(turn && options.cue !== false ? { cue: atOnce ? "now" : "quiet" } : {}) });
+          notes.push({ jpeg, left: options.cue === false ? NOTE_REPEATS_NO_CUE : NOTE_REPEATS, since: now(), ...(turn && options.cue !== false ? { cue: atOnce ? "now" : "quiet" } : {}) });
           pumpNotes();
         },
         keep,

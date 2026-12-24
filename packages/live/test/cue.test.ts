@@ -63,7 +63,7 @@ for (const carriesSound of [false, true])
   test(`a line without a cue shows the card at once and leaves the microphone alone${carriesSound ? " (sound on a track)" : ""}`, async (t) => {
     const call = await showCard(t, { cue: false, carriesSound });
     assert.equal(call.shownWhileSpeaking, 1, "the card goes up while the person speaks");
-    assert.equal(call.pictures, 2, "and once more, as every card");
+    assert.equal(call.pictures, 3, "and twice more, since nothing else tells of it");
     assert.equal(call.cues + call.played, 0, "nothing is played in the person's place");
     if (!carriesSound) assert.equal(call.mic, call.said, "every block of the microphone goes out");
     assert.deepEqual(call.words, ["Why isn't it active?"], "no words of the person's are taken for a cue");
