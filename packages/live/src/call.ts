@@ -55,6 +55,8 @@ export interface CallAudio {
   setMuted?(muted: boolean): void;
   /** Whether the voice is still coming out of the speakers. Without it the call takes the voice to be over when it stops arriving. */
   playing?(): boolean;
+  /** How far behind the line the voice is heard, where this side plays it. */
+  behindMs?(): number;
   stop(): void;
 }
 
@@ -114,6 +116,12 @@ export interface LiveCallOptions {
    * Interactions line, which sends no event when it is interrupted; not for a voice that arrives as a media track.
    */
   readonly notOverThem?: boolean;
+  /**
+   * On an Interactions line, as Google's guide has it: the voice goes to `audio` as it comes, silence included, and is never flushed; and a line that drops is opened
+   * again to the same interaction, which still knows the talk and waits for the answers of the tools that run. host.ts always sets it. Without effect on a Bidi line;
+   * notOverThem does not go with it.
+   */
+  readonly straight?: true;
   /**
    * With notOverThem: asked once they go quiet, whether they have finished. Sure that they have, the voice waits 0.9 s of quiet instead of 2 s; sure that they stopped
    * in the middle of a thought, 3.2 s (hold-voice.ts waitFor). Without it, or without an answer, it is always 2 s.
@@ -197,6 +205,8 @@ const inOneGo = (news: readonly string[]): string => (news.length === 1 ? (news[
 const POINTED_TEXT = 400;
 const stillAtWork = (names: readonly string[]): string => `Still at work from before, do not start it again: ${names.join(", ")}. What it brings will be told when it is done.`;
 const MAX_FAILED_REOPENS = 3;
+/** Google keeps a conversation nobody is connected to for 60 s: three tries of this long, and there is time left to start another. */
+const BACK_TIMEOUT_MS = 8_000;
 /** A line that is about to be dropped and does not say when is used for this long at most. */
 const LINE_LEFT_MS = 60_000;
 /** The call is on another line this long before the old one is dropped, also when nobody paused. */
@@ -236,6 +246,8 @@ export class LiveCall {
   /** Bumped by every start and end, so what an earlier call was still waiting for is dropped. */
   private run = 0;
   private lineRun = 0;
+  /** The line dropped and is being opened again to the same interaction. */
+  private goingBack = false;
   private queue: Promise<unknown> = Promise.resolve();
   private readonly running = new Map<string, { readonly name: string; readonly stop: AbortController }>();
   /** The calls that run one after another and are not done. */
@@ -312,7 +324,7 @@ export class LiveCall {
       hands.driver.onStop?.(() => this.stopWork());
       if (hands.reflex !== false) this.reflex = new Reflex({ hands: this.hands, ...hands.reflex, ...(options.onProblem ? { onProblem: options.onProblem } : {}) });
     }
-    if (options.notOverThem)
+    if (options.notOverThem && !options.straight)
       this.held = new HeldVoice({
         deliver: (event) => this.onEvent(event),
         onUnheard: (said, ms) => {
@@ -350,7 +362,7 @@ export class LiveCall {
     const run = ++this.run;
     this.queue = Promise.resolve();
     this.answers = [];
-    this.agentTurnOpen = false;
+    this.agentTurnOpen = this.goingBack = false;
     this.leaving = undefined;
     this.soundAt = this.replyAt = this.agentAt = this.personAt = this.movedAt = this.askedAt = this.agentHeardAt = 0;
     this.personVoice = new PersonVoice();
@@ -395,13 +407,15 @@ export class LiveCall {
   /** The person typed instead of talking: the hands act on it at once, and the model is told. */
   type(text: string): void {
     const said = text.trim();
-    if (!said || !this.line) return;
+    if (!said || (!this.line && !this.goingBack)) return;
     this.set({ lines: [...this.current.lines, { id: `typed-${++this.actionSeq}`, who: "person", text: said }] });
     this.reflex?.begin();
     this.reflex?.hear(said, true);
     this.tellEnd(true);
     this.personSpoke();
-    this.line.tell(this.options.typedWords?.(said) ?? `The person typed: ${said}`, { now: true });
+    const told = this.options.typedWords?.(said) ?? `The person typed: ${said}`;
+    if (this.line) this.line.tell(told, { now: true });
+    else this.late.push({ words: told });
   }
 
   /**
@@ -430,7 +444,8 @@ export class LiveCall {
   tell(text: string, options: { turn?: boolean; person?: boolean } = {}): void {
     const { person, ...told } = options;
     if (person) this.personSpoke();
-    this.line?.tell(text, told);
+    if (this.line) this.line.tell(text, told);
+    else if (this.goingBack && told.turn !== false) this.late.push({ words: text });
     if (told.turn !== false) this.movedAt = Date.now();
   }
 
@@ -467,6 +482,10 @@ export class LiveCall {
   /** Its voice waits here while they speak (hold-voice.ts), so it is heard later than it comes. */
   private isHeld(): boolean {
     return this.held !== undefined && this.ticket?.protocol === "interactions";
+  }
+
+  private isStraight(ticket = this.ticket): boolean {
+    return this.options.straight === true && ticket?.protocol === "interactions";
   }
 
   private sounding(): boolean {
@@ -749,7 +768,7 @@ export class LiveCall {
         if (lineRun === this.lineRun) this.onLine(event);
       },
       drop: () => {
-        if (lineRun === this.lineRun) void this.reopen();
+        if (lineRun === this.lineRun) void this.goBack();
       },
     });
     if (lineRun !== this.lineRun) return line.close();
@@ -758,14 +777,15 @@ export class LiveCall {
     this.lastPicture = undefined;
   }
 
-  private connect(ticket: LiveTicket, audio: CallAudio, on: { event(event: LiveEvent): void; drop(): void }): Promise<Line> {
+  private connect(ticket: LiveTicket, audio: CallAudio, on: { event(event: LiveEvent): void; drop(): void }, again = false): Promise<Line> {
     return openLine({
       ticket,
       createSocket: (url) => this.options.socket?.(url, audio) ?? (new WebSocket(url) as unknown as LiveSocket),
       onEvent: on.event,
       onDrop: on.drop,
+      ...(this.isStraight(ticket) ? { onSound: (pcm: ArrayBuffer) => audio.play(pcm, ticket.outputRate) } : {}),
       ...(this.options.drawNote ? { drawNote: this.options.drawNote } : {}),
-      ...(this.options.connectTimeoutMs ? { connectTimeoutMs: this.options.connectTimeoutMs } : {}),
+      ...(again ? { again, connectTimeoutMs: BACK_TIMEOUT_MS } : this.options.connectTimeoutMs ? { connectTimeoutMs: this.options.connectTimeoutMs } : {}),
     });
   }
 
@@ -882,6 +902,44 @@ export class LiveCall {
     this.running.clear();
   }
 
+  /**
+   * The line dropped. The interaction is still there, with all of the talk: a new line to it, on the same ticket, and nothing has to be told again. The microphone, the
+   * ears, the voice that is still playing and the tools go on meanwhile. When Google no longer has it, the call goes on with a new one.
+   */
+  private async goBack(): Promise<void> {
+    const { ticket, audio, run, lineRun } = this;
+    if (this.current.phase !== "live" || !ticket || !audio || !this.isStraight()) return this.reopen();
+    const mine = () => run === this.run && lineRun === this.lineRun;
+    this.line = undefined;
+    this.goingBack = true;
+    this.agentTurnOpen = false;
+    this.set({ phase: "reconnecting", speaking: false });
+    for (let failures = 0; failures < MAX_FAILED_REOPENS && !(ticket.expiresAt && Date.parse(ticket.expiresAt) <= Date.now()); ) {
+      try {
+        const line = await this.connect(ticket, audio, { event: (event) => (mine() ? this.onLine(event) : undefined), drop: () => (mine() ? void this.goBack() : undefined) }, true);
+        if (!mine()) return line.close();
+        this.goingBack = false;
+        this.line = line;
+        this.lastPicture = undefined;
+        this.set({ phase: "live" });
+        // Nobody was heard while the line was down: that was not a silence of theirs.
+        this.movedAt = Date.now();
+        this.flushAnswers();
+        this.tellLate();
+        return;
+      } catch (error) {
+        if (!mine()) return;
+        this.options.onProblem?.(error);
+        failures += 1;
+        await (this.options.retryDelay ?? ((count) => sleep(500 * count)))(failures);
+        if (!mine()) return;
+      }
+    }
+    this.goingBack = false;
+    this.current = { ...this.current, phase: "live" };
+    return this.reopen();
+  }
+
   /** `planned`: the line still works, but not for long: left while nobody waits for a word, or as late as can be. */
   private async reopen(planned?: "in time" | "at a pause"): Promise<void> {
     if (this.current.phase !== "live") return;
@@ -889,7 +947,7 @@ export class LiveCall {
     const run = this.run;
     this.set({ phase: "reconnecting", speaking: false });
     this.closeLine(planned !== undefined);
-    (this.held ?? this.audio)?.flush();
+    if (!this.isStraight()) (this.held ?? this.audio)?.flush();
     // It was saying this when the line dropped, so it goes on with it at once; only the person's own words come before it.
     const cutOff = this.telling?.news;
     this.telling = undefined;
@@ -969,7 +1027,7 @@ export class LiveCall {
           this.agentHeardAt = this.soundAt;
           if (this.telling) this.telling.heardMs += (event.pcm.byteLength / 2 / (this.ticket?.outputRate ?? 24_000)) * 1_000;
         }
-        this.audio?.play(event.pcm, this.ticket?.outputRate ?? 24_000);
+        if (!this.isStraight()) this.audio?.play(event.pcm, this.ticket?.outputRate ?? 24_000);
         return;
       case "remote_voice":
         this.soundAt = this.agentAt = Date.now();
@@ -981,7 +1039,7 @@ export class LiveCall {
         return;
       case "interrupted":
         this.agentTurnOpen = this.endOwed = false;
-        (this.held ?? this.audio)?.flush();
+        if (!this.isStraight()) (this.held ?? this.audio)?.flush();
         this.set({ speaking: false, lines: this.current.lines.map((line, index, all) => (index === all.length - 1 && line.who === "agent" ? { ...line, cut: true as const } : line)) });
         this.flushAnswers();
         return;
@@ -1012,8 +1070,13 @@ export class LiveCall {
         this.tellEnd();
         return;
       case "moving":
+        // The server closes this line itself, and goBack follows it to the next.
+        if (this.isStraight()) return;
         // Moved at once, it cut off what was being said and left the question unanswered (real calls, 2026-12-24). Without a way to carry the talk on, the line is used until it closes.
         if (this.options.reopen !== false) this.leaving ??= { by: Date.now() + movesWithin(event.leftMs ?? LINE_LEFT_MS), from: 0, tries: 0, busy: false };
+        return;
+      case "completed":
+        if (this.isStraight()) this.finish("ended", "Call ended");
         return;
       case "error":
         this.options.onProblem?.(new Error(event.message));
@@ -1107,7 +1170,7 @@ export class LiveCall {
   }
 
   private flushAnswers(): void {
-    if (!this.answers.length || !this.line) return;
+    if (!this.answers.length || !this.line || (this.isStraight() && !this.line.open)) return;
     clearTimeout(this.answersTimer);
     if (this.ticket?.protocol === "bidi") {
       if (this.inTurn.size) return;

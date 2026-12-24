@@ -1,0 +1,47 @@
+name: live
+on:
+  pull_request:
+    paths: ["packages/live/**", ".github/workflows/live.yml"]
+  push:
+    branches: [main]
+    paths: ["packages/live/**", ".github/workflows/live.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: live-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Typecheck
+        run: pnpm exec tsc -p packages/live
+      - name: Test
+        run: PATH="$PWD/node_modules/.bin:$PATH" npm --prefix packages/live test
+      - name: Build and pack
+        run: |
+          node packages/live/build.mjs
+          mkdir -p packed
+          npm pack ./packages/live --pack-destination packed
+      - name: Load the packed package as a surface would
+        run: |
+          surface="$(mktemp -d)"
+          cd "$surface"
+          npm init -y > /dev/null
+          npm install "$GITHUB_WORKSPACE"/packed/*.tgz
+          node --input-type=module -e 'import { hostCall } from "@marshal/live-core"; import { mintLiveCall } from "@marshal/live-core/server"; if (typeof hostCall !== "function" || typeof mintLiveCall !== "function") process.exit(1);'
+          test -s node_modules/@marshal/live-core/dist/mic-tap.js
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: live-core
+          path: packed/*.tgz

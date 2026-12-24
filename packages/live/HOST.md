@@ -1,0 +1,72 @@
+# One host for live audio calls
+
+A surface asks for a call. The host runs it. The surface never touches sound.
+
+```ts
+const call = hostCall({
+  ticket: (carry) => api.openCall(carry),   // your server: a one-use token, never a key
+  tools: { search_orders: { run: (args, { signal }) => api.search(args, signal) } },
+  eyes:  { screen: { frame: () => screenshotJpeg() } },
+  hands: { driver, decide },
+  on: { state: draw, problem: report, end: saveNotes },
+});
+button.onclick = () => call.start();        // inside the click: browsers need it for sound
+```
+
+## The five things a surface works with
+
+| | What it is | Rule |
+|---|---|---|
+| **Ticket** | what your server returns to open one call: model, address, one-use token | instructions, voice and tool schemas are set on the server, when the call is made |
+| **Call** | `start`, `end`, `setMuted`, `type`, `tell`, `tellWhenQuiet`, `getState` | one object for the whole call, whatever happens to the line |
+| **Tools** | functions the model may call | answer within 15 s; trust the call you received, not the model saying "done" |
+| **Eyes and hands** | pictures of a screen (1 a second), and a driver that acts on it | optional |
+| **Events** | state, transcript lines, problems, end | for drawing and notes; never for steering the voice |
+
+## What the host owns
+
+- **Transport.** WebRTC wherever the platform has it. WebSocket only where it does not (a node process, the Mac app's script engine) and for gemini-4-live.
+- **Microphone.** Echo cancellation, noise suppression and gain control on. Mute sends silence; it never stops the stream.
+- **Speaker.** Every word is played once, in order, as it comes. There is no pause, hold, volume or cut on a Duplex call, and no way to ask for one. Over a WebSocket a voice that is more than 250 ms behind catches up on silence only (below).
+- **Tool round trip.** Also across a dropped line.
+- **Reconnecting.** To the same `interaction.id` with the same ticket, microphone kept open and tools still running. A new ticket only after three failed tries, or when the ticket has expired: set its expiry to the longest call you allow.
+- **Measuring.** `call.sound()` says which transport runs and how far behind the voice is.
+
+## What a surface may never do
+
+1. Create a player, or an AudioContext for the voice.
+2. Pause, hold, lower, cut, reorder or replay the voice, or decide from the microphone that it should.
+3. Wait for `interrupted`. Duplex never sends it.
+4. Copy the package's files.
+
+Need one of these? Change the host, for everyone, with a number.
+
+A platform with no web audio (the Mac app) passes a `device`: its microphone and its speaker. It plays every chunk it is given, in order, and says how far behind it is.
+
+## Silence, over a WebSocket
+
+The model streams without a break, silence included, and runs seconds ahead. Google: keep the queue near 250 ms, and do not cut the voice. Both hold only if the queue shortens on silence.
+
+| 54 saved real calls, replayed from when each chunk arrived (a simulation, not the speaker) | A word is heard late, median | Worst call |
+|---|---|---|
+| Every chunk played | 3.7 s | 11.1 s |
+| Silence left out while more than 250 ms behind; 200 ms of each pause kept | 0.12 s | 1.7 s |
+
+No speech is left out. About 5 s of silence is, in a call of 80 s. During one long sentence the voice can still run 1 to 7 s behind, because there is no silence to catch up on. WebRTC needs none of this.
+
+## Where we depart from Google's guide
+
+Google's Duplex guide is the default to the letter. A row here needs a recorded number **measured at the speaker**. Without one it is not in the host.
+
+| Departure | Number | Status |
+|---|---|---|
+| WebSocket from a page | First word 3.0 against 3.7 s. His own echo taken for the owner in 0 of 6 against 6 of 6 calls (zygstinct #4618) | **Not in.** The echo was mixed in by software, not heard by a microphone, and the site's echo gate works on the blocks a WebSocket sends. It is a real warning: measure WebRTC with a real speaker before Marley's page moves |
+| Holding his voice while the owner speaks | Began in 8 of 48 pauses against 26 of 48; answers start 0.8 s later (zygstinct docs/knowledge/duplex-line-20261223.md) | **Not in.** Omer, 24 Dec |
+| Dropping queued voice over 400 ms (marshal #754) | A simulation on 32 saved calls: speech lost in 28 | **Not in.** WebRTC needs no such cap |
+| A spoken cue with a note card | Typed request done 4 of 4, against 0 of 10 with the card alone (cue.ts) | **In, for typed words and news only.** The model takes no text mid-call. It covers the person's microphone for 1.4 s. It is a count of answers, not of sound at the speaker, so it is the one row that does not meet the rule |
+| "Frequency: LOW" blocks | none | **Not in.** Optional in the guide; Omer said no on 17 Dec |
+
+## Known and not solved by any host
+
+- The model needs about 1.5 s to go quiet when spoken over, with Google's own client too (1.4 to 1.5 s).
+- It often misses a lone "Wait." (Google's client: 5 of 8) and may start again after "be quiet" (about 3 of 8).

@@ -1,14 +1,29 @@
 {
   "name": "@marshal/live-core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "One live voice and interface-control core: the Gemini Live line, the call, and the hands that drive any interface. No dependencies; runs in a browser, an extension, Electron and Node.",
   "type": "module",
   "files": [
-    "src"
+    "dist",
+    "src",
+    "HOST.md"
   ],
   "exports": {
-    ".": "./src/index.ts",
-    "./server": "./src/mint.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./server": {
+      "types": "./dist/mint.d.ts",
+      "default": "./dist/server.js"
+    },
+    "./mic-tap.js": "./dist/mic-tap.js",
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc -p .",
+    "test": "esbuild test/*.test.ts --bundle --platform=node --format=esm --out-extension:.js=.mjs --outdir=dist-test && node --test \"dist-test/*.test.mjs\""
   }
 }

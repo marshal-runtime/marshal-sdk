@@ -1,13 +1,12 @@
 /**
- * A call's sound in any browser page, extension panel or web view: an echo-cancelled microphone cut into 40 ms blocks of 16 kHz PCM, and the voice played without
- * gaps. The model sends its voice seconds ahead; only a quarter second is handed to the speakers at a time, so it goes quiet at once when the person cuts in.
+ * A call's sound in any browser page, extension panel or web view: an echo-cancelled microphone cut into 40 ms blocks of 16 kHz PCM, and the voice played as it
+ * comes (voice-player.ts).
  */
 import type { CallAudio } from "./call.js";
+import { createVoicePlayer, type VoicePlayer } from "./voice-player.js";
 
 const INPUT_RATE = 16_000;
 const BLOCK = 640;
-const PLAY_LEAD_S = 0.05;
-const PLAY_AHEAD_S = 0.25;
 const TAP = `class Tap extends AudioWorkletProcessor{process(i){const c=i[0]&&i[0][0];if(c)this.port.postMessage(c.slice(0));return true}}registerProcessor("live-mic",Tap)`;
 
 export interface WebAudio extends CallAudio {
@@ -34,35 +33,9 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
   let microphone: MediaStream | undefined;
   let tap: AudioWorkletNode | undefined;
   let stopped = false;
-  let playAt = 0;
-  let playing: AudioBufferSourceNode[] = [];
-  let waiting: AudioBuffer[] = [];
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let voice: VoicePlayer | undefined;
 
-  const pump = () => {
-    clearTimeout(timer);
-    if (!player || stopped) return;
-    while (waiting.length && playAt - player.currentTime <= PLAY_AHEAD_S) {
-      const node = player.createBufferSource();
-      node.buffer = waiting.shift() ?? null;
-      node.connect(player.destination);
-      playAt = Math.max(playAt, player.currentTime + PLAY_LEAD_S);
-      node.start(playAt);
-      playAt += node.buffer?.duration ?? 0;
-      playing.push(node);
-      node.onended = () => void (playing = playing.filter((entry) => entry !== node));
-    }
-    if (waiting.length) timer = setTimeout(pump, Math.max(20, (playAt - player.currentTime - PLAY_AHEAD_S) * 1_000));
-  };
-  const flush = () => {
-    clearTimeout(timer);
-    waiting = [];
-    playAt = 0;
-    for (const node of playing.splice(0)) {
-      node.onended = null;
-      node.stop();
-    }
-  };
+  const flush = () => voice?.flush();
   const release = () => {
     flush();
     if (tap) tap.port.onmessage = null;
@@ -81,6 +54,7 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
       // Made before the first await: a phone only lets a tap start sound.
       mic = new AudioContext();
       player = new AudioContext();
+      voice = createVoicePlayer(player);
       await Promise.all([mic.resume(), player.resume()]);
       microphone = await (options.microphone?.() ?? navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } }));
       if (stopped) return release();
@@ -121,13 +95,7 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
       };
     },
     play(pcm, sampleRate) {
-      if (!player || stopped || pcm.byteLength < 2) return;
-      const samples = new Int16Array(pcm, 0, Math.floor(pcm.byteLength / 2));
-      const clip = player.createBuffer(1, samples.length, sampleRate);
-      const channel = clip.getChannelData(0);
-      for (let index = 0; index < samples.length; index += 1) channel[index] = (samples[index] ?? 0) / 32_768;
-      waiting.push(clip);
-      pump();
+      if (!stopped) voice?.play(pcm, sampleRate);
     },
     playTrack(track, onLevel) {
       const stream = new MediaStream([track]);
@@ -150,7 +118,8 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
       };
     },
     flush,
-    playing: () => waiting.length > 0 || playing.length > 0,
+    playing: () => voice?.playing() ?? false,
+    behindMs: () => voice?.behindMs() ?? 0,
     setMuted(muted) {
       // A line that carries the microphone as a media track hears whatever the track carries, so the track itself goes quiet.
       for (const track of microphone?.getAudioTracks() ?? []) track.enabled = !muted;

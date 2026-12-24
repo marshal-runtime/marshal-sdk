@@ -31,6 +31,10 @@ export interface LineOptions {
   readonly ticket: LiveTicket;
   readonly createSocket: (url: string) => LiveSocket;
   readonly onEvent: (event: LiveEvent) => void;
+  /** The voice as it comes, silence included. onEvent then still says when it is loud, for who is talking. */
+  readonly onSound?: (pcm: ArrayBuffer) => void;
+  /** The interaction is one the call was already on: a line to it that does not come up leaves it open for the next try. */
+  readonly again?: boolean;
   /** Not called for a close this side asked for. */
   readonly onDrop: (why: string) => void;
   readonly drawNote?: DrawNote;
@@ -42,6 +46,8 @@ export interface Line {
   readonly takesText: boolean;
   /** The microphone and voice travel as media tracks, which only one line at a time can have. */
   readonly carriesSound: boolean;
+  /** Whether what is sent now goes out. */
+  readonly open: boolean;
   audio(pcm: Int16Array): void;
   /** Sends a picture unless the stream's last one was under a second ago or it is too long for the line. Says whether it went. */
   frame(base64Jpeg: string, stream?: string): boolean;
@@ -89,6 +95,7 @@ export function openLine(options: LineOptions): Promise<Line> {
   const silence = (ms: number) => base64FromBytes(new Uint8Array(Math.round((Math.min(ms, SILENCE_MOST_MS) * options.ticket.inputRate) / 1_000) * 2));
   const lastFrameAt = new Map<string, number>();
   let closed = false;
+  let ready = false;
   let speaking = false;
   let lastAudioAt = now();
   /** When the microphone last handed on sound, and when the silence was last looked after. */
@@ -174,6 +181,9 @@ export function openLine(options: LineOptions): Promise<Line> {
   const line: Line = {
     takesText: wire.takesText,
     carriesSound: socket.carriesSound === true,
+    get open() {
+      return !closed && socket.readyState === OPEN;
+    },
     audio(pcm) {
       micAt = now();
       if (mic(pcm)) personAt = now();
@@ -211,7 +221,7 @@ export function openLine(options: LineOptions): Promise<Line> {
     },
     close() {
       if (closed) return;
-      send(wire.bye);
+      if (ready || !options.again) send(wire.bye);
       stop();
       socket.onmessage = null;
       socket.onclose = null;
@@ -226,7 +236,6 @@ export function openLine(options: LineOptions): Promise<Line> {
   };
 
   return new Promise<Line>((resolve, reject) => {
-    let ready = false;
     const refuse = (why: string) => {
       if (ready || closed) return;
       clearTimeout(timeout);
@@ -273,6 +282,7 @@ export function openLine(options: LineOptions): Promise<Line> {
           continue;
         }
         if (event.type === "audio") {
+          options.onSound?.(event.pcm);
           const loud = speech(event.pcm);
           if (loud) agentAt = now();
           if (loud !== speaking) {

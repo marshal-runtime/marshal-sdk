@@ -1,7 +1,9 @@
 # @marshal/live-core
 
 One live voice and interface-control core for every surface: Marshal, Marley's site and calls, the Chrome extension, calls with bots, the browser engine and the Mac app.
-No dependencies. Runs in a page, an extension, Electron and Node. Each host vendors `src/`, as Marshal does with `packages/permissions`.
+No dependencies. Runs in a page, an extension, Electron and Node.
+
+**To put a call on a surface, use `hostCall` and read [HOST.md](HOST.md).** Install the packed package at a fixed version (CI packs it on every change); do not copy `src/`. A page without a build step loads `dist/index.js` and `dist/mic-tap.js` as they are.
 
 | File | What it is |
 |---|---|
@@ -9,6 +11,8 @@ No dependencies. Runs in a page, an extension, Electron and Node. Each host vend
 | `wire.ts` | Google's two Live protocols as one set of events (`gemini-live-duplex-1`, `gemini-4-live`) |
 | `line.ts`, `webrtc.ts` | one open line, over a WebSocket or WebRTC |
 | `web-audio.ts`, `note-card.ts` | microphone and voice in a page; words drawn for a model that takes no text mid-call |
+| `host.ts` | `hostCall`: the one way to host a call. Picks the line, owns microphone and voice |
+| `voice-player.ts` | plays the voice as it comes |
 | `call.ts` | the whole call: state, tools, eyes, typing, news, reconnecting |
 | `moments.ts` | when held news may be told, when a line went quiet, how long tool answers wait |
 | `driver.ts` | what an interface implements once to be driven |
@@ -55,4 +59,4 @@ When they ask to be shown something ("highlight the export button"), the reflex 
 
 ## Tests
 
-`test/moments.test.ts` checks the news, quiet line and answer timing on a stand-in line. Bundle it with esbuild (`--bundle --platform=node --format=esm`), then `node --test` the result.
+`npm test` here bundles `test/` and runs it on stand-in lines and speakers; `.github/workflows/live.yml` runs it on every change, and installs the packed package as a surface would.
