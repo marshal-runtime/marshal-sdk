@@ -51,17 +51,18 @@ async function speakers() {
   return { web, started, stops: () => stops, done: () => (web.stop(), mock.timers.reset(), Object.assign(globalThis, before)) };
 }
 
-test("a Duplex voice that piles up loses the silence between its words and none of the words", async () => {
+test("a Duplex voice that piles up loses the inside of its pauses, and none of its words or what is next to them", async () => {
   const { web, started, stops, done } = await speakers();
-  // Four seconds of it at once: every other piece is a pause.
+  // Ten seconds of it at once: after each word a pause of four pieces.
   const words = Array.from({ length: 20 }, (_, index) => 3_000 + index);
   for (const word of words) {
     web.play(piece(word), RATE, true);
-    web.play(piece(20), RATE, true);
+    for (let pause = 0; pause < 4; pause += 1) web.play(piece(20), RATE, true);
   }
-  for (let at = 0; at < 5_000; at += 20) mock.timers.tick(20);
+  for (let at = 0; at < 11_000; at += 20) mock.timers.tick(20);
   assert.deepEqual(started.filter(({ level }) => level > 20).map(({ level }) => level), words);
-  assert.ok(started.filter(({ level }) => level === 20).length < 5);
+  const quiet = started.filter(({ level }) => level === 20).length;
+  assert.ok(quiet >= 2 * words.length && quiet <= 2 * words.length + 4, `${quiet} pieces of pause`);
   assert.equal(stops(), 0);
   done();
 });
@@ -84,11 +85,11 @@ test("the voice of a model that speaks in turns keeps every pause, however far a
   done();
 });
 
-test("silence goes only until the voice has caught up, oldest first", () => {
+test("only the inside of a pause goes, oldest first, and only until the voice has caught up", () => {
   const sound = (silent: boolean, id: number) => ({ silent, ms: 100, id });
-  const waiting = [sound(true, 0), sound(false, 1), sound(true, 2), sound(false, 3), sound(true, 4)];
-  assert.deepEqual(catchUp(waiting).map(({ id }) => id), [1, 3]);
-  assert.deepEqual(catchUp(waiting.slice(0, 3)).map(({ id }) => id), [1, 2]);
+  const waiting = [false, true, true, true, true, false, true, false].map(sound);
+  assert.deepEqual(catchUp(waiting).map(({ id }) => id), [0, 1, 4, 5, 6, 7]);
+  assert.deepEqual(catchUp(waiting.slice(0, 4)).map(({ id }) => id), [0, 1, 3]);
   assert.equal(catchUp(waiting.slice(0, 2)).length, 2);
 });
 
