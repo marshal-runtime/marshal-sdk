@@ -549,3 +549,49 @@ for (const protocol of ["bidi", "interactions"] as const)
     assert.deepEqual(it.told(), ["news"]);
     it.done();
   });
+
+test("what the voice model wrote of their words goes to the host as unused while the ears listen, and the call is the same with no host that reads it", async () => {
+  const real = globalThis.WebSocket;
+  let ears: Message = {};
+  globalThis.WebSocket = class {
+    readyState = 1;
+    constructor() {
+      ears = this;
+    }
+    send() {}
+    close() {}
+  } as unknown as typeof WebSocket;
+  const talk = async (onEvent?: LiveCallOptions["onEvent"]) => {
+    const line = { model: "m", socketUrl: "wss://line.test", token: "t", inputRate: 16_000, outputRate: 24_000 };
+    const it = await startCall("interactions", { ticket: async () => ({ ...line, protocol: "interactions", interactionId: "i", ears: { ...line, protocol: "ears" } }), ...(onEvent ? { onEvent } : {}) });
+    const states: unknown[] = [];
+    it.call.subscribe(() => states.push(JSON.parse(JSON.stringify(it.call.getState()))));
+    const writes = (id: string, text: string) => {
+      it.receive({ event_type: "output.transcript.start", transcript_id: id, source: "user" });
+      it.receive({ event_type: "output.transcript.delta", transcript_id: id, text });
+      it.receive({ event_type: "output.transcript.stop", transcript_id: id });
+    };
+    writes("t1", "Before the ears.");
+    ears.onopen?.({});
+    ears.onmessage?.({ data: JSON.stringify({ setupComplete: {} }) });
+    await flush();
+    writes("t2", "I call it");
+    ears.onmessage?.({ data: JSON.stringify({ serverContent: { interimInputTranscription: { text: "I call it Juniper." } } }) });
+    ears.onmessage?.({ data: JSON.stringify({ serverContent: { inputTranscription: { text: "x" } } }) });
+    it.pass(5_000);
+    const said = it.call.getState().lines.filter(({ who }) => who === "person").map(({ text }) => text.trim());
+    const out = { said, states, told: it.told(), answers: it.answers() };
+    it.done();
+    return out;
+  };
+  try {
+    const heard: string[] = [];
+    const read = await talk((event, from) => void (event.type === "transcript" && heard.push(`${from}: ${event.text}`)));
+    assert.deepEqual(heard, ["voice: Before the ears.", "voice_unused: I call it", "ears: I call it Juniper.", "ears: I call it Juniper."]);
+    assert.deepEqual(read.said, ["Before the ears. I call it Juniper."]);
+    assert.ok(read.states.length > 0);
+    assert.deepEqual(await talk(), read);
+  } finally {
+    globalThis.WebSocket = real;
+  }
+});
