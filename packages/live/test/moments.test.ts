@@ -791,3 +791,145 @@ test("what the voice model wrote of their words goes to the host as unused while
     globalThis.WebSocket = real;
   }
 });
+
+/** A Duplex call whose ears are up, after the agent greeted. The card is drawn as its words, so what went to the line can be read. */
+async function earsCall(options: Partial<LiveCallOptions> = {}, greets = true) {
+  const real = globalThis.WebSocket;
+  let ears: Message = {};
+  globalThis.WebSocket = class {
+    readyState = 1;
+    constructor() {
+      ears = this;
+    }
+    send() {}
+    close() {}
+  } as unknown as typeof WebSocket;
+  const line = { model: "m", socketUrl: "wss://line.test", token: "t", inputRate: 16_000, outputRate: 24_000 };
+  let playing = false;
+  let gone = 0;
+  const it = await startCall("interactions", { ticket: async () => ({ ...line, protocol: "interactions", interactionId: "i", ears: { ...line, protocol: "ears" } }), drawNote: (words) => words, onMissedWords: () => void (gone += 1), ...options }, { playing: () => playing });
+  const earsUp = async () => {
+    ears.onopen?.({});
+    ears.onmessage?.({ data: JSON.stringify({ setupComplete: {} }) });
+    await flush();
+  };
+  await earsUp();
+  const speaks = () => it.receive({ event_type: "output.audio.append", data: loud });
+  /** The line sends its silence too. */
+  const falls = () => {
+    it.pass(1_000);
+    it.receive({ event_type: "output.audio.append", data: Buffer.alloc(1_920).toString("base64") });
+  };
+  if (greets) speaks();
+  falls();
+  it.pass(3_000);
+  return {
+    ...it,
+    earsUp,
+    speaks,
+    falls,
+    playing: (now: boolean) => void (playing = now),
+    gone: () => gone,
+    writes: (id: string, text: string) => {
+      it.receive({ event_type: "output.transcript.start", transcript_id: id, source: "user" });
+      it.receive({ event_type: "output.transcript.delta", transcript_id: id, text });
+    },
+    earsBegin: (text: string) => ears.onmessage?.({ data: JSON.stringify({ serverContent: { interimInputTranscription: { text } } }) }),
+    earsFinish: async (text: string) => {
+      ears.onmessage?.({ data: JSON.stringify({ serverContent: { interimInputTranscription: { text } } }) });
+      ears.onmessage?.({ data: JSON.stringify({ serverContent: { inputTranscription: { text } } }) });
+      await flush();
+    },
+    /** The missed words that went up, each once. */
+    cards: () => [...new Set(it.pictures().map(({ data }) => String(data)).filter((words) => words.startsWith("The person said this out loud")))].map((words) => words.split("\n")[0]!.split("take it in: ")[1]),
+    finish: () => {
+      it.done();
+      globalThis.WebSocket = real;
+    },
+  };
+}
+
+test("the first words that only the ears wrote go to the agent on a card, once, and the host is told", async () => {
+  const it = await earsCall();
+  await it.earsFinish("Press Add a lantern.");
+  it.pass(300);
+  assert.deepEqual([it.cards(), it.gone()], [["Press Add a lantern."], 1]);
+  assert.deepEqual(it.call.getState().lines.filter(({ who }) => who === "person").map(({ text }) => text.trim()), ["Press Add a lantern."], "their words are on the screen once");
+  it.pass(5_000);
+  await it.earsFinish("And now the weather.");
+  it.pass(5_000);
+  assert.deepEqual([it.cards(), it.gone()], [["Press Add a lantern."], 1], "one card on a line, whatever only the ears write after it");
+  it.finish();
+});
+
+test("no words go on a card once the voice model wrote any of theirs, one word of them too", async () => {
+  for (const wrote of ["Press Add a lantern.", " Press"]) {
+    const it = await earsCall();
+    it.writes("t1", wrote);
+    await it.earsFinish("Press Add a lantern.");
+    it.pass(5_000);
+    await it.earsFinish("Did you do it?");
+    it.pass(5_000);
+    assert.deepEqual([it.cards(), it.gone()], [[], 0]);
+    it.finish();
+  }
+});
+
+test("what the ears began to write over the agent's voice, or just after it, is not taken for the person's, and what they say next is", async () => {
+  for (const after of [false, true]) {
+    const it = await earsCall();
+    it.playing(true);
+    it.pass(800);
+    if (after) {
+      it.playing(false);
+      it.pass(400);
+    }
+    it.earsBegin("Hi there");
+    it.playing(false);
+    it.pass(2_000);
+    await it.earsFinish("Hi there, Dana.");
+    it.pass(3_000);
+    assert.deepEqual(it.cards(), []);
+    await it.earsFinish("Did you do it?");
+    it.pass(300);
+    assert.deepEqual(it.cards(), ["Did you do it?"]);
+    it.finish();
+  }
+});
+
+test("what the ears write before the agent was heard on the call is not passed on", async () => {
+  const it = await earsCall({}, false);
+  await it.earsFinish("And now the weather for the coast.");
+  it.pass(5_000);
+  assert.deepEqual([it.cards(), it.gone()], [[], 0]);
+  it.finish();
+});
+
+test("missed words wait for the agent's pause, and are dropped when the voice model writes some of theirs meanwhile", async () => {
+  for (const writes of [false, true]) {
+    const it = await earsCall();
+    it.earsBegin("Press");
+    it.speaks();
+    await it.earsFinish("Press Add a lantern.");
+    it.pass(900);
+    assert.deepEqual(it.cards(), []);
+    if (writes) it.writes("t1", "Hello?");
+    it.falls();
+    it.pass(2_000);
+    assert.deepEqual([it.cards(), it.gone()], writes ? [[], 0] : [["Press Add a lantern."], 1]);
+    it.finish();
+  }
+});
+
+test("the first words of a new line count as first again", async () => {
+  const it = await earsCall({ reopen: true, retryDelay: async () => {} });
+  it.writes("t1", "Hello.");
+  await it.earsFinish("Hello.");
+  await it.drop();
+  await it.earsUp();
+  it.pass(3_000);
+  await it.earsFinish("What sold best?");
+  it.pass(1_500);
+  assert.deepEqual([it.cards(), it.gone()], [["What sold best?"], 1]);
+  it.finish();
+});

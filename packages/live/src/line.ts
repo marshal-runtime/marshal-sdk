@@ -2,7 +2,7 @@
  * One open line to a Live model: the socket, what keeps it alive, how often a picture may go up, and how words reach a model that takes no text.
  * A call (call.ts) opens a new line when one drops.
  */
-import { cueSound } from "./cue.js";
+import { cueSound, type Cue } from "./cue.js";
 import { base64FromBytes, createSpeechGate } from "./pcm.js";
 import { createWire, type LiveEvent, type LiveTicket, type ToolResult } from "./wire.js";
 
@@ -52,9 +52,10 @@ export interface Line {
   frame(base64Jpeg: string, stream?: string): boolean;
   /**
    * Tells the model something mid-call: as text where it takes text, else drawn on its own picture stream, else with the next tool answer. turn: it should act on it,
-   * when nobody is talking. now: as soon as the agent itself is not talking.
+   * when nobody is talking. now: as soon as the agent itself is not talking. missed: the words are what the person said and the model missed; they go as `now` does, but
+   * only if `still` holds as their card goes up, and `gone` is told once it has.
    */
-  tell(words: string, options?: { turn?: boolean; now?: boolean }): void;
+  tell(words: string, options?: { turn?: boolean; now?: boolean; missed?: { still(): boolean; gone(): void } }): void;
   /** Answers the model's calls. One too long for the line goes as an error that says so, for the model waits for every answer. Returns the calls whose own answer did not go. */
   results(results: readonly ToolResult[]): string[];
   close(): void;
@@ -108,7 +109,7 @@ export function openLine(options: LineOptions): Promise<Line> {
   let micFirstUntil = 0;
   let keepAlive: ReturnType<typeof setInterval> | undefined;
   let noteTimer: ReturnType<typeof setTimeout> | undefined;
-  const notes: { jpeg: string; left: number; cue?: "now" | "quiet" | undefined; since: number }[] = [];
+  const notes: { jpeg: string; left: number; cue?: Cue | undefined; since: number; missed?: { still(): boolean; gone(): void } | undefined }[] = [];
   const mic = createSpeechGate(now);
   let personAt = -Infinity;
   let agentAt = -Infinity;
@@ -139,8 +140,8 @@ export function openLine(options: LineOptions): Promise<Line> {
     lastFrameAt.set(stream, at);
     return true;
   };
-  const playCue = (typed: boolean) => {
-    const sound = cueSound(typed);
+  const playCue = (cue: Cue) => {
+    const sound = cueSound(cue);
     const heard = () => void (cueUntil = now() + (sound.length / CUE_BLOCK) * CUE_BLOCK_MS + CUE_HEARD_LATE_MS);
     // Words that come after a cue that never played are the person's own.
     if (socket.carriesSound) return void socket.play?.(sound).then((started) => (started ? heard() : undefined));
@@ -163,10 +164,12 @@ export function openLine(options: LineOptions): Promise<Line> {
     // Said over somebody's words, the cue is lost in them or cuts them off.
     // That goes for the agent's own voice too: what is typed while he speaks gets its turn at his next pause, not in the middle of his sentence.
     const agentSpeaks = agentTalks || speaking;
-    const waits = next.cue !== undefined && now() - next.since < (next.cue === "now" ? TYPED_WAIT_MS : CUE_WAIT_MS) && (agentSpeaks || (next.cue === "quiet" && now() - Math.max(personAt, agentAt) < CUE_QUIET_MS));
-    if (!waits && cueTimer === undefined && frame(next.jpeg, NOTE_STREAM)) {
-      if (next.cue) playCue(next.cue === "now");
-      next.cue = undefined;
+    const waits = next.cue !== undefined && now() - next.since < (next.cue === "news" ? CUE_WAIT_MS : TYPED_WAIT_MS) && (agentSpeaks || (next.cue === "news" && now() - Math.max(personAt, agentAt) < CUE_QUIET_MS));
+    if (!waits && next.missed?.still() === false) notes.shift();
+    else if (!waits && cueTimer === undefined && frame(next.jpeg, NOTE_STREAM)) {
+      if (next.cue) playCue(next.cue);
+      next.missed?.gone();
+      next.cue = next.missed = undefined;
       if (--next.left <= 0) notes.shift();
     }
     if (notes.length) noteTimer = setTimeout(pumpNotes, FRAME_GAP_MS / 4);
@@ -225,7 +228,7 @@ export function openLine(options: LineOptions): Promise<Line> {
       if (send(wire.audio(base64FromBytes(pcm)))) lastAudioAt = now();
     },
     frame: (jpeg, stream = "screen") => frame(jpeg, stream),
-    tell(words, { turn = true, now: atOnce = false } = {}) {
+    tell(words, { turn = true, now: atOnce = false, missed } = {}) {
       if (wire.takesText) return void send(wire.say(words, turn));
       const keep = () => void (unshown = [...unshown, words].slice(-6));
       if (!options.drawNote) return keep();
@@ -233,7 +236,7 @@ export function openLine(options: LineOptions): Promise<Line> {
       void Promise.resolve(options.drawNote(turn ? words : forMemory(words))).then(
         (jpeg) => {
           if (!jpeg) return keep();
-          notes.push({ jpeg, left: NOTE_REPEATS, since: now(), ...(turn ? { cue: atOnce ? "now" : "quiet" } : {}) });
+          notes.push({ jpeg, left: NOTE_REPEATS, since: now(), ...(turn ? { cue: missed ? "said" : atOnce ? "typed" : "news", missed } : {}) });
           pumpNotes();
         },
         keep,

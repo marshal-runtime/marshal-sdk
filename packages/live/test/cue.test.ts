@@ -150,7 +150,7 @@ test("words typed while the agent speaks get their card and cue once it pauses, 
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"], now: 1_000_000 });
   const cards: number[] = [];
   const cues: number[] = [];
-  const first = cueSound(true).slice(0, 640).join();
+  const first = cueSound("typed").slice(0, 640).join();
   const socket: LiveSocket = {
     readyState: 1,
     binaryType: "arraybuffer",
@@ -206,7 +206,7 @@ test("words typed while the agent speaks get their card and cue once it pauses, 
 
 test("what the person typed is asked for in words of its own, and news keeps the cue for a new card", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"], now: 1_000_000 });
-  const typed = cueSound(true);
+  const typed = cueSound("typed");
   const news = cueSound();
   const blocks: string[] = [];
   const socket: LiveSocket = {

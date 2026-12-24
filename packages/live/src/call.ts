@@ -144,6 +144,8 @@ export interface LiveCallOptions {
   readonly lateWords?: (tool: string, result: Record<string, unknown>) => string;
   /** How words the person typed are told to the model. */
   readonly typedWords?: (said: string) => string;
+  /** Words of theirs that the voice model had missed were given to it on a card: for a trace. It happens once on a line at the most. */
+  readonly onMissedWords?: () => void;
   /** false: a dropped line ends the call (a host whose ticket can't carry the talk on). */
   readonly reopen?: boolean;
   readonly connectTimeoutMs?: number;
@@ -203,6 +205,10 @@ const MOMENT_EVERY_MS = 400;
 /** Words written down now were said this lately at the most. */
 const WORDS_LATE_MAX_MS = 10_000;
 const STARTED = { ok: true, state: "started", note: "running; its result will arrive as an APP NOTE card" } as const;
+/** The ears write down whoever talks. Whether it was said to the agent, only the agent can tell. */
+const missedWords = (said: string): string => `The person said this out loud and you did not take it in: ${said}\nIf they said it to you, answer it or do it now. If it came from a TV or from somebody else, say nothing about it.`;
+/** The ears begin to write a sentence a little after it began: the agent's voice that stopped this lately was still playing then. */
+const EARS_BEGIN_LATE_MS = 700;
 const notHeard = (said: string): string => `They did not hear you say "${said}": they were talking, so it was not played. Say it again only if they still need it.`;
 const inOneGo = (news: readonly string[]): string => (news.length === 1 ? (news[0] ?? "") : news.map((item, index) => `${index + 1}. ${item}`).join("\n"));
 const POINTED_TEXT = 400;
@@ -267,6 +273,11 @@ export class LiveCall {
   private caption: { id: string; line: string; before: string } | undefined;
   /** What the ears wrote last of the stretch of talk under way, and the longest they wrote of it. */
   private stretch = { id: "", words: 0, longest: "" };
+  /** The voice model wrote down something of the person's on this line; and what it had missed before that was given to it. */
+  private tookIn = false;
+  private passedOn = false;
+  /** The sentence the ears are in, and whether it began while the agent's voice played: it may be that voice, back through the speakers. */
+  private sentence = { id: "", overVoice: false };
   private readonly held: HeldVoice | undefined;
   private readonly turnOver: TurnOver | undefined;
   private agentTurnOpen = false;
@@ -824,7 +835,10 @@ export class LiveCall {
             const more = event.type === "transcript" && this.saysMore(event.id, event.text);
             if (more) this.tellEnd(true);
             this.options.onEvent?.(event, "ears");
-            if (event.type === "transcript") this.hearing(event.id, event.text, !event.interim, more);
+            if (event.type === "transcript") {
+              this.hearing(event.id, event.text, !event.interim, more);
+              this.passOn(event.id, event.text, !event.interim);
+            }
           }
         },
         onDrop: () => again(),
@@ -865,6 +879,20 @@ export class LiveCall {
     this.set({ lines: lines.some((entry) => entry.id === line) ? lines.map((entry) => (entry.id === line ? shown : entry)) : [...lines, shown] });
   }
 
+  /**
+   * Now and then the voice model writes down nothing of the first thing the person says on a line, and then does not answer it. Where the ears finished the sentence it is
+   * given to it on a card. A later turn it never missed (124 of 124 on real calls, 2026-12-24), so this is over for the line once it wrote anything of theirs, or after
+   * one card: what only the ears wrote can also be a TV, and of that no more than one sentence may ever reach it. Before the agent was heard on the call nobody has
+   * answered it yet, so nothing is passed on.
+   */
+  private passOn(id: string, text: string, over: boolean): void {
+    if (id !== this.sentence.id) this.sentence = { id, overVoice: this.sounding() || Date.now() - this.agentAt < EARS_BEGIN_LATE_MS };
+    const said = text.trim();
+    if (!over || !said || this.sentence.overVoice || this.tookIn || this.passedOn || !this.agentHeardAt || this.ticket?.protocol !== "interactions") return;
+    this.passedOn = true;
+    this.line?.tell(missedWords(said), { missed: { still: () => !this.tookIn, gone: () => this.options.onMissedWords?.() } });
+  }
+
   /** Whether the ears wrote words they had not: they write a stretch again and again, better understood each time, also once it was answered. */
   private saysMore(id: string, text: string): boolean {
     const count = (said: string) => wordStarts(said).length;
@@ -884,6 +912,8 @@ export class LiveCall {
     this.ears = undefined;
     this.forEars = [];
     this.caption = undefined;
+    this.tookIn = this.passedOn = false;
+    this.sentence = { id: "", overVoice: false };
     this.line?.close();
     this.line = undefined;
     this.answers = [];
@@ -971,6 +1001,7 @@ export class LiveCall {
   }
 
   private onEvent(event: LiveEvent): void {
+    if (event.type === "transcript" && event.who === "person" && event.text.trim()) this.tookIn = true;
     if (this.ears && (event.type === "transcript" || event.type === "transcript_end") && event.who === "person") return this.options.onEvent?.(event, "voice_unused");
     const held = this.isHeld();
     if (held && event.type === "transcript" && event.who === "person" && !event.interim) this.tellEnd(true);
