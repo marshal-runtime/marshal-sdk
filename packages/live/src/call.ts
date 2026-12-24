@@ -279,6 +279,8 @@ export class LiveCall {
   private agentHeardAt = 0;
   private personVoice = new PersonVoice();
   private movedAt = 0;
+  /** The line has brought words or sound since then. By the clock, what it said before a tool counted as the answer to it: held, it plays later. */
+  private spokeSince = false;
   private personWaits = false;
   private quietTold = false;
   private news: string[] = [];
@@ -378,7 +380,7 @@ export class LiveCall {
       return;
     }
     if (run !== this.run) return;
-    this.movedAt = Date.now();
+    this.moved();
     this.moments = setInterval(() => this.atMoment(), MOMENT_EVERY_MS);
     this.set({ phase: "live", startedAt: Date.now() });
   }
@@ -431,7 +433,7 @@ export class LiveCall {
     const { person, ...told } = options;
     if (person) this.personSpoke();
     this.line?.tell(text, told);
-    if (told.turn !== false) this.movedAt = Date.now();
+    if (told.turn !== false) this.moved();
   }
 
   /** News nobody asked for just now: told at the next quiet moment, never on top of anyone. False when no call is up. What is still held when the call ends is dropped. */
@@ -526,6 +528,11 @@ export class LiveCall {
     if (words) this.tell(words);
   }
 
+  private moved(): void {
+    this.movedAt = Date.now();
+    this.spokeSince = false;
+  }
+
   /**
    * One reply has one end for the host, once all of it was heard or dropped: the line closes a reply before what is held of it has played, falls quiet between two
    * phrases and while a tool runs, and each of these passed for the end. `theySpoke`: they say something new, so what comes next is another reply.
@@ -535,8 +542,7 @@ export class LiveCall {
     if (!this.replyClosed) {
       // The line says it up to 4 s late, and not at all when they go on first (real calls, 2026-12-24). What a tool brought takes longer to begin.
       const spokeAt = Math.max(this.soundAt, this.replyAt);
-      const toolSpoken = spokeAt >= this.movedAt;
-      if (Date.now() - Math.max(spokeAt, this.movedAt) < (toolSpoken ? (theySpoke ? 0 : TURN_LEFT_OPEN_MS) : LINE_QUIET_MS.interactions)) return;
+      if (Date.now() - Math.max(spokeAt, this.movedAt) < (this.spokeSince ? (theySpoke ? 0 : TURN_LEFT_OPEN_MS) : LINE_QUIET_MS.interactions)) return;
     }
     this.endOwed = false;
     this.options.onEvent?.({ type: "turn_complete" }, "voice");
@@ -903,7 +909,7 @@ export class LiveCall {
         await this.open(this.current.lines.slice(-CARRY_LINES), planned === "at a pause");
         if (run !== this.run) return;
         // The new line owes its first words, as a call that just began does.
-        if (planned !== "at a pause") this.movedAt = Date.now();
+        if (planned !== "at a pause") this.moved();
         this.personWaits = this.quietTold = false;
         this.set({ phase: "live" });
         if (this.outlived.size) this.tell(stillAtWork([...this.outlived].map(({ name }) => name)), { turn: false });
@@ -945,7 +951,10 @@ export class LiveCall {
     if (!this.held || !this.isHeld()) return this.onEvent(event);
     if (event.type === "transcript" && event.who === "person") this.held.heardWords();
     if (event.type === "turn_complete") this.replyClosed = true;
-    else if ((event.type === "audio" && rmsOf(event.pcm) >= AUDIBLE_RMS) || event.type === "tool_calls" || (event.type === "transcript" && event.who === "agent")) this.replyClosed = false;
+    else if ((event.type === "audio" && rmsOf(event.pcm) >= AUDIBLE_RMS) || (event.type === "transcript" && event.who === "agent")) {
+      this.replyClosed = false;
+      this.spokeSince = true;
+    } else if (event.type === "tool_calls") this.replyClosed = false;
     if (event.type === "audio" || ((event.type === "transcript" || event.type === "transcript_end") && event.who === "agent")) this.held.voice(event);
     else this.onEvent(event);
   }
@@ -1116,7 +1125,7 @@ export class LiveCall {
     }
     const answers = this.answers;
     this.answers = [];
-    this.movedAt = Date.now();
+    this.moved();
     this.quietTold = this.replyClosed = false;
     const lost = this.line.results(answers);
     if (lost.length) this.options.onProblem?.(new Error(`These answers did not reach the model: ${answers.filter(({ id }) => lost.includes(id)).map(({ name }) => name).join(", ")}.`));
