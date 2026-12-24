@@ -38,10 +38,10 @@ export const VOICE_WAITS_MS = 250;
  * What of a Duplex voice still waits to be played: while more than VOICE_WAITS_MS of it does, the silence between its words goes, oldest first, until it has caught
  * up. Its words all stay, in order, so a long sentence that came at once is late until its next pause. (Google's Duplex guide: play what comes, never cut it.)
  */
-export function catchUp<Piece extends { readonly rms: number; readonly ms: number }>(waiting: readonly Piece[]): Piece[] {
+export function catchUp<Piece extends { readonly silent: boolean; readonly ms: number }>(waiting: readonly Piece[]): Piece[] {
   let waitMs = waiting.reduce((sum, { ms }) => sum + ms, 0);
-  return waiting.filter(({ rms, ms }) => {
-    if (waitMs <= VOICE_WAITS_MS || rms >= AUDIBLE_RMS) return true;
+  return waiting.filter(({ silent, ms }) => {
+    if (waitMs <= VOICE_WAITS_MS || !silent) return true;
     waitMs -= ms;
     return false;
   });

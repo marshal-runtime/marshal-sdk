@@ -3,7 +3,7 @@ import { mock, test } from "node:test";
 
 import { LiveCall } from "../src/call.js";
 import type { LiveSocket } from "../src/line.js";
-import { catchUp, VOICE_WAITS_MS } from "../src/pcm.js";
+import { catchUp } from "../src/pcm.js";
 import { createWebAudio } from "../src/web-audio.js";
 
 const RATE = 24_000;
@@ -85,11 +85,11 @@ test("the voice of a model that speaks in turns keeps every pause, however far a
 });
 
 test("silence goes only until the voice has caught up, oldest first", () => {
-  const sound = (rms: number, id: number) => ({ rms, ms: 100, id });
-  const waiting = [sound(0, 0), sound(3_000, 1), sound(0, 2), sound(3_000, 3), sound(0, 4)];
+  const sound = (silent: boolean, id: number) => ({ silent, ms: 100, id });
+  const waiting = [sound(true, 0), sound(false, 1), sound(true, 2), sound(false, 3), sound(true, 4)];
   assert.deepEqual(catchUp(waiting).map(({ id }) => id), [1, 3]);
   assert.deepEqual(catchUp(waiting.slice(0, 3)).map(({ id }) => id), [1, 2]);
-  assert.deepEqual(catchUp(waiting.slice(0, 2)).length * 100 <= VOICE_WAITS_MS, true);
+  assert.equal(catchUp(waiting.slice(0, 2)).length, 2);
 });
 
 for (const [protocol, realtime] of [["interactions", true], ["bidi", false]] as const)

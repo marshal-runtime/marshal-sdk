@@ -4,7 +4,7 @@
  * line says that the person cut in. A Duplex voice (`realtime`) yields by itself: it is played as it comes, and when it piles up only silence is left out (catchUp).
  */
 import type { CallAudio } from "./call.js";
-import { catchUp, rmsOf } from "./pcm.js";
+import { AUDIBLE_RMS, catchUp, rmsOf } from "./pcm.js";
 
 const INPUT_RATE = 16_000;
 const BLOCK = 640;
@@ -38,7 +38,7 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
   let stopped = false;
   let playAt = 0;
   let playing: AudioBufferSourceNode[] = [];
-  let waiting: { readonly clip: AudioBuffer; readonly rms: number; readonly ms: number }[] = [];
+  let waiting: { readonly clip: AudioBuffer; readonly silent: boolean; readonly ms: number }[] = [];
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   const pump = () => {
@@ -128,7 +128,7 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
       const clip = player.createBuffer(1, samples.length, sampleRate);
       const channel = clip.getChannelData(0);
       for (let index = 0; index < samples.length; index += 1) channel[index] = (samples[index] ?? 0) / 32_768;
-      waiting.push({ clip, rms: rmsOf(samples), ms: clip.duration * 1_000 });
+      waiting.push({ clip, silent: rmsOf(samples) < AUDIBLE_RMS, ms: clip.duration * 1_000 });
       pump();
       if (realtime) waiting = catchUp(waiting);
     },
