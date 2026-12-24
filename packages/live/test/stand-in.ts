@@ -53,7 +53,7 @@ export async function start(t: TestContext, options: Partial<HostOptions> = {}, 
   mock.property(globalThis, "WebSocket", FakeSocket as unknown as typeof WebSocket);
   const played: number[] = [];
   const asked: unknown[] = [];
-  const device = { flushed: 0, stopped: 0 };
+  const device = { flushed: 0, stopped: 0, mic: (_: Int16Array) => {} };
   const call = hostCallOn({
     ticket: async (carry) => {
       asked.push(carry);
@@ -62,7 +62,7 @@ export async function start(t: TestContext, options: Partial<HostOptions> = {}, 
     retryDelay: async () => {},
     ...options,
   }, {
-    device: { start: async () => {}, play: (pcm) => void played.push(new Int16Array(pcm)[0] ?? 0), flush: () => void (device.flushed += 1), stop: () => void (device.stopped += 1) },
+    device: { start: async (onBlock) => void (device.mic = onBlock), play: (pcm) => void played.push(new Int16Array(pcm)[0] ?? 0), flush: () => void (device.flushed += 1), stop: () => void (device.stopped += 1) },
   });
   t.after(() => {
     call.end();

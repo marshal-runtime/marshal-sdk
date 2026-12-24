@@ -103,7 +103,7 @@ export function hostCallOn({ on = {}, tapUrl, microphone, tools, otherTool, ...o
       protocol = ticket.protocol;
       return ticket;
     },
-    audio: () => (audio = device ? deviceAudio(device) : createWebAudio({ ...(tapUrl ? { tapUrl } : {}), ...(microphone ? { microphone } : {}) })),
+    audio: () => (audio = device ? deviceAudio(device) : createWebAudio({ ...(tapUrl ? { tapUrl } : {}), ...(microphone ? { microphone } : {}) }, problem)),
     socket: (url, sound) => {
       const rtc = protocol === "interactions" && !device && transport !== "websocket" && typeof RTCPeerConnection === "function";
       carried = rtc ? "webrtc" : "websocket";

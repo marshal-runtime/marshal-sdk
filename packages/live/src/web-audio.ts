@@ -27,7 +27,8 @@ export interface WebAudioOptions {
 
 export const micTapSource = TAP;
 
-function speakers(context: AudioContext): VoiceOutput {
+/** Plays into `into`: the speakers, or a track that goes into a call. */
+export function speakers(context: AudioContext, into: AudioNode = context.destination): VoiceOutput {
   const started = new Set<AudioBufferSourceNode>();
   return {
     now: () => context.currentTime * 1_000,
@@ -38,7 +39,7 @@ function speakers(context: AudioContext): VoiceOutput {
       for (let index = 0; index < samples.length; index += 1) channel[index] = (samples[index] ?? 0) / 32_768;
       const node = context.createBufferSource();
       node.buffer = clip;
-      node.connect(context.destination);
+      node.connect(into);
       node.start(at / 1_000);
       started.add(node);
       node.onended = () => void started.delete(node);
@@ -53,7 +54,12 @@ function speakers(context: AudioContext): VoiceOutput {
   };
 }
 
-export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
+/** What tells that the person is back at the page: only then may a browser let sound begin again. */
+const GESTURES = ["pointerdown", "keydown", "touchend", "visibilitychange"] as const;
+const PAUSED_TOLD_MS = 1_000;
+const page = globalThis as { addEventListener?: Window["addEventListener"]; removeEventListener?: Window["removeEventListener"] };
+
+export function createWebAudio(options: WebAudioOptions = {}, onProblem?: (error: unknown) => void): WebAudio {
   let mic: AudioContext | undefined;
   let player: AudioContext | undefined;
   let microphone: MediaStream | undefined;
@@ -61,6 +67,29 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
   let stopped = false;
   let muted = false;
   let voice: VoicePlayer | undefined;
+  const elements = new Set<HTMLAudioElement>();
+  let pausedTimer: ReturnType<typeof setTimeout> | undefined;
+  let pausedTold = false;
+
+  /** A phone call, another app or a device change pauses a page's sound ("interrupted" on iOS), and nothing starts it again by itself. */
+  const asleep = () => [mic, player].some((context) => context?.state === "suspended" || (context?.state as string) === "interrupted") || [...elements].some(({ paused }) => paused);
+  const wake = () => {
+    if (stopped || !asleep()) return;
+    // Refused until the browser allows it: the next gesture or change of state asks again.
+    // oxlint-disable-next-line landmines/no-silent-catch, zygstinct/no-swallowed-catch -- told below, once, when the sound stays away
+    for (const context of [mic, player]) if (context?.state !== "running") void context?.resume().catch(() => undefined);
+    // oxlint-disable-next-line landmines/no-silent-catch, zygstinct/no-swallowed-catch -- same
+    for (const element of elements) if (element.paused) void element.play().catch(() => undefined);
+  };
+  const soundChanged = () => {
+    wake();
+    clearTimeout(pausedTimer);
+    pausedTimer = setTimeout(() => {
+      if (stopped || !asleep()) return void (pausedTold = false);
+      if (!pausedTold) onProblem?.(new Error("The browser has paused the sound of this call. It goes on with the next click or key."));
+      pausedTold = true;
+    }, PAUSED_TOLD_MS);
+  };
 
   // A line that carries the microphone as a media track hears whatever the track carries, so the track itself goes quiet.
   const quieten = () => {
@@ -69,6 +98,10 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
   const flush = () => voice?.flush();
   const release = () => {
     flush();
+    clearTimeout(pausedTimer);
+    for (const gesture of GESTURES) page.removeEventListener?.(gesture, wake, true);
+    if (mic) mic.onstatechange = null;
+    if (player) player.onstatechange = null;
     if (tap) tap.port.onmessage = null;
     for (const track of microphone?.getTracks() ?? []) track.stop();
     // oxlint-disable-next-line landmines/no-silent-catch, zygstinct/no-swallowed-catch -- closing an audio context that is already closed fails, and nothing is left to do
@@ -86,6 +119,8 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
       mic = new AudioContext();
       player = new AudioContext();
       voice = createVoicePlayer(speakers(player));
+      mic.onstatechange = player.onstatechange = soundChanged;
+      for (const gesture of GESTURES) page.addEventListener?.(gesture, wake, true);
       await Promise.all([mic.resume(), player.resume()]);
       microphone = await (options.microphone?.() ?? navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } }));
       // Muted while the person was still being asked for it: it opens muted.
@@ -134,9 +169,12 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
       const stream = new MediaStream([track]);
       // Chrome only runs a remote track that an element plays.
       const element = new Audio();
+      element.autoplay = true;
       element.srcObject = stream;
-      // oxlint-disable-next-line landmines/no-silent-catch, zygstinct/no-swallowed-catch -- the browser refuses play() while the page has no gesture; the stream attaches and starts when it is allowed
-      void element.play().catch(() => undefined);
+      elements.add(element);
+      element.onpause = soundChanged;
+      // The browser refuses play() while the page has no gesture.
+      void element.play().catch(soundChanged);
       const analyser = player?.createAnalyser();
       if (player && analyser) player.createMediaStreamSource(stream).connect(analyser);
       const samples = new Float32Array(analyser?.fftSize ?? 0);
@@ -147,6 +185,8 @@ export function createWebAudio(options: WebAudioOptions = {}): WebAudio {
       }, 100);
       return () => {
         clearInterval(levels);
+        elements.delete(element);
+        element.onpause = null;
         element.srcObject = null;
       };
     },

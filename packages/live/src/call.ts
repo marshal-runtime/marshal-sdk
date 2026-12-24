@@ -8,6 +8,7 @@ import { createHandsTools } from "./hands-tools.js";
 import { FRAME_GAP_MS, LineRefused, openLine, type DrawNote, type Line, type LiveSocket, type Unheard } from "./line.js";
 import { answersWaitMs, LINE_QUIET_MS, MOVE_QUIET_MS, NEWS_HEARD_MS, newsMayGo, PERSON_WAITS_MS, SENTENCE_OVER_MS, type QuietLine } from "./moments.js";
 import { AUDIBLE_RMS, rmsOf } from "./pcm.js";
+import { MicTail } from "./mic-tail.js";
 import { PersonVoice } from "./person-voice.js";
 import { Reflex, type ReflexOptions } from "./reflex.js";
 import { TurnOver, type AskTurnOver } from "./turn-over.js";
@@ -215,6 +216,8 @@ const MAX_FAILED_REOPENS = 3;
 const BACK_WITHIN_MS = 50_000;
 const BACK_TIMEOUT_MS = 8_000;
 const BACK_EVERY_MS = 4_000;
+/** Duplex sends sound without a break. Its longest pause in 11 recorded calls was 5.1 s; after this long without anything the line is dead. */
+const DEAD_AFTER_MS = 10_000;
 /** A try to open a new conversation is not spent on a page that has no network; it is waited for this long. */
 const OFFLINE_WAIT_MS = 30_000;
 /** The end of the voice after Google ended the conversation is waited for this long. */
@@ -311,6 +314,9 @@ export class LiveCall {
   private askedAt = 0;
   private agentHeardAt = 0;
   private personVoice = new PersonVoice();
+  private readonly micTail = new MicTail();
+  /** From when on no line may have heard the person; undefined while one does. */
+  private unheardSince: number | undefined;
   private movedAt = 0;
   private personWaits = false;
   private quietTold = false;
@@ -391,6 +397,8 @@ export class LiveCall {
     this.leaving = undefined;
     this.soundAt = this.replyAt = this.agentAt = this.personAt = this.movedAt = this.askedAt = this.agentHeardAt = 0;
     this.personVoice = new PersonVoice();
+    this.micTail.clear();
+    this.unheardSince = undefined;
     this.personWaits = this.quietTold = false;
     this.news = [];
     this.telling = undefined;
@@ -405,7 +413,8 @@ export class LiveCall {
         if (this.current.muted) return;
         this.personVoice.mic(taken ?? pcm, this.ticket?.inputRate ?? 16_000, this.sounding() || Date.now() - this.agentHeardAt < SENTENCE_OVER_MS);
         if (this.ticket?.protocol === "interactions") this.held?.mic(taken ?? pcm);
-        this.line?.audio(pcm);
+        const { silent } = this.micTail.add(pcm);
+        this.line?.audio(pcm, silent);
         this.toEars(pcm);
       });
       if (run !== this.run) return audio.stop();
@@ -428,6 +437,7 @@ export class LiveCall {
 
   setMuted(muted: boolean): void {
     this.audio?.setMuted?.(muted);
+    if (muted) this.line?.hush();
     this.set({ muted });
   }
 
@@ -743,6 +753,7 @@ export class LiveCall {
     });
     if (lineRun !== this.lineRun) return line.close();
     this.line = line;
+    this.giveLateWords(line);
     // A new line has seen nothing yet.
     this.lastPicture = undefined;
   }
@@ -753,7 +764,7 @@ export class LiveCall {
       createSocket: (url) => this.options.socket?.(url, audio) ?? (new WebSocket(url) as unknown as LiveSocket),
       onEvent: on.event,
       onDrop: on.drop,
-      ...(this.isStraight(ticket) ? { onSound: (pcm: ArrayBuffer) => audio.play(pcm, ticket.outputRate, true) } : {}),
+      ...(this.isStraight(ticket) ? { deadAfterMs: DEAD_AFTER_MS, onSound: (pcm: ArrayBuffer) => audio.play(pcm, ticket.outputRate, true) } : {}),
       ...(this.options.drawNote ? { drawNote: this.options.drawNote } : {}),
       ...(this.options.cue === false ? { cue: false } : {}),
       ...(again ? { again, connectTimeoutMs: BACK_TIMEOUT_MS } : this.options.connectTimeoutMs ? { connectTimeoutMs: this.options.connectTimeoutMs } : {}),
@@ -885,7 +896,11 @@ export class LiveCall {
     const { ticket, audio, run, lineRun } = this;
     if (this.current.phase !== "live" || !ticket || !audio || !this.isStraight()) return this.reopen();
     const mine = () => run === this.run && lineRun === this.lineRun;
-    if (this.line) this.takeBack(this.line.unheard());
+    if (this.line) {
+      const unheard = this.line.unheard();
+      this.takeBack(unheard);
+      this.unheardSince ??= unheard.since;
+    }
     this.line = undefined;
     this.goingBack = true;
     this.agentTurnOpen = false;
@@ -897,6 +912,7 @@ export class LiveCall {
         if (!mine()) return line.close();
         this.goingBack = false;
         this.line = line;
+        this.giveLateWords(line);
         this.lastPicture = undefined;
         this.set({ phase: "live" });
         // Nobody was heard while the line was down: that was not a silence of theirs.
@@ -918,6 +934,13 @@ export class LiveCall {
     this.goingBack = false;
     this.current = { ...this.current, phase: "live" };
     return this.reopen("with its work");
+  }
+
+  /** They talk on while the line is down: the next one hears those words first. */
+  private giveLateWords(line: Line): void {
+    const since = this.unheardSince;
+    this.unheardSince = undefined;
+    if (since !== undefined && !this.current.muted) line.late(this.micTail.since(since));
   }
 
   /** What a line that dropped may not have brought to the model, for the next one: answers by their call, news as news, and the rest as it was told. */

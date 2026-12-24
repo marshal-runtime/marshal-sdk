@@ -4,6 +4,8 @@
  */
 import { cueSound } from "./cue.js";
 import { base64FromBytes, createSpeechGate } from "./pcm.js";
+import type { MicBlock } from "./mic-tail.js";
+import { createVoicePlayer, type VoiceOutput, type VoicePlayer } from "./voice-player.js";
 import { createWire, type LiveEvent, type LiveTicket, type ToolResult } from "./wire.js";
 
 /** The part of WebSocket a line uses; webrtc.ts gives the same surface over a peer connection. */
@@ -16,6 +18,10 @@ export interface LiveSocket {
   readonly messageMax?: number;
   /** With carriesSound: plays 16 kHz sound into the call in place of the microphone. Resolves when it starts; false when it could not. */
   play?(sound: Int16Array): Promise<boolean>;
+  /** With carriesSound: sound that goes into the call in the microphone's place until end(). `ready`: false when the browser does not let it start. */
+  instead?(): (VoiceOutput & { readonly ready: Promise<boolean>; end(): void }) | undefined;
+  /** With carriesSound: when sound last arrived, where that is known. */
+  readonly heardAt?: number | undefined;
   /** Where `onopen` does not say it: whether the server answered at all. */
   readonly reached?: boolean;
   /** The conversation is over: when the server hangs up now, the voice still on its way to the ear is heard to its end. close() closes it. */
@@ -47,6 +53,8 @@ export interface LineOptions {
    * underneath. The model's instructions must tell it to act on a new one.
    */
   readonly cue?: boolean;
+  /** Nothing arrived for this long on a line that streams without a break: it is dead, whatever the socket says, and drops. */
+  readonly deadAfterMs?: number;
   readonly connectTimeoutMs?: number;
   readonly now?: () => number;
 }
@@ -63,6 +71,8 @@ interface Told {
 export interface Unheard {
   readonly answers: readonly ToolResult[];
   readonly told: readonly { readonly words: string; readonly turn: boolean; readonly now: boolean }[];
+  /** What the person said after this may not have arrived either. */
+  readonly since: number;
 }
 
 /** A line that did not come up. `reached`: the server answered, and would not have it; otherwise nobody was there (no network). */
@@ -82,7 +92,12 @@ export interface Line {
   readonly carriesSound: boolean;
   /** Whether what is sent now goes out. */
   readonly open: boolean;
-  audio(pcm: Int16Array): void;
+  /** `silent`: nobody speaks in it (mic-tail.ts); it matters only while late words go before it. */
+  audio(pcm: Int16Array, silent?: boolean): void;
+  /** What the person said while no line was up. It goes first, as fast as it was said; what they say meanwhile waits behind it, and their pauses make up for the time. */
+  late(blocks: readonly MicBlock[]): void;
+  /** They muted: what is still waiting to go in late does not. */
+  hush(): void;
   /** Sends a picture unless the stream's last one was under a second ago or it is too long for the line. Says whether it went. */
   frame(base64Jpeg: string, stream?: string): boolean;
   /**
@@ -114,6 +129,8 @@ const SILENCE_EVERY_MS = 250;
 const SILENCE_MOST_MS = 2_000;
 /** What went out longer than this before the server was last heard has arrived. */
 const ARRIVES_MS = 1_000;
+const DEAD_CHECK_MS = 1_000;
+const LATE_CHECK_MS = 100;
 const NOTE_STREAM = "notes";
 /** A note's picture is repeated so the model reliably reads it, then never again: an old note must not come back later in the call. */
 const NOTE_REPEATS = 2;
@@ -152,7 +169,14 @@ export function openLine(options: LineOptions): Promise<Line> {
   let heardAt = now();
   let told: Told[] = [];
   let answered: { readonly answer: ToolResult; readonly at: number }[] = [];
-  const mayBeLost = ({ at }: { readonly at?: number }) => at === undefined || at >= heardAt - ARRIVES_MS;
+  const arrivedAt = () => Math.max(heardAt, socket.heardAt ?? 0);
+  const mayBeLost = ({ at }: { readonly at?: number }) => at === undefined || at >= arrivedAt() - ARRIVES_MS;
+  let streams = false;
+  let deadTimer: ReturnType<typeof setInterval> | undefined;
+  let late: { readonly player: VoicePlayer; readonly timer: ReturnType<typeof setInterval>; readonly end?: () => void } | undefined;
+  /** When the late words that went in last were said, and the same at the end of a line that dropped before it got through them. */
+  let saidAt = 0;
+  let notAllSaid: number | undefined;
   const notes: { entry: Told; jpeg: string; left: number; cue?: "now" | "quiet" | undefined; since: number }[] = [];
   const mic = createSpeechGate(now);
   let personAt = -Infinity;
@@ -206,7 +230,7 @@ export function openLine(options: LineOptions): Promise<Line> {
     const next = notes[0];
     if (!next || closed) return;
     // Said over somebody's words, the cue is lost in them or cuts them off.
-    const waits = next.cue === "quiet" && now() - next.since < CUE_WAIT_MS && (agentTalks || now() - Math.max(personAt, agentAt) < CUE_QUIET_MS);
+    const waits = late !== undefined || next.cue === "quiet" && now() - next.since < CUE_WAIT_MS && (agentTalks || now() - Math.max(personAt, agentAt) < CUE_QUIET_MS);
     if (!waits && cueTimer === undefined && frame(next.jpeg, NOTE_STREAM)) {
       next.entry.at ??= now();
       if (next.cue) playCue();
@@ -251,8 +275,20 @@ export function openLine(options: LineOptions): Promise<Line> {
       showCard();
     }, keep);
   };
+  /** The microphone's turn again. */
+  const caughtUp = () => {
+    if (!late) return;
+    const { player, timer, end } = late;
+    late = undefined;
+    clearInterval(timer);
+    player.flush();
+    end?.();
+  };
   const stop = () => {
     closed = true;
+    if (late) notAllSaid = saidAt;
+    caughtUp();
+    clearInterval(deadTimer);
     clearInterval(keepAlive);
     clearTimeout(noteTimer);
     clearInterval(cueTimer);
@@ -270,11 +306,39 @@ export function openLine(options: LineOptions): Promise<Line> {
     get open() {
       return !closed && socket.readyState === OPEN;
     },
-    audio(pcm) {
+    audio(pcm, silent) {
       micAt = now();
       if (mic(pcm)) personAt = now();
+      if (late) return late.player.play(pcm.slice().buffer, options.ticket.inputRate, true, silent);
       if (socket.carriesSound || cueTimer !== undefined) return;
       if (send(wire.audio(base64FromBytes(pcm)))) lastAudioAt = now();
+    },
+    late(blocks) {
+      if (!blocks.length || closed || late) return;
+      const direct: VoiceOutput = {
+        now,
+        start(pcm) {
+          if (send(wire.audio(base64FromBytes(pcm)))) lastAudioAt = now();
+        },
+        drop() {},
+      };
+      const track = socket.carriesSound ? socket.instead?.() : undefined;
+      if (socket.carriesSound && !track) return;
+      const out = track ?? direct;
+      const times = new Map(blocks.map(({ pcm, at }) => [pcm, at]));
+      saidAt = blocks[0]!.at - 1;
+      const player = createVoicePlayer({
+        now: out.now,
+        drop: out.drop,
+        start(pcm, sampleRate, at) {
+          saidAt = times.get(pcm) ?? now();
+          out.start(pcm, sampleRate, at);
+        },
+      });
+      const mine = { player, timer: setInterval(() => (player.playing() ? undefined : caughtUp()), LATE_CHECK_MS), ...(track ? { end: () => track.end() } : {}) };
+      late = mine;
+      for (const { pcm, silent } of blocks) player.play(pcm, options.ticket.inputRate, true, silent);
+      void track?.ready.then((started) => (started || late !== mine ? undefined : caughtUp()));
     },
     frame: (jpeg, stream = "screen") => frame(jpeg, stream),
     tell(words, { turn = true, now: atOnce = false } = {}) {
@@ -317,7 +381,8 @@ export function openLine(options: LineOptions): Promise<Line> {
       }
       return lost;
     },
-    unheard: () => ({ answers: answered.filter(mayBeLost).map(({ answer }) => answer), told: told.filter(mayBeLost).map(({ words, turn, now: atOnce }) => ({ words, turn, now: atOnce })) }),
+    unheard: () => ({ answers: answered.filter(mayBeLost).map(({ answer }) => answer), told: told.filter(mayBeLost).map(({ words, turn, now: atOnce }) => ({ words, turn, now: atOnce })), since: Math.min(arrivedAt(), notAllSaid ?? Infinity) }),
+    hush: caughtUp,
     linger: () => socket.linger?.(),
     close() {
       if (closed) return;
@@ -333,6 +398,26 @@ export function openLine(options: LineOptions): Promise<Line> {
         // Already closed.
       }
     },
+  };
+
+  const watch = (deadAfterMs: number) => {
+    let checkedAt = now();
+    let awakeFrom = now();
+    deadTimer = setInterval(() => {
+      // The page stood still: what arrived meanwhile waits behind this timer.
+      if (now() - checkedAt > 2 * DEAD_CHECK_MS) awakeFrom = now();
+      checkedAt = now();
+      if (!(socket.carriesSound ? socket.heardAt !== undefined : streams) || now() - Math.max(arrivedAt(), awakeFrom) < deadAfterMs) return;
+      stop();
+      socket.onmessage = socket.onclose = socket.onerror = null;
+      try {
+        socket.close(1000);
+      // oxlint-disable-next-line zygstinct/no-swallowed-catch -- closing a socket that is already closed has nothing left to do
+      } catch {
+        // Already closed.
+      }
+      options.onDrop(`Nothing arrived for ${Math.round(deadAfterMs / 1_000)} s.`);
+    }, DEAD_CHECK_MS);
   };
 
   return new Promise<Line>((resolve, reject) => {
@@ -372,6 +457,7 @@ export function openLine(options: LineOptions): Promise<Line> {
         if (event.type === "ready") {
           ready = true;
           clearTimeout(timeout);
+          if (options.deadAfterMs) watch(options.deadAfterMs);
           if (!socket.carriesSound)
             keepAlive = setInterval(() => {
               // The page stood still while its microphone was on: what the owner said meanwhile waits behind this timer. Silence put before it would make every later word late.
@@ -385,6 +471,7 @@ export function openLine(options: LineOptions): Promise<Line> {
           continue;
         }
         if (event.type === "audio") {
+          streams = true;
           options.onSound?.(event.pcm);
           const loud = speech(event.pcm);
           if (loud) agentAt = now();

@@ -18,7 +18,8 @@ export interface VoiceOutput {
 }
 
 export interface VoicePlayer {
-  play(pcm: ArrayBuffer, sampleRate: number, realtime?: boolean): void;
+  /** `silent`: where the caller knows better than the loudness line of Google's voice (a microphone in a room). */
+  play(pcm: ArrayBuffer, sampleRate: number, realtime?: boolean, silent?: boolean): void;
   /** How long a piece that came now would wait for the ones before it. */
   behindMs(): number;
   /** Whether there is voice, not only silence, still to be heard. */
@@ -51,9 +52,9 @@ export function createVoicePlayer(output: VoiceOutput): VoicePlayer {
     if (waiting.length) timer = setTimeout(pump, Math.max(20, endsAt - output.now() - AHEAD_MS));
   };
   return {
-    play(pcm, sampleRate, realtime = false) {
+    play(pcm, sampleRate, realtime = false, silent = rmsOf(pcm) < AUDIBLE_RMS) {
       if (pcm.byteLength < 2) return;
-      waiting.push({ pcm, sampleRate, silent: rmsOf(pcm) < AUDIBLE_RMS, ms: (Math.floor(pcm.byteLength / 2) / sampleRate) * 1_000 });
+      waiting.push({ pcm, sampleRate, silent, ms: (Math.floor(pcm.byteLength / 2) / sampleRate) * 1_000 });
       pump();
       if (realtime) waiting = catchUp(waiting);
     },
