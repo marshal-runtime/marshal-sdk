@@ -76,6 +76,11 @@ export interface Eye {
   start?(): Promise<void>;
   /** A base64 JPEG of what is there now. */
   frame(): Promise<string | null | undefined>;
+  /**
+   * A view that stays open: its picture goes out each time, the same one too. Without it a still page sends two and then none, and the model said it "can't see live
+   * video now" (3 of 4 real Duplex calls, 2026-12-24).
+   */
+  readonly live?: boolean;
   stop?(): void;
 }
 
@@ -649,7 +654,7 @@ export class LiveCall {
         if (eyesRun !== this.eyesRun) return undefined;
         if (!picture) return "No picture came.";
         // A line that just opened may refuse this one for coming too soon; the next is a second away.
-        if (picture !== this.lastPicture && this.line?.frame(picture, name)) this.lastPicture = picture;
+        if ((source.live || picture !== this.lastPicture) && this.line?.frame(picture, name)) this.lastPicture = picture;
         return undefined;
       } catch (error) {
         return messageOf(error, "No picture came.");

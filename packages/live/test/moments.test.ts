@@ -40,6 +40,7 @@ async function startCall(protocol: "bidi" | "interactions", options: Partial<Liv
     /** What the agent was told: in words on Bidi, on a card on Duplex. */
     told: () => [...sent.flatMap((message) => message.clientContent?.turns?.[0]?.parts?.[0]?.text ?? []), ...notes] as string[],
     answers: () => sent.filter((message) => message.toolResponse || message.event_type === "function_result"),
+    pictures: () => sent.filter((message) => message.event_type === "input.video.append"),
     pass: (ms: number) => mock.timers.tick(ms),
     /** The microphone for this long: they speak, in syllables, or a sound without a break in it. */
     mic: (ms: number, speaks = true) => {
@@ -731,3 +732,16 @@ test("a muted microphone is made up for with as much silence as time goes by", a
   assert.ok(Math.abs(bytes / 32 - 10_000) <= 300, `${bytes / 32} ms of sound in 10 s`);
   it.done();
 });
+
+for (const live of [true, false]) {
+  test(`a picture that stays the same goes out ${live ? "every time from a view that stays open" : "once"}`, async () => {
+    const it = await startCall("interactions", { eyes: { screen: { live, frame: async () => "same" } } });
+    await it.call.lookAt("screen");
+    for (let second = 0; second < 5; second += 1) {
+      it.pass(1_100);
+      await flush();
+    }
+    assert.equal(it.pictures().length, live ? 6 : 1);
+    it.done();
+  });
+}
