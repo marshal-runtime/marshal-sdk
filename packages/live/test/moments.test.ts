@@ -867,6 +867,20 @@ test("the first words that only the ears wrote go to the agent on a card, once, 
   it.finish();
 });
 
+test("missed words wait a second from their end, not from when a busy page had their card drawn", async () => {
+  let drawn = () => {};
+  const it = await earsCall({ drawNote: (words) => new Promise((resolve) => void (drawn = () => resolve(words))) });
+  await it.earsFinish("Press Add a lantern.");
+  it.pass(2_500);
+  assert.deepEqual([it.cards(), it.gone()], [[], 0]);
+  drawn();
+  await flush();
+  it.pass(300);
+  assert.deepEqual([it.cards(), it.gone()], [["Press Add a lantern."], 1]);
+  assert.ok(it.waited()[0]! >= 2_500 && it.waited()[0]! <= 2_800, String(it.waited()));
+  it.finish();
+});
+
 test("a story the ears tell in their last text, asked for one, is nowhere taken for the person's words", async () => {
   // As it came in a recorded call (v4, 2026-12-24): the running text had her sentence, the last one only this.
   const story = "The lighthouse stood on a jagged rock, miles from the nearest town. Elias, the keeper, was a man of few words, content with the company of the gulls and the rhythmic sweep of the great light. He had been there for thirty years, ever since the sea had taken his father.";

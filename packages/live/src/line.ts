@@ -242,10 +242,12 @@ export function openLine(options: LineOptions): Promise<Line> {
       const keep = () => void (unshown = [...unshown, words].slice(-6));
       if (!options.drawNote) return keep();
       if (options.cue === false) return tellShown(options.drawNote, words, turn, keep);
+      // A busy page takes a second or more to draw a card: for missed words that is part of their wait, not on top of it.
+      const toldAt = now();
       void Promise.resolve(options.drawNote(turn ? words : forMemory(words))).then(
         (jpeg) => {
           if (!jpeg) return keep();
-          notes.push({ jpeg, left: NOTE_REPEATS, since: now(), ...(turn ? { cue: missed ? "said" : atOnce ? "typed" : "news", missed } : {}) });
+          notes.push({ jpeg, left: NOTE_REPEATS, since: missed ? toldAt : now(), ...(turn ? { cue: missed ? "said" : atOnce ? "typed" : "news", missed } : {}) });
           pumpNotes();
         },
         keep,
