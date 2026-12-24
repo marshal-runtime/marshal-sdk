@@ -144,8 +144,8 @@ export interface LiveCallOptions {
   readonly lateWords?: (tool: string, result: Record<string, unknown>) => string;
   /** How words the person typed are told to the model. */
   readonly typedWords?: (said: string) => string;
-  /** Words of theirs that the voice model had missed were given to it on a card: for a trace. It happens once on a line at the most. */
-  readonly onMissedWords?: () => void;
+  /** Words of theirs that the voice model had missed were given to it on a card, this long after the ears had finished them: for a trace. It happens once on a line at the most. */
+  readonly onMissedWords?: (waitedMs: number) => void;
   /** false: a dropped line ends the call (a host whose ticket can't carry the talk on). */
   readonly reopen?: boolean;
   readonly connectTimeoutMs?: number;
@@ -893,7 +893,7 @@ export class LiveCall {
     const said = text.trim();
     if (!over || !said || this.sentence.unsure || this.tookIn || this.passedOn || !this.agentHeardAt || this.ticket?.protocol !== "interactions") return;
     this.passedOn = true;
-    this.line?.tell(missedWords(said), { missed: { still: () => !this.tookIn, gone: () => this.options.onMissedWords?.() } });
+    this.line?.tell(missedWords(said), { missed: { still: () => !this.tookIn, gone: (waitedMs) => this.options.onMissedWords?.(waitedMs) } });
   }
 
   /** Whether the ears wrote words they had not: they write a stretch again and again, better understood each time, also once it was answered. */

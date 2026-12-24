@@ -806,8 +806,8 @@ async function earsCall(options: Partial<LiveCallOptions> = {}, greets = true) {
   } as unknown as typeof WebSocket;
   const line = { model: "m", socketUrl: "wss://line.test", token: "t", inputRate: 16_000, outputRate: 24_000 };
   let playing = false;
-  let gone = 0;
-  const it = await startCall("interactions", { ticket: async () => ({ ...line, protocol: "interactions", interactionId: "i", ears: { ...line, protocol: "ears" } }), drawNote: (words) => words, onMissedWords: () => void (gone += 1), ...options }, { playing: () => playing });
+  const gone: number[] = [];
+  const it = await startCall("interactions", { ticket: async () => ({ ...line, protocol: "interactions", interactionId: "i", ears: { ...line, protocol: "ears" } }), drawNote: (words) => words, onMissedWords: (waitedMs) => void gone.push(waitedMs), ...options }, { playing: () => playing });
   const earsUp = async () => {
     ears.onopen?.({});
     ears.onmessage?.({ data: JSON.stringify({ setupComplete: {} }) });
@@ -829,7 +829,8 @@ async function earsCall(options: Partial<LiveCallOptions> = {}, greets = true) {
     speaks,
     falls,
     playing: (now: boolean) => void (playing = now),
-    gone: () => gone,
+    gone: () => gone.length,
+    waited: () => gone,
     writes: (id: string, text: string) => {
       it.receive({ event_type: "output.transcript.start", transcript_id: id, source: "user" });
       it.receive({ event_type: "output.transcript.delta", transcript_id: id, text });
@@ -853,8 +854,11 @@ async function earsCall(options: Partial<LiveCallOptions> = {}, greets = true) {
 test("the first words that only the ears wrote go to the agent on a card, once, and the host is told", async () => {
   const it = await earsCall();
   await it.earsFinish("Press Add a lantern.");
-  it.pass(300);
+  it.pass(900);
+  assert.deepEqual([it.cards(), it.gone()], [[], 0], "the voice model has a second to write them or to speak");
+  it.pass(400);
   assert.deepEqual([it.cards(), it.gone()], [["Press Add a lantern."], 1]);
+  assert.ok(it.waited()[0]! >= 1_000 && it.waited()[0]! <= 1_400, String(it.waited()));
   assert.deepEqual(it.call.getState().lines.filter(({ who }) => who === "person").map(({ text }) => text.trim()), ["Press Add a lantern."], "their words are on the screen once");
   it.pass(5_000);
   await it.earsFinish("And now the weather.");
@@ -870,7 +874,7 @@ test("a story the ears tell in their last text, asked for one, is nowhere taken 
   const heard: string[] = [];
   const it = await earsCall({ onEvent: (event, from) => void (from === "ears" && event.type === "transcript" && heard.push(event.text)) });
   await it.earsFinish(asked, story);
-  it.pass(300);
+  it.pass(1_400);
   assert.deepEqual(it.cards(), [asked]);
   assert.deepEqual(it.call.getState().lines.filter(({ who }) => who === "person").map(({ text }) => text.trim()), [asked]);
   assert.deepEqual([...new Set(heard)], [asked]);
@@ -906,7 +910,7 @@ test("what the ears began to write over the agent's voice, or just after it, is 
     it.pass(3_000);
     assert.deepEqual(it.cards(), []);
     await it.earsFinish("Did you do it?");
-    it.pass(300);
+    it.pass(1_400);
     assert.deepEqual(it.cards(), ["Did you do it?"]);
     it.finish();
   }
@@ -934,6 +938,29 @@ test("missed words wait for the agent's pause, and are dropped when the voice mo
     assert.deepEqual([it.cards(), it.gone()], writes ? [[], 0] : [["Press Add a lantern."], 1]);
     it.finish();
   }
+});
+
+test("missed words do not meet a sentence the agent starts by itself: they get its next pause, and none go when the voice model writes them late", async () => {
+  const it = await earsCall();
+  await it.earsFinish("Press Add a lantern.");
+  it.pass(800);
+  it.playing(true);
+  it.speaks();
+  it.pass(900);
+  assert.deepEqual([it.cards(), it.gone()], [[], 0]);
+  it.playing(false);
+  it.falls();
+  it.pass(2_000);
+  assert.deepEqual([it.cards(), it.gone()], [["Press Add a lantern."], 1]);
+  assert.ok(it.waited()[0]! > 1_600, String(it.waited()));
+  it.finish();
+  const late = await earsCall();
+  await late.earsFinish("Press Add a lantern.");
+  late.pass(600);
+  late.writes("t1", "Press Add a lantern.");
+  late.pass(5_000);
+  assert.deepEqual([late.cards(), late.gone()], [[], 0]);
+  late.finish();
 });
 
 test("a sentence said beside a spoken cue is not taken for missed: what the voice model wrote of it passed for the cue", async () => {

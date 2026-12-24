@@ -57,7 +57,7 @@ export interface Line {
    * when nobody is talking. now: as soon as the agent itself is not talking. missed: the words are what the person said and the model missed; they go as `now` does, but
    * only if `still` holds as their card goes up, and `gone` is told once it has.
    */
-  tell(words: string, options?: { turn?: boolean; now?: boolean; missed?: { still(): boolean; gone(): void } }): void;
+  tell(words: string, options?: { turn?: boolean; now?: boolean; missed?: { still(): boolean; gone(waitedMs: number): void } }): void;
   /** Answers the model's calls. One too long for the line goes as an error that says so, for the model waits for every answer. Returns the calls whose own answer did not go. */
   results(results: readonly ToolResult[]): string[];
   close(): void;
@@ -88,6 +88,11 @@ const CUE_QUIET_MS = 700;
 const CUE_WAIT_MS = 12_000;
 /** What the person typed waits longer: a cue 12 s after it, in the middle of a story he went on telling, was passed over 2 of 2 times (real calls, 2026-12-24). */
 const TYPED_WAIT_MS = 60_000;
+/**
+ * Missed words wait this long at least. When he took nothing of a first sentence in he often starts a sentence of his own all the same ("I'll look into that"): within 0.8 s
+ * of the ears' end in 12 of 17 real calls (2026-12-24). A card sent at once met it; after this he is heard to speak, and the card gets his next pause.
+ */
+const MISSED_WAIT_MS = 1_000;
 const CUE_BLOCK = 640;
 const CUE_BLOCK_MS = 40;
 /** The model writes the cue down as the person's words; they are not. */
@@ -111,7 +116,7 @@ export function openLine(options: LineOptions): Promise<Line> {
   let micFirstUntil = 0;
   let keepAlive: ReturnType<typeof setInterval> | undefined;
   let noteTimer: ReturnType<typeof setTimeout> | undefined;
-  const notes: { jpeg: string; left: number; cue?: Cue | undefined; since: number; missed?: { still(): boolean; gone(): void } | undefined }[] = [];
+  const notes: { jpeg: string; left: number; cue?: Cue | undefined; since: number; missed?: { still(): boolean; gone(waitedMs: number): void } | undefined }[] = [];
   const mic = createSpeechGate(now);
   let personAt = -Infinity;
   let agentAt = -Infinity;
@@ -167,10 +172,11 @@ export function openLine(options: LineOptions): Promise<Line> {
     // That goes for the agent's own voice too: what is typed while he speaks gets its turn at his next pause, not in the middle of his sentence.
     const agentSpeaks = agentTalks || speaking;
     const waits = next.cue !== undefined && now() - next.since < (next.cue === "news" ? CUE_WAIT_MS : TYPED_WAIT_MS) && (agentSpeaks || (next.cue === "news" && now() - Math.max(personAt, agentAt) < CUE_QUIET_MS));
-    if (!waits && next.missed?.still() === false) notes.shift();
-    else if (!waits && cueTimer === undefined && frame(next.jpeg, NOTE_STREAM)) {
+    const early = next.missed !== undefined && now() - next.since < MISSED_WAIT_MS;
+    if (next.missed?.still() === false) notes.shift();
+    else if (!waits && !early && cueTimer === undefined && frame(next.jpeg, NOTE_STREAM)) {
       if (next.cue) playCue(next.cue);
-      next.missed?.gone();
+      next.missed?.gone(now() - next.since);
       next.cue = next.missed = undefined;
       if (--next.left <= 0) notes.shift();
     }
