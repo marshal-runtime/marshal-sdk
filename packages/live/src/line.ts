@@ -3,7 +3,7 @@
  * A call (call.ts) opens a new line when one drops.
  */
 import { cueSound } from "./cue.js";
-import { base64FromBytes, createSpeechGate } from "./pcm.js";
+import { AUDIBLE_RMS, base64FromBytes, createSpeechGate, rmsOf } from "./pcm.js";
 import { createWire, type LiveEvent, type LiveTicket, type ToolResult } from "./wire.js";
 
 /** The part of WebSocket a line uses; webrtc.ts gives the same surface over a peer connection. */
@@ -76,6 +76,11 @@ const CUE_BLOCK = 640;
 const CUE_BLOCK_MS = 40;
 /** The model writes the cue down as the person's words; they are not. */
 const CUE_HEARD_LATE_MS = 1_500;
+/** The cue plays in the microphone's place. This much sound in a row, in a room that was quiet, is the person beginning to speak: a click is shorter. */
+const BEGINS_MS = 120;
+const ROOM_QUIET_MS = 200;
+/** What goes to the line of the time just before they began. */
+const BEFORE_MS = 480;
 
 export function openLine(options: LineOptions): Promise<Line> {
   const now = options.now ?? Date.now;
@@ -102,6 +107,10 @@ export function openLine(options: LineOptions): Promise<Line> {
   let agentTalks = false;
   let cueTimer: ReturnType<typeof setInterval> | undefined;
   let cueUntil = -Infinity;
+  let aside: Int16Array[] = [];
+  let loudMs = 0;
+  let roomQuietMs = 0;
+  let theyBegan = false;
   const theirs = new Set<string>();
   const cues = new Set<string>();
   let unshown: string[] = [];
@@ -134,6 +143,10 @@ export function openLine(options: LineOptions): Promise<Line> {
     heard();
     let at = 0;
     clearInterval(cueTimer);
+    aside = [];
+    loudMs = 0;
+    roomQuietMs = now() - personAt >= CUE_QUIET_MS ? ROOM_QUIET_MS : 0;
+    theyBegan = false;
     cueTimer = setInterval(() => {
       send(wire.audio(base64FromBytes(sound.subarray(at, at + CUE_BLOCK))));
       lastAudioAt = now();
@@ -141,7 +154,21 @@ export function openLine(options: LineOptions): Promise<Line> {
       if (at < sound.length) return;
       clearInterval(cueTimer);
       cueTimer = undefined;
+      if (theyBegan || loudMs > 0) for (const block of aside) send(wire.audio(base64FromBytes(block)));
+      aside = [];
     }, CUE_BLOCK_MS);
+  };
+  /** What the person says while the cue plays is kept from just before their first word, and goes to the line after it. */
+  const keepAside = (pcm: Int16Array) => {
+    const ms = (pcm.length / options.ticket.inputRate) * 1_000;
+    if (rmsOf(pcm) < AUDIBLE_RMS) {
+      loudMs = 0;
+      roomQuietMs += ms;
+    } else if (roomQuietMs >= ROOM_QUIET_MS) loudMs += ms;
+    else roomQuietMs = 0;
+    theyBegan ||= loudMs >= BEGINS_MS;
+    aside.push(pcm.slice());
+    while (!theyBegan && (aside.length - 1) * ms > BEFORE_MS) aside.shift();
   };
   const pumpNotes = () => {
     clearTimeout(noteTimer);
@@ -174,7 +201,8 @@ export function openLine(options: LineOptions): Promise<Line> {
     audio(pcm) {
       micAt = now();
       if (mic(pcm)) personAt = now();
-      if (socket.carriesSound || cueTimer !== undefined) return;
+      if (socket.carriesSound) return;
+      if (cueTimer !== undefined) return keepAside(pcm);
       if (send(wire.audio(base64FromBytes(pcm)))) lastAudioAt = now();
     },
     frame: (jpeg, stream = "screen") => frame(jpeg, stream),
