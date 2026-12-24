@@ -24,8 +24,8 @@ export interface LiveSocket {
   onerror: ((event: Event) => void) | null;
 }
 
-/** Draws words as a JPEG (base64) for a model that can only be shown them; null where nothing can draw. */
-export type DrawNote = (words: string) => string | null | Promise<string | null>;
+/** Draws words as a JPEG (base64) for a model that can only be shown them; null where nothing can draw. `alone` is drawn instead where the words don't fit the line at full size. */
+export type DrawNote = (words: string, alone?: string) => string | null | Promise<string | null>;
 
 export interface LineOptions {
   readonly ticket: LiveTicket;
