@@ -139,8 +139,8 @@ export function openLine(options: LineOptions): Promise<Line> {
     lastFrameAt.set(stream, at);
     return true;
   };
-  const playCue = () => {
-    const sound = cueSound();
+  const playCue = (typed: boolean) => {
+    const sound = cueSound(typed);
     const heard = () => void (cueUntil = now() + (sound.length / CUE_BLOCK) * CUE_BLOCK_MS + CUE_HEARD_LATE_MS);
     // Words that come after a cue that never played are the person's own.
     if (socket.carriesSound) return void socket.play?.(sound).then((started) => (started ? heard() : undefined));
@@ -165,7 +165,7 @@ export function openLine(options: LineOptions): Promise<Line> {
     const agentSpeaks = agentTalks || speaking;
     const waits = next.cue !== undefined && now() - next.since < (next.cue === "now" ? TYPED_WAIT_MS : CUE_WAIT_MS) && (agentSpeaks || (next.cue === "quiet" && now() - Math.max(personAt, agentAt) < CUE_QUIET_MS));
     if (!waits && cueTimer === undefined && frame(next.jpeg, NOTE_STREAM)) {
-      if (next.cue) playCue();
+      if (next.cue) playCue(next.cue === "now");
       next.cue = undefined;
       if (--next.left <= 0) notes.shift();
     }

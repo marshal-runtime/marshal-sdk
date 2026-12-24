@@ -150,7 +150,7 @@ test("words typed while the agent speaks get their card and cue once it pauses, 
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"], now: 1_000_000 });
   const cards: number[] = [];
   const cues: number[] = [];
-  const first = cueSound().slice(0, 640).join();
+  const first = cueSound(true).slice(0, 640).join();
   const socket: LiveSocket = {
     readyState: 1,
     binaryType: "arraybuffer",
@@ -202,4 +202,46 @@ test("words typed while the agent speaks get their card and cue once it pauses, 
   assert.equal(cues.length, 2, "not into a story he goes on telling");
   await voice(2_000, 0);
   assert.equal(cues.length, 3, "at the end of it");
+});
+
+test("what the person typed is asked for in words of its own, and news keeps the cue for a new card", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"], now: 1_000_000 });
+  const typed = cueSound(true);
+  const news = cueSound();
+  const blocks: string[] = [];
+  const socket: LiveSocket = {
+    readyState: 1,
+    binaryType: "arraybuffer",
+    onopen: null,
+    onmessage: null,
+    onclose: null,
+    onerror: null,
+    send(data) {
+      const message = JSON.parse(String(data)) as { event_type: string; data?: string };
+      if (message.event_type === "input.audio.append") blocks.push(new Int16Array(bytesFromBase64(message.data ?? "")).join());
+    },
+    close() {},
+  };
+  const opening = openLine({
+    ticket: { protocol: "interactions", model: "m", socketUrl: "wss://line.test", token: "t", interactionId: "i", inputRate: 16_000, outputRate: 24_000 },
+    createSocket: () => socket,
+    onEvent() {},
+    onDrop() {},
+    drawNote: () => "card",
+  });
+  socket.onopen?.({} as Event);
+  socket.onmessage?.({ data: JSON.stringify({ event_type: "interaction.connected" }) } as MessageEvent);
+  const line = await opening;
+  const played = async (words: string, options: { now?: boolean }) => {
+    blocks.length = 0;
+    line.tell(words, options);
+    for (let at = 0; at < 6_000; at += 40) {
+      await Promise.resolve();
+      t.mock.timers.tick(40);
+    }
+    const whole = (sound: Int16Array) => Array.from({ length: Math.ceil(sound.length / 640) }, (_, index) => sound.slice(index * 640, (index + 1) * 640).join()).every((block) => blocks.includes(block));
+    return { typed: whole(typed), news: whole(news) };
+  };
+  assert.deepEqual(await played("The person typed: how many?", { now: true }), { typed: true, news: false });
+  assert.deepEqual(await played("The shop is read.", {}), { typed: false, news: true });
 });
