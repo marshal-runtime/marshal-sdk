@@ -79,3 +79,4 @@ Google's Duplex guide is the default to the letter. A row here needs a recorded 
 
 - The model needs about 1.5 s to go quiet when spoken over, with Google's own client too (1.4 to 1.5 s).
 - It often misses a lone "Wait." (Google's client: 5 of 8) and may start again after "be quiet" (about 3 of 8).
+- Over WebRTC on a machine too busy to play in real time, Chrome lets its buffer grow to 2.5 to 3 s and then empties it: over 2 s of speech lost, once in each of 2 of 4 calls on an overloaded machine, never in 4 on an idle one. A page cannot stop it. Over a WebSocket the voice only gets late.
