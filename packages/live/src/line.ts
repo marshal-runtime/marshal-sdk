@@ -159,7 +159,7 @@ export function openLine(options: LineOptions): Promise<Line> {
     const next = notes[0];
     if (!next || closed) return;
     // Said over somebody's words, the cue is lost in them or cuts them off.
-    // That goes for the agent's own voice too: typed while he spoke, 2 of 6 questions were heard as a cue and never answered (real calls, 2026-12-24).
+    // That goes for the agent's own voice too: what is typed while he speaks gets its turn at his next pause, not in the middle of his sentence.
     const agentSpeaks = agentTalks || speaking;
     const waits = next.cue !== undefined && now() - next.since < CUE_WAIT_MS && (agentSpeaks || (next.cue === "quiet" && now() - Math.max(personAt, agentAt) < CUE_QUIET_MS));
     if (!waits && cueTimer === undefined && frame(next.jpeg, NOTE_STREAM)) {
