@@ -34,6 +34,11 @@ export interface LineOptions {
   /** Not called for a close this side asked for. */
   readonly onDrop: (why: string) => void;
   readonly drawNote?: DrawNote;
+  /**
+   * false: a card is only shown, at once, and no spoken cue is played in the microphone's place. The person loses no words to it; the model may take up fewer cards
+   * by itself, so its instructions must tell it to act on a new one.
+   */
+  readonly cue?: boolean;
   readonly connectTimeoutMs?: number;
   readonly now?: () => number;
 }
@@ -185,7 +190,7 @@ export function openLine(options: LineOptions): Promise<Line> {
       void Promise.resolve(options.drawNote(turn ? words : `Context only, don't speak about it.\n${words}`)).then(
         (jpeg) => {
           if (!jpeg) return keep();
-          notes.push({ jpeg, left: NOTE_REPEATS, since: now(), ...(turn ? { cue: atOnce ? "now" : "quiet" } : {}) });
+          notes.push({ jpeg, left: NOTE_REPEATS, since: now(), ...(turn && options.cue !== false ? { cue: atOnce ? "now" : "quiet" } : {}) });
           pumpNotes();
         },
         keep,
