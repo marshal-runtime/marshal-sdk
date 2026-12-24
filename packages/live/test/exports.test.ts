@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as surface from "../src/index.js";
 import type { HostedCall } from "../src/index.js";
-import { start } from "./stand-in.js";
+import { flush, start } from "./stand-in.js";
 
 test("what a surface can import holds nothing that reaches the sound", () => {
   // A name added here is one every surface can use. A player, a line, a microphone or LiveCall belongs in internal.ts.
@@ -22,6 +22,7 @@ test("a call, and the call a tool is handed, is only what a surface may use", as
     },
   });
   line(0).receive({ event_type: "function_call", call_id: "c1", name: "look_up", arguments: {} });
+  await flush();
   assert.equal(handed, call);
   assert.deepEqual(Object.keys(call).sort(), ["active", "end", "getState", "lookAt", "pointed", "setMuted", "show", "sound", "start", "stopWork", "subscribe", "tell", "tellWhenQuiet", "type"]);
   assert.equal(Object.getPrototypeOf(call), Object.prototype);
