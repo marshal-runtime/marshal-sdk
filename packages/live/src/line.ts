@@ -24,8 +24,8 @@ export interface LiveSocket {
   onerror: ((event: Event) => void) | null;
 }
 
-/** Draws words as a JPEG (base64) for a model that can only be shown them; null where nothing can draw. */
-export type DrawNote = (words: string) => string | null | Promise<string | null>;
+/** Draws words as a JPEG (base64) for a model that can only be shown them; null where nothing can draw. `alone` is drawn instead where the words don't fit the line at full size. */
+export type DrawNote = (words: string, alone?: string) => string | null | Promise<string | null>;
 
 export interface LineOptions {
   readonly ticket: LiveTicket;
@@ -186,7 +186,7 @@ export function openLine(options: LineOptions): Promise<Line> {
     const order = (asked += 1);
     const text = !turn ? forMemory(words) : before === undefined ? words : `${words}\n\n${NOTE_HEADING}\n${before}`;
     if (turn) before = words;
-    void Promise.resolve(draw(text)).then((jpeg) => {
+    void Promise.resolve(text === words ? draw(text) : draw(text, turn ? words : undefined)).then((jpeg) => {
       if (!jpeg) return keep();
       // Drawn later than the one that came after it.
       if (order < newest[kind]) return;
