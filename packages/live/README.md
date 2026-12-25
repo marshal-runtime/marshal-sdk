@@ -28,7 +28,7 @@ The words come from a second, listen-only line (`gemini-3.5-transcribe-live`; mi
 The ears had every word of our recordings, about 0.3 s behind the speech. Their last message is used only as the end of the sentence: its text was sometimes something nobody said. If the ears can't open, the call goes on
 with the voice model's transcript.
 
-The agent's own voice can come back through the speaker while the ears still write the person's stretch of talk. A host that can tell (`comesBack`) gets those words as a stretch, and a line, of
+The agent's own voice can come back through the speaker while the ears still write the person's stretch of talk. A host that can tell (`comesBack`) gets those words as a stretch, and a line, of `isEcho` says which stretches are taken for the agent's voice: a line of only those does not break the agent's line off, so an agent that is heard back as it speaks keeps its reply in one line.
 their own, after the agent's line: in the person's line they would read as said before the agent spoke.
 
 A step that submits, sends, buys, deletes or publishes waits for the end of the words and for the host's `allowChange`, which refuses unless the host says otherwise.

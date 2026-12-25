@@ -123,6 +123,11 @@ export interface LiveCallOptions {
    * said before he spoke. Without this, all of a stretch stays in the line it began in.
    */
   readonly comesBack?: () => boolean;
+  /**
+   * With comesBack: whether all of this stretch of the ears' (its id, as in onEvent) is taken for the agent's own voice. A line of only such stretches does not break the
+   * agent's off: what it goes on to say stays in its line, before the echo. Without this, every few words of a voice that comes back as it speaks would begin new lines.
+   */
+  readonly isEcho?: (id: string) => boolean;
   /** The host's words around news from tellWhenQuiet; several that came meanwhile go as one. */
   readonly newsWords?: (news: readonly string[]) => string;
   /**
@@ -280,6 +285,8 @@ export class LiveCall {
   private forEars: { readonly at: number; readonly ms: number; readonly pcm: Int16Array }[] | undefined;
   /** Where on the screen the words the ears are writing down belong. */
   private caption: { id: string; line: string; before: string } | undefined;
+  /** The ears' stretches in the person's line they wrote last. */
+  private written = { line: "", stretches: [] as string[] };
   /** The part of the ears' stretch under way (partsOf): the stretch it is of, its own id, what the parts before it say, and what it says; comesBack: it may be the agent's voice. */
   private part = { of: "", id: "", before: "", text: "", comesBack: false };
   /** What the ears wrote last of the stretch of talk under way, and the longest they wrote of it. */
@@ -876,7 +883,8 @@ export class LiveCall {
     const said = part.before ? afterWords(part.before, event.text) : event.text;
     if (!said) return part.text ? [{ ...event, id: part.id, text: part.text }] : [];
     const { lines } = this.current;
-    const maySplit = !part.comesBack || (this.caption?.id === part.id && lines[lines.length - 1]?.id !== this.caption.line);
+    const behind = this.caption?.id === part.id && lines[lines.length - 1]?.id !== this.caption.line;
+    const maySplit = behind || !(part.comesBack || this.options.isEcho?.(part.id));
     const added = event.interim && maySplit && part.text ? afterWords(part.text, said) : "";
     if (!added || wordStarts(said).length <= wordStarts(part.text).length || !this.options.comesBack?.()) {
       part.text = said;
@@ -911,6 +919,9 @@ export class LiveCall {
     if (this.caption?.id !== id) {
       const last = lines[lines.length - 1];
       this.caption = last?.who === "person" ? { id, line: last.id, before: `${last.text.trimEnd()} ` } : { id, line: id, before: "" };
+      // A line begun by the voice model's own transcript, or typed, holds more than stretches.
+      if (last?.who !== "person") this.written = { line: id, stretches: [id] };
+      else if (this.written.line === last.id) this.written.stretches.push(id);
     }
     const { line, before } = this.caption;
     const shown = { id: line, who: "person" as const, text: before + text };
@@ -1215,6 +1226,9 @@ export class LiveCall {
   private addWords(id: string, who: Side, text: string): void {
     const { lines } = this.current;
     const last = lines[lines.length - 1];
+    const his = lines[lines.length - 2];
+    if (who === "agent" && id === this.wordsFrom && his?.who === "agent" && !his.cut && last && last.id === this.written.line && this.written.stretches.every((stretch) => this.options.isEcho?.(stretch)))
+      return this.set({ lines: [...lines.slice(0, -2), { ...his, text: his.text + text }, last] });
     const gap = id !== this.wordsFrom && last && !/\s$/.test(last.text) && !/^\s/.test(text) ? " " : "";
     this.wordsFrom = id;
     this.set({ lines: last?.who === who && !last.cut ? [...lines.slice(0, -1), { ...last, text: last.text + gap + text }] : [...lines, { id, who, text: text.trimStart() }] });

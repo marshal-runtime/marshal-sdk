@@ -19,6 +19,7 @@ async function call(t: TestContext, withAnswer = true) {
     return ears;
   } as unknown as typeof WebSocket;
   const host = { his: false };
+  const echoes = new Set<string>();
   const heard: LiveEvent[] = [];
   const base = { model: "m", socketUrl: "wss://line.test", token: "t", inputRate: 16_000, outputRate: 24_000 } as const;
   const ticket: LiveTicket = { ...base, protocol: "interactions", interactionId: "i", ears: { ...base, protocol: "ears" } };
@@ -28,8 +29,12 @@ async function call(t: TestContext, withAnswer = true) {
     socket: () => voice,
     reopen: false,
     tools: {},
-    onEvent: (event, from) => void (from === "ears" && heard.push(event)),
-    ...(withAnswer ? { comesBack: () => host.his } : {}),
+    onEvent: (event, from) => {
+      if (from !== "ears") return;
+      heard.push(event);
+      if (event.type === "transcript") echoes[host.his ? "add" : "delete"](event.id);
+    },
+    ...(withAnswer ? { comesBack: () => host.his, isEcho: (id: string) => echoes.has(id) } : {}),
   });
   t.after(() => {
     live.end();
@@ -52,6 +57,8 @@ async function call(t: TestContext, withAnswer = true) {
       tell(voice, { event_type: "output.transcript.start", transcript_id: id, source: "model" });
       tell(voice, { event_type: "output.transcript.delta", transcript_id: id, text });
     },
+    /** More of the words of the transcript under way. */
+    goesOn: (id: string, text: string) => tell(voice, { event_type: "output.transcript.delta", transcript_id: id, text }),
     person: (text: string) => tell(ears, { serverContent: { interimInputTranscription: { text } } }),
     over: () => tell(ears, { serverContent: { inputTranscription: { text: "x" } } }),
     lines: () => live.getState().lines.map(({ who, text }) => [who, text]),
@@ -74,6 +81,38 @@ test("the agent's voice that comes back in a stretch still open stands in a line
   const finished = heard.flatMap((event) => (event.type === "transcript" && !event.interim ? [event.text] : []));
   assert.deepEqual(finished, [HERS, HIS]);
   assert.equal(new Set(heard.map((event) => ("id" in event ? event.id : ""))).size, 2);
+});
+
+test("an agent that is heard back word by word keeps its reply in one line, with one line of echo after it, whether the echo runs on in the person's stretch or not", async (t) => {
+  const said = ["There", " are", " none.", " Shall", " I", " press", " Add", " a", " lantern?"];
+  for (const inTheirs of [true, false]) {
+    const { host, agent, goesOn, person, over, lines } = await call(t);
+    person(HERS);
+    if (!inTheirs) over();
+    agent("m1", said[0]!);
+    host.his = true;
+    for (let at = 1; at < said.length; at += 1) {
+      person((inTheirs ? HERS + " " : "") + said.slice(0, at).join(""));
+      goesOn("m1", said[at]!);
+    }
+    person((inTheirs ? HERS + " " : "") + said.join(""));
+    over();
+    assert.deepEqual(lines(), [["person", HERS], ["agent", said.join("")], ["person", said.join("")]]);
+    // The next thing it says stands after that, and so does what comes back of it.
+    agent("m2", "Or not?");
+    person("Or not?");
+    assert.deepEqual(lines().slice(3), [["agent", "Or not?"], ["person", "Or not?"]]);
+    t.mock.timers.reset();
+  }
+});
+
+test("the person's own words still break the agent's line off", async (t) => {
+  const { host, agent, goesOn, person, lines } = await call(t);
+  agent("m1", "It places");
+  host.his = false;
+  person("No, wait");
+  goesOn("m1", " the order.");
+  assert.deepEqual(lines(), [["agent", "It places"], ["person", "No, wait"], ["agent", "the order."]]);
 });
 
 test("before the agent's line is there it is a stretch of its own in the person's line", async (t) => {
