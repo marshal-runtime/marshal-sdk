@@ -12,7 +12,7 @@ import { Reflex, type ReflexOptions } from "./reflex.js";
 import { TurnOver, type AskTurnOver } from "./turn-over.js";
 import type { Area, Mark, Spot } from "./driver.js";
 import type { LiveEvent, LiveTicket, Side, ToolCall, ToolResult } from "./wire.js";
-import { wordStarts } from "./words.js";
+import { afterWords, wordStarts } from "./words.js";
 
 export type CallPhase = "idle" | "connecting" | "live" | "reconnecting" | "ended" | "failed";
 
@@ -117,6 +117,12 @@ export interface LiveCallOptions {
   readonly onEvent?: (event: LiveEvent, from: "voice" | "ears" | "voice_unused") => void;
   /** The ears are up and are given this first: what the microphone took while they were not, some of which the voice model may have written down already. For a host that counts. */
   readonly onEarsGiven?: (kept: readonly { readonly at: number; readonly pcm: Int16Array }[]) => void;
+  /**
+   * Asked when the ears add words to a stretch of talk they are still writing: may these be the agent's own voice, come back through the speaker? Then they are a stretch of
+   * their own, here and in onEvent, and once a line of the agent's stands after the person's, a line of their own after it: his echo must not read as something the person
+   * said before he spoke. Without this, all of a stretch stays in the line it began in.
+   */
+  readonly comesBack?: () => boolean;
   /** The host's words around news from tellWhenQuiet; several that came meanwhile go as one. */
   readonly newsWords?: (news: readonly string[]) => string;
   /**
@@ -233,6 +239,7 @@ const EARS_KEPT_MS = 10_000;
 /** The voice model writes words down up to this long after they were said. */
 const MODEL_WRITES_LATE_MS = 3_000;
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+type WrittenDown = Extract<LiveEvent, { type: "transcript" | "transcript_end" }>;
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 /** A model's box, [top, left, bottom, right] from 0 to 1000, as shares of the view. */
 function areaOf(box: unknown): Area | undefined {
@@ -273,6 +280,8 @@ export class LiveCall {
   private forEars: { readonly at: number; readonly ms: number; readonly pcm: Int16Array }[] | undefined;
   /** Where on the screen the words the ears are writing down belong. */
   private caption: { id: string; line: string; before: string } | undefined;
+  /** The part of the ears' stretch under way (partsOf): the stretch it is of, its own id, what the parts before it say, and what it says; comesBack: it may be the agent's voice. */
+  private part = { of: "", id: "", before: "", text: "", comesBack: false };
   /** What the ears wrote last of the stretch of talk under way, and the longest they wrote of it. */
   private stretch = { id: "", words: 0, longest: "" };
   /** The voice model wrote down something of the person's on this line; and what it had missed before that was given to it. */
@@ -836,15 +845,7 @@ export class LiveCall {
           if (event.type === "moving") {
             ears.close();
             again();
-          } else if (event.type === "transcript" || event.type === "transcript_end") {
-            const more = event.type === "transcript" && this.saysMore(event.id, event.text);
-            if (more) this.tellEnd(true);
-            this.options.onEvent?.(event, "ears");
-            if (event.type === "transcript") {
-              this.hearing(event.id, event.text, !event.interim, more);
-              this.passOn(event.id, event.text, !event.interim);
-            }
-          }
+          } else if (event.type === "transcript" || event.type === "transcript_end") for (const part of this.partsOf(event)) this.fromEars(part);
         },
         onDrop: () => again(),
       });
@@ -865,6 +866,37 @@ export class LiveCall {
     this.forEars.push({ at: Date.now(), ms: (pcm.length / (this.ticket?.inputRate ?? 16_000)) * 1_000, pcm });
     let kept = this.forEars.reduce((total, block) => total + block.ms, 0);
     while (kept > EARS_KEPT_MS) kept -= this.forEars.shift()!.ms;
+  }
+
+  /** One event of the ears as events of the stretch's parts: words that may be the agent's own voice coming back do not go on in the person's (comesBack). */
+  private partsOf(event: WrittenDown): WrittenDown[] {
+    if (event.id !== this.part.of) this.part = { of: event.id, id: event.id, before: "", text: "", comesBack: false };
+    const { part } = this;
+    if (event.type === "transcript_end") return [{ ...event, id: part.id }];
+    const said = part.before ? afterWords(part.before, event.text) : event.text;
+    if (!said) return part.text ? [{ ...event, id: part.id, text: part.text }] : [];
+    const { lines } = this.current;
+    const maySplit = !part.comesBack || (this.caption?.id === part.id && lines[lines.length - 1]?.id !== this.caption.line);
+    const added = event.interim && maySplit && part.text ? afterWords(part.text, said) : "";
+    if (!added || wordStarts(said).length <= wordStarts(part.text).length || !this.options.comesBack?.()) {
+      part.text = said;
+      return [{ ...event, id: part.id, text: said }];
+    }
+    const ends: WrittenDown[] = [
+      { ...event, id: part.id, text: part.text, interim: false },
+      { type: "transcript_end", id: part.id, who: event.who },
+    ];
+    this.part = { of: part.of, id: `${part.id}+`, before: `${part.before} ${part.text}`.trim(), text: added, comesBack: true };
+    return [...ends, { ...event, id: this.part.id, text: added }];
+  }
+
+  private fromEars(event: WrittenDown): void {
+    const more = event.type === "transcript" && this.saysMore(event.id, event.text);
+    if (more) this.tellEnd(true);
+    this.options.onEvent?.(event, "ears");
+    if (event.type !== "transcript") return;
+    this.hearing(event.id, event.text, !event.interim, more);
+    this.passOn(event.id, event.text, !event.interim);
   }
 
   /** All that was heard so far of one stretch of talk; it replaces what was written for it before. */
