@@ -2,7 +2,7 @@
  * One open line to a Live model: the socket, what keeps it alive, how often a picture may go up, and how words reach a model that takes no text.
  * A call (call.ts) opens a new line when one drops.
  */
-import { cueSound, type Cue } from "./cue.js";
+import { CUE_WORDS, cueSound, type Cue } from "./cue.js";
 import { base64FromBytes, createSpeechGate } from "./pcm.js";
 import { createWire, type LiveEvent, type LiveTicket, type ToolResult } from "./wire.js";
 
@@ -97,6 +97,8 @@ const CUE_BLOCK = 640;
 const CUE_BLOCK_MS = 40;
 /** The model writes the cue down as the person's words; they are not. */
 const CUE_HEARD_LATE_MS = 1_500;
+/** Where the first so many words of a text end; its whole length when it has no more than those. */
+const endOfWords = (text: string, count: number): number => [...text.matchAll(/\S+/g)].slice(0, count).reduce((_, word) => word.index + word[0].length, 0);
 
 export function openLine(options: LineOptions): Promise<Line> {
   const now = options.now ?? Date.now;
@@ -124,7 +126,9 @@ export function openLine(options: LineOptions): Promise<Line> {
   let cueTimer: ReturnType<typeof setInterval> | undefined;
   let cueUntil = -Infinity;
   const theirs = new Set<string>();
-  const cues = new Set<string>();
+  /** The transcripts that began with a cue: how many words it has, what the model has written there so far, and whether the person's own words came after it. */
+  const cues = new Map<string, { words: number; written: string; past: boolean }>();
+  let cueWords = 0;
   let unshown: string[] = [];
 
   const fits = (raw: string): boolean => socket.messageMax === undefined || encoder.encode(raw).length <= socket.messageMax;
@@ -149,6 +153,7 @@ export function openLine(options: LineOptions): Promise<Line> {
   };
   const playCue = (cue: Cue) => {
     const sound = cueSound(cue);
+    cueWords = CUE_WORDS[cue];
     const heard = () => void (cueUntil = now() + (sound.length / CUE_BLOCK) * CUE_BLOCK_MS + CUE_HEARD_LATE_MS);
     // Words that come after a cue that never played are the person's own.
     if (socket.carriesSound) return void socket.play?.(sound).then((started) => (started ? heard() : undefined));
@@ -219,11 +224,27 @@ export function openLine(options: LineOptions): Promise<Line> {
     clearTimeout(noteTimer);
     clearInterval(cueTimer);
   };
-  /** The cue comes back as if the person had said it. */
-  const isCue = (event: LiveEvent): boolean => {
-    if ((event.type !== "transcript" && event.type !== "transcript_end") || event.who !== "person") return false;
-    if (!theirs.has(event.id) && !cues.has(event.id)) (now() < cueUntil ? cues : theirs).add(event.id);
-    return cues.has(event.id);
+  /**
+   * The cue comes back as if the person had said it: null. The model may write what the person says next in the same transcript (1 of 349 recorded calls,
+   * 2026-12-25): the words after the cue's own are theirs.
+   */
+  const withoutCue = (event: LiveEvent): LiveEvent | null => {
+    if ((event.type !== "transcript" && event.type !== "transcript_end") || event.who !== "person" || theirs.has(event.id)) return event;
+    let cue = cues.get(event.id);
+    if (!cue) {
+      if (now() >= cueUntil) {
+        theirs.add(event.id);
+        return event;
+      }
+      cues.set(event.id, (cue = { words: cueWords, written: "", past: false }));
+    }
+    if (event.type === "transcript_end") return cue.past ? event : null;
+    const written = cue.written + event.text;
+    const own = written.slice(Math.max(cue.written.length, endOfWords(written, cue.words)));
+    if (!event.interim) cue.written = written;
+    if (!own.trim()) return null;
+    cue.past = true;
+    return { ...event, text: own };
   };
 
   const line: Line = {
@@ -344,7 +365,8 @@ export function openLine(options: LineOptions): Promise<Line> {
           agentTalks = event.speaking;
           agentAt = now();
         }
-        if (!isCue(event)) options.onEvent(event);
+        const told = withoutCue(event);
+        if (told) options.onEvent(told);
       }
     };
   });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import { cueSound } from "../src/cue.js";
+import { CUE_WORDS, cueSound, type Cue } from "../src/cue.js";
 import { openLine, type LiveSocket } from "../src/line.js";
 import { bytesFromBase64 } from "../src/pcm.js";
 
@@ -245,3 +245,60 @@ test("what the person typed is asked for in words of its own, and news keeps the
   assert.deepEqual(await played("The person typed: how many?", { now: true }), { typed: true, news: false });
   assert.deepEqual(await played("The shop is read.", {}), { typed: false, news: true });
 });
+
+/** A line on which a cue has just been played; what the host is told of the person's words after it. */
+async function afterCue(t: TestContext, cue: Cue) {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"], now: 1_000_000 });
+  const heard: string[] = [];
+  const socket: LiveSocket = { readyState: 1, binaryType: "arraybuffer", onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} };
+  const opening = openLine({
+    ticket: { protocol: "interactions", model: "m", socketUrl: "wss://line.test", token: "t", interactionId: "i", inputRate: 16_000, outputRate: 24_000 },
+    createSocket: () => socket,
+    onEvent: (event) => void ((event.type === "transcript" || event.type === "transcript_end") && heard.push(event.type === "transcript" ? event.text : "end")),
+    onDrop() {},
+    drawNote: () => "card",
+  });
+  const receive = (message: Record<string, unknown>) => socket.onmessage?.({ data: JSON.stringify(message) } as MessageEvent);
+  socket.onopen?.({} as Event);
+  receive({ event_type: "interaction.connected" });
+  const line = await opening;
+  const pass = async (ms: number) => {
+    for (let at = 0; at < ms; at += 40) {
+      await Promise.resolve();
+      t.mock.timers.tick(40);
+    }
+  };
+  line.tell("A card.", cue === "typed" ? { now: true } : cue === "said" ? { missed: { still: () => true, gone() {} } } : {});
+  await pass(cue === "said" ? 1_400 : 400);
+  const writes = (id: string, ...parts: string[]) => {
+    receive({ event_type: "output.transcript.start", transcript_id: id, source: "user" });
+    for (const text of parts) receive({ event_type: "output.transcript.delta", transcript_id: id, text });
+    receive({ event_type: "output.transcript.stop", transcript_id: id });
+  };
+  return { heard, writes, pass };
+}
+
+test("what the person says after a cue in the same transcript is theirs, without the cue's words", async (t) => {
+  const { heard, writes } = await afterCue(t, "news");
+  // As it came on a real call (2026-12-25), where the whole sentence was dropped with the cue.
+  writes("p1", " New", " card.", " Go", " ahead.", " This", " list", " go", " before", " my", " next", " meeting,", " so", " please", " press the", " Add");
+  assert.equal(heard.slice(0, -1).join(""), " This list go before my next meeting, so please press the Add");
+  assert.equal(heard.at(-1), "end");
+});
+
+test("a piece that holds the end of the cue and the person's first words is cut between them", async (t) => {
+  const { heard, writes } = await afterCue(t, "news");
+  writes("p1", " New card. Go ah", "ead. This list", " now");
+  assert.deepEqual(heard, [" This list", " now", "end"]);
+});
+
+for (const [cue, written] of [["news", "New card. Go ahead."], ["typed", "Please answer what I just typed."], ["said", "Please answer what I just said."], ["said", "just said..."]] as const)
+  test(`a cue that comes back by itself is nobody's words: "${written}"`, async (t) => {
+    if (written.startsWith("Please") || cue === "news") assert.equal(written.split(" ").length, CUE_WORDS[cue]);
+    const { heard, writes, pass } = await afterCue(t, cue);
+    writes("p1", ...written.split(/(?= )/));
+    assert.deepEqual(heard, []);
+    await pass(5_000);
+    writes("p2", "What sold best?");
+    assert.deepEqual(heard, ["What sold best?", "end"], "the person's next transcript is whole");
+  });

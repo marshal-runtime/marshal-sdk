@@ -36,6 +36,8 @@ const decoded = new Map<string, Int16Array>();
 /** What the card holds: something new, what the person typed, or what they said and the voice model missed. */
 export type Cue = "news" | "typed" | "said";
 const CLIPS: Readonly<Record<Cue, string>> = { news: NEWS_CLIP, typed: TYPED_CLIP, said: SAID_CLIP };
+/** How many words each clip says. In 349 recorded calls the voice model wrote a cue down in this many or fewer, never more (2026-12-25). */
+export const CUE_WORDS: Readonly<Record<Cue, number>> = { news: 4, typed: 6, said: 6 };
 
 /** The cue for a card as 16 kHz mono PCM. */
 export function cueSound(cue: Cue = "news"): Int16Array {
