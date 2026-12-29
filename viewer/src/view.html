@@ -299,7 +299,7 @@
     $("runs-heading").textContent = "Runs · " + (host().name || state.hostId);
     if (host().kind === "link" && host().status !== "online") return box.replaceChildren(el("div", { class: "empty" }, "This host is offline: " + (host().message || "unreachable") + "."));
     if (host().mode === "cloud") return renderCloudRuns(box);
-    if (!state.runs.length) return box.replaceChildren(el("div", { class: "empty" }, "No runs on this host."));
+    if (!state.runs.length) return box.replaceChildren(el("div", { class: "empty" }, state.noRuns || "No runs on this host."));
     box.replaceChildren(...state.runs.map((run) =>
       el("button", { class: "item", type: "button", "aria-current": run.runId === state.runId, onclick: () => openRun(run.runId) },
         el("div", { class: "title" }, String(run.firstTitle || "").replace(/ · .*$/, "") + " · " + shortId(run.runId), run.running ? el("span", { class: "dot pulse", title: "running" }) : null),
@@ -371,6 +371,7 @@
     try {
       const out = await call("sdksessions.runs", { hostId });
       state.runs = out.runs || [];
+      state.noRuns = (out.problems || []).map((problem) => problem.message).join(" ");
       if (host().mode === "cloud") state.cloudRuns = ((await call("sdksessions.cloudRuns", { hostId })) || {}).runs || [];
       renderRuns();
       if (!keep) { renderSessions(); renderDetail(); }
@@ -974,6 +975,7 @@
       await loadHosts();
       const out = await call("sdksessions.runs", { hostId: state.hostId });
       state.runs = out.runs || [];
+      state.noRuns = (out.problems || []).map((problem) => problem.message).join(" ");
       renderRuns();
       if (state.runId && !state.hits) await loadSessions();
     } catch {}

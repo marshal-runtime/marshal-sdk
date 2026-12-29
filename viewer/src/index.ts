@@ -385,6 +385,10 @@ export function createExtension(context: Context) {
         const runs: Row[] = [];
         const problems: Row[] = [];
         for (const host of hosts) {
+          if (inCloud() && host.summary.id === LOCAL_HOST_ID) {
+            problems.push({ hostId: LOCAL_HOST_ID, message: "Runs kept in folders on the Mac are not copied to the cloud; they open there." });
+            continue;
+          }
           try {
             for (const run of await host.runs()) runs.push({ ...run, hostId: host.summary.id });
           } catch (error) {
