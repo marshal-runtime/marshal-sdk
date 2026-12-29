@@ -48,6 +48,6 @@ host publishes to the records bucket; the `label` filter on that index is in rev
 
 On a phone, or with the Mac off, Marshal runs this extension in the person's cloud app host, which has none of the Mac's folders or logins.
 
-- **Runs on the Mac** (the local host and the procedure records): when a list opens on the Mac, the files the viewer shows (session indexes, transcripts, events, decisions, page and run records) are copied into a private organization room, and the cloud puts them back at the same `~` paths. Workspace, output and data files stay on the Mac. So do tokens and linked hosts: only the settings `roots`, `pullRoot`, `cloud`, `procedures` and `person` are copied. `cloudCopy` in `sdksessions.hosts` and `sdksessions.procedures` says when the copy was last current.
+- **Runs on the Mac** (the local host and local procedure records) hold brands' pages and conversations and are not copied: they open on the Mac. When a list opens there, only the settings `roots`, `pullRoot`, `cloud`, `procedures` and `person`, and the lists of cloud runs it found, go into a private organization room for the cloud. Tokens and linked hosts never do. `cloudCopy` in `sdksessions.hosts` and `sdksessions.procedures` says when the copy was last current.
 - **Cloud runs**: read through the person's organization (zyg-agents `docs/org-broker.md`, `/v1/broker/sdk-runs`), for its admins. Only a run's sessions and page records are fetched; a page's pictures come when it is opened.
 - Pushing, publishing and anything else that writes to the bucket says that it works on the Mac.

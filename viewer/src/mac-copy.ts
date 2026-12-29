@@ -1,13 +1,12 @@
-// What the viewer reads from folders on the Mac (its local runs, the procedure records, which clouds it lists) kept as a copy in
-// a private organization room, and put back at the same ~ paths in the cloud app host, whose home is the person's own. So the
-// folder host reads the copy as it reads the Mac. The Mac's files are only read. Tokens and linked hosts are never copied.
+// The viewer's settings on the Mac (which clouds and buckets it lists, and the runs it found there) kept as a copy in a private
+// organization room for the cloud app host, which has none. Runs kept in folders on the Mac hold brands' pages and conversations:
+// they are not copied and open there. Tokens and linked hosts are never copied either.
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { configuredProcedures } from "./procedures";
-import { expandHome, findStores, runFolderOf } from "./store";
+import { expandHome } from "./store";
 
 type Row = Record<string, any>;
 interface Rooms {
@@ -19,7 +18,7 @@ const ROOM_KIND = `@omer/marshal-sdk-sessions/${KIND}`;
 const WORKSPACE = "ws:zyg";
 const SETTINGS = "settings";
 const ARRIVAL_MS = 15_000;
-const NOT_COPIED = "The Mac has not copied its runs yet: open SDK sessions there once.";
+const NOT_COPIED = "The Mac has not copied its settings yet: open SDK sessions there once.";
 /** The settings the cloud needs; hosts (their tokens), the review API and the cache folder stay on the Mac. */
 const COPIED_SETTINGS = ["roots", "pullRoot", "cloud", "procedures", "person"];
 
@@ -31,25 +30,11 @@ interface Part {
 }
 
 const tilde = (file: string): string => (file.startsWith(os.homedir() + path.sep) ? `~${file.slice(os.homedir().length)}` : file);
-const under = (folder: string, keep: (relative: string) => boolean): string[] => {
-  if (!fs.existsSync(folder)) return [];
-  return (fs.readdirSync(folder, { recursive: true }) as string[]).filter(keep).map((relative) => path.join(folder, relative)).filter((file) => fs.statSync(file).isFile());
-};
 
-function partsOf(configuration: Row | undefined, roots: readonly string[], pullRoot: string): Part[] {
+function partsOf(configuration: Row | undefined, pullRoot: string): Part[] {
   const settings = Object.fromEntries(COPIED_SETTINGS.filter((key) => configuration?.[key] !== undefined).map((key) => [key, configuration![key]]));
   const pulled = expandHome(pullRoot);
-  const parts: Part[] = [{ name: SETTINGS, text: JSON.stringify(settings), files: fs.existsSync(pulled) ? fs.readdirSync(pulled).filter((name) => /^cloud-(discovered-.*|links)\.json$/.test(name)).map((name) => path.join(pulled, name)) : [] }];
-  for (const store of findStores(roots)) {
-    const pages = ["data", "page-studio"].flatMap((folder) => under(path.join(runFolderOf(store), folder, "pages"), (name) => name.endsWith(".json")));
-    parts.push({ name: tilde(store), files: [...under(store, (name) => /(^|\/)(index\.json|decisions\.jsonl|transcript\.jsonl|events\.jsonl)$/.test(name)), ...pages] });
-  }
-  const sources = new Set(configuredProcedures(configuration).flatMap((group) => group.sources).filter((source) => !source.startsWith("gs://")));
-  for (const source of sources) {
-    const files = under(path.join(expandHome(source), "runs"), (name) => /(^|\/)summary\.json$|\/sessions\/[^/]+\.jsonl$/.test(name));
-    if (files.length) parts.push({ name: tilde(expandHome(source)), files });
-  }
-  return parts;
+  return [{ name: SETTINGS, text: JSON.stringify(settings), files: fs.existsSync(pulled) ? fs.readdirSync(pulled).filter((name) => /^cloud-(discovered-.*|links)\.json$/.test(name)).map((name) => path.join(pulled, name)) : [] }];
 }
 
 const versionOf = ({ files, text }: Part): string => {
@@ -85,9 +70,9 @@ async function openRoom(rooms: ReturnType<typeof roomsOf>): Promise<{ roomId: st
 
 const copied = new Map<string, string>();
 /** On the Mac: copies what changed since the last copy. Says when the copy was current, or why it is not; the Mac's own screens do not depend on it. */
-export async function copyToRoom(context: Rooms & { configuration?: Row }, invocation: unknown, roots: readonly string[], pullRoot: string): Promise<{ currentAt: string } | { error: string }> {
+export async function copyToRoom(context: Rooms & { configuration?: Row }, invocation: unknown, pullRoot: string): Promise<{ currentAt: string } | { error: string }> {
   try {
-    const parts = partsOf(context.configuration, roots, pullRoot).map((part) => ({ ...part, version: versionOf(part) }));
+    const parts = partsOf(context.configuration, pullRoot).map((part) => ({ ...part, version: versionOf(part) }));
     const gone = [...copied.keys()].filter((name) => !parts.some((part) => part.name === name));
     if (gone.length || parts.some((part) => copied.get(part.name) !== part.version)) {
       const rooms = roomsOf(context, invocation);

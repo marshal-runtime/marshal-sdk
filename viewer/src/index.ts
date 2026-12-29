@@ -204,7 +204,7 @@ export function createExtension(context: Context) {
     const configured = (configuration?.cloudCache ?? {}) as Row;
     return new CloudCache(typeof configured.dir === "string" && configured.dir ? expandHome(configured.dir) : defaultCacheRoot(), typeof configured.capMB === "number" && configured.capMB > 0 ? configured.capMB * 1024 ** 2 : DEFAULT_CAP_BYTES);
   };
-  // The cloud app host has no settings or folders of its own: both come from the Mac's copy.
+  // The cloud app host has no settings of its own: they come from the Mac's copy.
   const fromMac = async (invocation: unknown): Promise<void> => {
     const settings = await restoreFromRoom(context, invocation);
     if (settings === configuration) return;
@@ -214,7 +214,7 @@ export function createExtension(context: Context) {
     cloudHosts = undefined;
   };
   /** On the Mac, keeps the cloud's copy current when a list opens; `cloudCopy` says since when, or why it is not. */
-  const cloudCopy = async (invocation: unknown): Promise<Row> => (inCloud() ? {} : { cloudCopy: await copyToRoom(context, invocation, configuredRoots({}), pullRoot()) });
+  const cloudCopy = async (invocation: unknown): Promise<Row> => (inCloud() ? {} : { cloudCopy: await copyToRoom(context, invocation, pullRoot()) });
   const pullRoot = () => (typeof configuration?.pullRoot === "string" ? configuration.pullRoot : PULL_ROOT);
   /** Who answers from this Marshal: configuration.person {name, personId}, else this Mac's user name. */
   const person = (): { name?: string; personId?: string } => {
