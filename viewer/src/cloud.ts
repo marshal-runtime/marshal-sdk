@@ -21,7 +21,9 @@ import { pathToFileURL } from "url";
 import { finishPage } from "./page-finish";
 import { commitPageVersion, extendRunJson, type ArtifactRef, type NewPicture } from "./artifacts";
 import { gcloud, gcsCat, gcsGlob, gcsRead, gcsWrite, PreconditionFailed, pool } from "./gcs";
+import { inCloud } from "./org";
 import { folderHost, type Host } from "./hosts";
+import { findStores, uniqueSessions } from "./store";
 import { notesOf, reviewRunId, syncReviewComments, type ReviewApiConfig, type ReviewSync } from "./review";
 
 type Row = Record<string, any>;
@@ -144,6 +146,55 @@ async function readJson(uri: string): Promise<Row | undefined> {
   }
 }
 
+// In the cloud app host a run's state is not mirrored whole (100-300 MB of pictures and tool files): only what the viewer shows
+// as text, its sessions and page records. Every read goes through the organization, which counts calls.
+const SESSION_STORES = ["host/sessions", "state/sessions"];
+const PAGE_RECORDS = ["page-studio/pages", "data/pages"];
+const READS_AT_ONCE = 200;
+
+async function mirror(state: string, cacheDir: string, names: readonly string[]): Promise<void> {
+  await pool(names.filter((name) => !name.split("/").includes("..")), READS_AT_ONCE, async (name) => {
+    const read = await gcsRead(`${state}/${name}`);
+    if (!read) return;
+    const file = path.join(cacheDir, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, read.data);
+  });
+}
+
+const LIBRARIES = ["page-studio/library", "data/library"];
+const PICTURE = /\/library\/[^/]+\/pictures\/[^/]+$/;
+
+/** A run's sessions with their events, and its page records. Its library pictures are only noted (as empty files, so a page counts them); `mirrorPictures` brings those a page shows. */
+async function mirrorRun(state: string, cacheDir: string): Promise<void> {
+  const found = await Promise.all([...SESSION_STORES, ...PAGE_RECORDS, ...LIBRARIES].map((folder) => gcsGlob(`${state}/${folder}/**/*`)));
+  const names = found.flat().map((uri) => uri.slice(state.length + 1)).filter((name) => !name.split("/").includes(".."));
+  for (const file of names.filter((name) => PICTURE.test(name)).map((name) => path.join(cacheDir, name))) {
+    if (fs.existsSync(file)) continue;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "");
+  }
+  await mirror(state, cacheDir, names.filter((name) => !PICTURE.test(name)));
+}
+
+/** The library pictures one page names, before the page is brought into an editor. */
+async function mirrorPictures(state: string, cacheDir: string, studioDir: string, pageId: string): Promise<void> {
+  const page = fs.readFileSync(path.join(studioDir, "pages", `${pageId}.json`), "utf8");
+  const files = (fs.readdirSync(path.join(studioDir, "library"), { recursive: true }) as string[]).map((name) => path.join(studioDir, "library", name));
+  await mirror(state, cacheDir, files.filter((file) => PICTURE.test(file) && page.includes(path.basename(file))).map((file) => path.relative(cacheDir, file)));
+}
+
+/** What lists and searches need of a run: its session index, decisions and transcripts. */
+async function mirrorTranscripts(state: string, cacheDir: string): Promise<void> {
+  await mirror(state, cacheDir, SESSION_STORES.flatMap((store) => [`${store}/index.json`, `${store}/decisions.jsonl`]));
+  for (const store of SESSION_STORES) {
+    const file = path.join(cacheDir, store, "index.json");
+    if (!fs.existsSync(file)) continue;
+    const sessions = JSON.parse(fs.readFileSync(file, "utf8")) as Row[];
+    await mirror(state, cacheDir, sessions.map((session) => `${store}/${session.id}/transcript.jsonl`));
+  }
+}
+
 /** A cloud host: the folder host over a local mirror of each run's marshal-state, plus the cloud's own run list. */
 export function cloudHost(config: CloudHostConfig, pullRoot: string, discover: () => Promise<string[]> = async () => []): Host & {
   cloudRuns(refresh?: boolean): Promise<CloudRun[]>;
@@ -244,6 +295,8 @@ export function cloudHost(config: CloudHostConfig, pullRoot: string, discover: (
     return listing;
   };
 
+  const markCopy = (root: string, cacheDir: string): void => fs.writeFileSync(path.join(cacheDir, ".cloud.json"), JSON.stringify({ hostId: config.id, outputRoot: root, syncedAt: new Date().toISOString() }));
+
   /** Mirrors one run's Marshal state into the cache (once per SYNC_EVERY_MS unless forced). */
   const pull = async (root: string, force = false): Promise<void> => {
     const at = pulled.get(root);
@@ -253,8 +306,9 @@ export function cloudHost(config: CloudHostConfig, pullRoot: string, discover: (
     const job = (async () => {
       const cacheDir = path.join(cacheRoot, safe(root));
       fs.mkdirSync(cacheDir, { recursive: true });
-      await gcloud(["storage", "rsync", "-r", stateOf(root), cacheDir], { timeoutMs: 300_000 });
-      fs.writeFileSync(path.join(cacheDir, ".cloud.json"), JSON.stringify({ hostId: config.id, outputRoot: root, syncedAt: new Date().toISOString() }));
+      if (inCloud()) await mirrorRun(stateOf(root), cacheDir);
+      else await gcloud(["storage", "rsync", "-r", stateOf(root), cacheDir], { timeoutMs: 300_000 });
+      markCopy(root, cacheDir);
       pulled.set(root, Date.now());
       const entry = listed.find((candidate) => candidate.outputRoot === root);
       if (entry) entry.cacheDir = cacheDir;
@@ -265,8 +319,20 @@ export function cloudHost(config: CloudHostConfig, pullRoot: string, discover: (
     return job;
   };
 
+  let transcriptsAt = 0;
   const pullAll = async (force = false): Promise<void> => {
     const runs = (await list()).filter((run) => run.marshal);
+    if (inCloud()) {
+      if (!force && Date.now() - transcriptsAt < SYNC_EVERY_MS) return;
+      await pool(runs, MAX_RUNS, async ({ outputRoot }) => {
+        const cacheDir = path.join(cacheRoot, safe(outputRoot));
+        fs.mkdirSync(cacheDir, { recursive: true });
+        await mirrorTranscripts(stateOf(outputRoot), cacheDir);
+        markCopy(outputRoot, cacheDir);
+      });
+      transcriptsAt = Date.now();
+      return;
+    }
     await pool(runs, 4, (run) => pull(run.outputRoot, force).catch(() => undefined));
   };
 
@@ -298,6 +364,10 @@ export function cloudHost(config: CloudHostConfig, pullRoot: string, discover: (
   /** A session id alone does not name its run: look in what is pulled, then pull the rest. */
   const pullForSession = async (sessionId: string): Promise<void> => {
     if (!(await local().session(sessionId))) await pullAll();
+    // In the cloud the runs' copies hold no events until a session of theirs is opened.
+    const row = inCloud() ? uniqueSessions(findStores([cacheRoot])).find(({ session }) => session.id === sessionId) : undefined;
+    const root = row ? rootOfStore(row.store) : undefined;
+    if (root) await pull(root);
   };
   const host: Host = {
     ...base,
@@ -327,7 +397,7 @@ export function cloudHost(config: CloudHostConfig, pullRoot: string, discover: (
       await pullForSession(sessionId);
       const row = await local().session(sessionId);
       const root = row ? rootOfStore(String((row as Row).store ?? "")) : undefined;
-      if (root) await pull(root, true).catch(() => undefined);
+      if (root && !inCloud()) await pull(root, true).catch(() => undefined);
       return local().watch(sessionId, { ...options, waitMs: Math.min(options.waitMs, 2_000) });
     },
     async telemetry(target) {
@@ -378,6 +448,7 @@ export function cloudHost(config: CloudHostConfig, pullRoot: string, discover: (
       await pullFor(runId);
       const folder = await local().pageFolder(pageId, runId, cacheRoot);
       const root = runId ? await rootOfRunId(runId) : undefined;
+      if (inCloud() && root) await mirrorPictures(stateOf(root), path.join(cacheRoot, safe(root)), folder.dataDir, pageId);
       return { ...folder, origin: `cloud ${config.id}${root ? ` ${root.replace(/^gs:\/\//, "")}` : ""}` };
     },
     async send() {

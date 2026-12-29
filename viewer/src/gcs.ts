@@ -6,7 +6,10 @@ import https from "https";
 import os from "os";
 import path from "path";
 
+import { inCloud, orgList, orgObject } from "./org";
+
 export function gcloud(args: string[], options: { timeoutMs?: number; input?: string } = {}): Promise<string> {
+  if (inCloud()) return Promise.reject(new Error("This works on the Mac: it writes to or copies from the runs' bucket with gcloud."));
   return new Promise((resolve, reject) => {
     const child = execFile(
       process.env.MARSHAL_SDK_GCLOUD || "gcloud",
@@ -64,8 +67,16 @@ export async function restGet(url: string): Promise<Buffer> {
 /** An object's text. Rejects when it does not exist. */
 export async function gcsCat(uri: string): Promise<string> {
   if (!useRest()) return gcloud(["storage", "cat", uri], { timeoutMs: 30_000 });
+  return (await getObject(uri)).body.toString("utf8");
+}
+
+/** An object's bytes and headers: with this Mac's login, or in the cloud through the person's organization. */
+async function getObject(uri: string): Promise<{ body: Buffer; headers: Record<string, string | string[] | undefined> }> {
   const { bucket, object } = splitUri(uri);
-  return (await restGet(`https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(bucket)}/o/${encodeURIComponent(object)}?alt=media`)).toString("utf8");
+  if (!inCloud()) return restGetFull(`https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(bucket)}/o/${encodeURIComponent(object)}?alt=media`);
+  const found = await orgObject(object);
+  if (!found) throw new Error(`gcs 404: ${uri}`);
+  return { body: found.data, headers: { "x-goog-generation": found.generation } };
 }
 
 export const globRegExp = (pattern: string) => new RegExp("^" + pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*\*\//g, "(?:.{0,}/)?").replace(/\*/g, "[^/]*") + "$");
@@ -83,6 +94,7 @@ export async function gcsGlob(pattern: string): Promise<string[]> {
   const star = pattern.indexOf("*");
   const { bucket, object } = splitUri(star < 0 ? pattern : pattern.slice(0, star));
   const re = globRegExp(pattern);
+  if (inCloud()) return (await orgList(object)).map((item) => `gs://${bucket}/${item.name}`).filter((uri) => re.test(uri));
   const hits: string[] = [];
   let pageToken = "";
   do {
@@ -168,8 +180,7 @@ export async function gcsRead(uri: string): Promise<ObjectRead | undefined> {
         fs.rmSync(file, { force: true });
       }
     }
-    const { bucket, object } = splitUri(uri);
-    const { body, headers } = await restGetFull(`https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(bucket)}/o/${encodeURIComponent(object)}?alt=media`);
+    const { body, headers } = await getObject(uri);
     return { data: body, generation: String(headers["x-goog-generation"] ?? "") };
   } catch (error) {
     if (missing(error)) return undefined;
@@ -181,6 +192,7 @@ export async function gcsRead(uri: string): Promise<ObjectRead | undefined> {
 export async function gcsList(prefix: string): Promise<{ uri: string; size?: number }[]> {
   if (!useRest()) return (await gcsGlob(`${prefix.replace(/\/+$/, "")}/*`)).map((uri) => ({ uri }));
   const { bucket, object } = splitUri(`${prefix.replace(/\/+$/, "")}/`);
+  if (inCloud()) return (await orgList(object, "/")).filter((item) => item.name !== object).map((item) => ({ uri: `gs://${bucket}/${item.name}`, size: item.size }));
   const out: { uri: string; size?: number }[] = [];
   let pageToken = "";
   do {
@@ -233,9 +245,7 @@ export async function gcsDownload(uri: string, file: string): Promise<number> {
   try {
     if (!useRest()) await gcloud(["storage", "cp", uri, partial], { timeoutMs: 300_000 });
     else {
-      const { bucket, object } = splitUri(uri);
-      const { body } = await restGetFull(`https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(bucket)}/o/${encodeURIComponent(object)}?alt=media`);
-      fs.writeFileSync(partial, body);
+      fs.writeFileSync(partial, (await getObject(uri)).body);
     }
     fs.renameSync(partial, file);
     return fs.statSync(file).size;
