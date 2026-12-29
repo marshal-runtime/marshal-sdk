@@ -22,6 +22,7 @@ async function ask<T>(path: string, body?: unknown): Promise<T> {
   const response = await orgFetch(`/v1/broker/sdk-runs/${path}`, body === undefined ? undefined : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   if (response.status === 200) return JSON.parse(response.body) as T;
   const error = String((JSON.parse(response.body) as { error?: string }).error ?? "no reason");
+  if (response.status === 503) throw new Error("The cloud runs are not available from the cloud yet. They open in Marshal on the Mac.");
   throw new Error(error === "not-allowed" ? "Your organization opens the cloud runs only to its admins." : `your organization answered ${response.status} (${error})`);
 }
 
