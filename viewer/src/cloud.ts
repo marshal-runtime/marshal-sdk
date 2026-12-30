@@ -373,8 +373,9 @@ export function cloudHost(config: CloudHostConfig, pullRoot: string, discover: (
     ...base,
     summary: { id: config.id, name: config.name ?? `Cloud (${config.uri.replace(/^gs:\/\//, "")})`, kind: "folder", roots: [cacheRoot], url: config.uri },
     async info() {
-      const runs = await list().catch(() => listed);
-      return { status: "cloud", mode: "cloud", uri: config.uri, cache: cacheRoot, runs: runs.length, marshalRuns: runs.filter((run) => run.marshal).length, pulled: pulled.size, files: ["workspace", "output", "data"] };
+      let message: string | undefined;
+      const runs = await list().catch((error: Error) => { message = error.message; return listed; });
+      return { ...(message ? { message } : {}), status: "cloud", mode: "cloud", uri: config.uri, cache: cacheRoot, runs: runs.length, marshalRuns: runs.filter((run) => run.marshal).length, pulled: pulled.size, files: ["workspace", "output", "data"] };
     },
     async runs() {
       await pullAll();
