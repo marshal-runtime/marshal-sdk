@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "identity": "@omer/marshal-sdk-sessions",
-  "version": "0.3.31",
+  "version": "0.3.32",
   "displayName": "SDK sessions",
   "agentGuidance": {
     "purpose": "Runs of headless Marshal hosts (marshal-sdk) on this Mac or linked over the SDK link: runs, sessions, live transcripts, telemetry, files; send messages and pull data.",
@@ -12,7 +12,22 @@
   "entrypoint": "dist/runtime.cjs",
   "moduleFormat": "commonjs-bundle-v1",
   "contributes": {
-    "capabilities": []
+    "capabilities": [],
+    "rooms": [
+      {
+        "kind": "mac-copy",
+        "schemaVersion": 1,
+        "records": {
+          "part": {
+            "fields": {
+              "name": "value",
+              "version": "value",
+              "content": "file"
+            }
+          }
+        }
+      }
+    ]
   },
   "docs": {
     "readme": "README.md"

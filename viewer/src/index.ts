@@ -13,6 +13,8 @@ import { CloudCache, defaultCacheRoot, DEFAULT_CAP_BYTES } from "./cache";
 import { filterRows, openPage, pageRows } from "./cloud-pages";
 import { cloudHost, configuredClouds, rootOfState, consoleUrl, listEdits, previewHtml, publishToCloud, pushToCloud, readLinks, readRunJson, stateOf, writeLink } from "./cloud";
 import { gcsRead } from "./gcs";
+import { copyToRoom, restoreFromRoom } from "./mac-copy";
+import { connectOrg, inCloud } from "./org";
 import { configuredLinks, folderHost, linkedHost, linkProblem, LOCAL_HOST_ID, type Host } from "./hosts";
 import { expandHome } from "./store";
 
@@ -62,6 +64,7 @@ const roots: JsonSchema = { type: "array", items: str, description: "Folders for
 
 interface Context {
   configuration: Row;
+  services?: { tryGet<T>(token: symbol): T | undefined };
   execute?: (request: Row, invocation: unknown) => Promise<{ status: string; error?: { code?: string; message?: string }; result?: { output?: any } }>;
 }
 
@@ -75,18 +78,20 @@ interface Capability {
 }
 
 export function createExtension(context: Context) {
+  connectOrg(context.services);
+  let configuration: Row | undefined = context.configuration;
   const configuredRoots = (input: Row): string[] => {
     const pick = (value: unknown) => (Array.isArray(value) ? value.filter((root): root is string => typeof root === "string") : []);
     const fromInput = pick(input.roots);
     if (fromInput.length) return fromInput;
-    const fromConfig = pick(context.configuration?.roots);
+    const fromConfig = pick(configuration?.roots);
     if (fromConfig.length) return fromConfig;
     const fromEnv = (process.env.MARSHAL_SDK_SESSION_ROOTS ?? "").split(":").filter(Boolean);
     return fromEnv.length ? fromEnv : DEFAULT_ROOTS;
   };
-  const links = configuredLinks(context.configuration);
+  let links = configuredLinks(configuration);
   const linked = new Map(links.hosts.map((config) => [config.id, linkedHost(config)]));
-  const clouds = configuredClouds(context.configuration);
+  let clouds = configuredClouds(configuration);
   let cloudHosts: Map<string, ReturnType<typeof cloudHost>> | undefined;
   // Agent-sandbox runs announce themselves in the org's session index ("agent-sandbox run <id> · state <gs://…>"); every linked
   // kit host that searches it adds those runs' output roots to the cloud hosts' listing.
@@ -196,13 +201,24 @@ export function createExtension(context: Context) {
   };
 
   const cloudCache = () => {
-    const configured = (context.configuration?.cloudCache ?? {}) as Row;
+    const configured = (configuration?.cloudCache ?? {}) as Row;
     return new CloudCache(typeof configured.dir === "string" && configured.dir ? expandHome(configured.dir) : defaultCacheRoot(), typeof configured.capMB === "number" && configured.capMB > 0 ? configured.capMB * 1024 ** 2 : DEFAULT_CAP_BYTES);
   };
-  const pullRoot = () => (typeof context.configuration?.pullRoot === "string" ? context.configuration.pullRoot : PULL_ROOT);
+  // The cloud app host has no settings of its own: they come from the Mac's copy.
+  const fromMac = async (invocation: unknown): Promise<void> => {
+    const settings = await restoreFromRoom(context, invocation);
+    if (settings === configuration) return;
+    configuration = settings;
+    links = configuredLinks(settings);
+    clouds = configuredClouds(settings);
+    cloudHosts = undefined;
+  };
+  /** On the Mac, keeps the cloud's copy current when a list opens; `cloudCopy` says since when, or why it is not. */
+  const cloudCopy = async (invocation: unknown): Promise<Row> => (inCloud() ? {} : { cloudCopy: await copyToRoom(context, invocation, pullRoot()) });
+  const pullRoot = () => (typeof configuration?.pullRoot === "string" ? configuration.pullRoot : PULL_ROOT);
   /** Who answers from this Marshal: configuration.person {name, personId}, else this Mac's user name. */
   const person = (): { name?: string; personId?: string } => {
-    const configured = (context.configuration?.person ?? {}) as Row;
+    const configured = (configuration?.person ?? {}) as Row;
     const name = typeof configured.name === "string" && configured.name ? configured.name : os.userInfo().username;
     return { name, ...(typeof configured.personId === "string" && configured.personId ? { personId: configured.personId } : {}) };
   };
@@ -234,7 +250,7 @@ export function createExtension(context: Context) {
   // What sdksessions.openProcedures last asked the tab to show first (filters and a run); every mount of the tab starts there.
   let procedureFocus: Row | null = null;
   const procedureGroup = (id: unknown) => {
-    const groups = configuredProcedures(context.configuration);
+    const groups = configuredProcedures(configuration);
     const group = groups.find((entry) => entry.id === (typeof id === "string" && id ? id : groups[0]!.id));
     if (!group) throw new Error(`No procedure group ${String(id)}.`);
     return group;
@@ -247,8 +263,9 @@ export function createExtension(context: Context) {
         "Runs of a service's procedure group (Marley: marley-chat, marley-task, marley-routine) from its run records, kept apart from the chat list. Rows only (ids, labels, status, cost): filter by workflow, brand and env (local, staging, production); days looks back (default 7). Never downloads a transcript.",
       input: obj({ procedureId: str, workflow: str, brand: str, env: { type: "string", enum: ["local", "staging", "production"] }, days: int(1, 31), initial: bool }),
       read: true,
-      handler: async (input) => {
-        const groups = configuredProcedures(context.configuration).map((group) => ({ id: group.id, name: group.name, prefix: group.prefix, sources: group.sources.length }));
+      handler: async (input, invocation) => {
+        const copy = await cloudCopy(invocation);
+        const groups = configuredProcedures(configuration).map((group) => ({ id: group.id, name: group.name, prefix: group.prefix, sources: group.sources.length }));
         const listing = await listProcedureRuns(procedureGroup(input.procedureId), {
           ...(typeof input.workflow === "string" && input.workflow ? { workflow: input.workflow } : {}),
           ...(typeof input.brand === "string" && input.brand ? { brand: input.brand } : {}),
@@ -256,7 +273,7 @@ export function createExtension(context: Context) {
           ...(typeof input.days === "number" ? { days: input.days } : {}),
         });
         const focus = input.initial === true ? procedureFocus : null;
-        return { groups, ...listing, ...(focus ? { focus } : {}) };
+        return { groups, ...listing, ...(focus ? { focus } : {}), ...copy };
       },
     },
     {
@@ -347,14 +364,14 @@ export function createExtension(context: Context) {
         "Hosts this viewer reads: local (session stores in folders on this Mac) and every linked host (a marshal-sdk serving the link): online or not, live or store-only, SDK version, extensions, capability names, file roots, runs. Tokens show only their last four characters.",
       input: obj({ roots }),
       read: true,
-      handler: async (input) => {
+      handler: async (input, invocation) => {
         const hosts = await Promise.all(
           allHosts(input).map(async (host) => {
             const info = await host.info();
             return { ...host.summary, ...info, ...(info.host ? { remote: info.host } : {}), host: undefined };
           }),
         );
-        return { hosts, focus, problems: links.problems, howToAdd: HOW_TO_ADD };
+        return { hosts, focus, problems: links.problems, howToAdd: HOW_TO_ADD, ...(await cloudCopy(invocation)) };
       },
     },
     {
@@ -368,6 +385,10 @@ export function createExtension(context: Context) {
         const runs: Row[] = [];
         const problems: Row[] = [];
         for (const host of hosts) {
+          if (inCloud() && host.summary.id === LOCAL_HOST_ID) {
+            problems.push({ hostId: LOCAL_HOST_ID, message: "Runs kept in folders on the Mac are not copied to the cloud; they open there." });
+            continue;
+          }
           try {
             for (const run of await host.runs()) runs.push({ ...run, hostId: host.summary.id });
           } catch (error) {
@@ -666,11 +687,11 @@ export function createExtension(context: Context) {
           renderedHtml: fs.readFileSync(file, "utf8"),
           pageDoc: doc.value,
           studioDir: path.dirname(path.dirname(file)),
-          by: { ...(me.name ? { name: me.name } : {}), ...(typeof context.configuration?.person?.email === "string" ? { email: context.configuration.person.email } : {}) },
+          by: { ...(me.name ? { name: me.name } : {}), ...(typeof configuration?.person?.email === "string" ? { email: configuration.person.email } : {}) },
           ...(typeof input.summary === "string" ? { summary: input.summary } : {}),
           baseVersion: link?.baseVersion ?? 0,
           workDir: path.join(expandHome(pullRoot()), ".push"),
-          review: configuredReview(context.configuration),
+          review: configuredReview(configuration),
         });
         if (!pushed.ok) return { ...pushed, outputRoot, pageId, cloudPageId };
         if (link) writeLink(pullRoot(), pageId, { ...link, pushedAt: new Date().toISOString(), baseVersion: pushed.artifact.version });
@@ -698,7 +719,7 @@ export function createExtension(context: Context) {
         const doc = await pageStudio("pagestudio.page.get", { pageId }, invocation);
         if (!doc.ok) return doc;
         const me = person();
-        const email = typeof context.configuration?.person?.email === "string" ? context.configuration.person.email : undefined;
+        const email = typeof configuration?.person?.email === "string" ? configuration.person.email : undefined;
         const published = await publishToCloud({
           uri: config.uri,
           pageId,
@@ -907,6 +928,7 @@ export function createExtension(context: Context) {
       if (!capability) throw new Error(`Unknown capability "${name}".`);
       const input = (value && typeof value === "object" && !Array.isArray(value) ? value : {}) as Row;
       try {
+        if (inCloud()) await fromMac(invocation);
         return { output: { result: (await capability.handler(input, invocation)) ?? null } };
       } catch (error) {
         return { output: { result: { ok: false, ...linkProblem(error), error: error instanceof Error ? error.message : String(error) } } };
